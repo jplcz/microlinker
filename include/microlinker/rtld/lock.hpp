@@ -73,7 +73,7 @@ public:
   ~loader_lock() = default;
 
   void lock() noexcept RELOCO_ACQUIRE() {
-    const std::uintptr_t self = current_thread();
+    const unsigned long self = current_thread();
     if (owner_.load(std::memory_order_relaxed) == self) {
       ++depth_; // only the owner reads or writes depth_
       return;
@@ -93,7 +93,7 @@ public:
   }
 
   [[nodiscard]] bool try_lock() noexcept RELOCO_TRY_ACQUIRE(true) {
-    const std::uintptr_t self = current_thread();
+    const unsigned long self = current_thread();
     if (owner_.load(std::memory_order_relaxed) == self) {
       ++depth_;
       return true;
@@ -152,7 +152,7 @@ private:
   static constexpr std::uint32_t locked = 1;
   static constexpr std::uint32_t contended = 2;
 
-  [[nodiscard]] std::uintptr_t current_thread() const noexcept {
+  [[nodiscard]] unsigned long current_thread() const noexcept {
     return traits::current_thread(reloco::value_ref<const context_type>(*ctx_));
   }
 
@@ -172,7 +172,7 @@ private:
     }
   }
 
-  void enter(std::uintptr_t self, saved_type saved) noexcept {
+  void enter(unsigned long self, saved_type saved) noexcept {
     owner_.store(self, std::memory_order_relaxed);
     depth_ = 1;
     saved_ = saved;
@@ -180,7 +180,7 @@ private:
 
   reloco::value_ref<context_type> ctx_;
   os::wait_word state_{unlocked};
-  std::atomic<std::uintptr_t> owner_{0};
+  std::atomic<unsigned long> owner_{0};
   std::uint32_t depth_ = 0;  ///< Recursion depth; owner only.
   saved_type saved_{};       ///< Signal mask from before the outermost acquisition; owner only.
 };

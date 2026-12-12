@@ -29,47 +29,47 @@ namespace microlinker::elf {
 
 /** @brief A table in the image: link-time address and size in bytes (`size == 0`: absent). */
 struct RELOCO_COPYABLE table_range {
-  std::uint64_t vaddr = 0;
-  std::uint64_t size = 0;
+  unsigned long vaddr = 0;
+  unsigned long size = 0;
 
   [[nodiscard]] bool present() const noexcept { return size != 0U; }
 };
 
 /** @brief What the loader needs from `PT_DYNAMIC`. */
 struct RELOCO_COPYABLE dynamic_info {
-  std::uint64_t dynamic_vaddr = 0; ///< Where the section itself is.
-  std::uint64_t dynamic_size = 0;
+  unsigned long dynamic_vaddr = 0; ///< Where the section itself is.
+  unsigned long dynamic_size = 0;
 
   table_range strtab{};
-  std::uint64_t symtab = 0;   ///< `DT_SYMTAB`; its length comes from the hash table.
-  std::uint64_t hash = 0;     ///< `DT_HASH` (SysV), 0 if absent.
-  std::uint64_t gnu_hash = 0; ///< `DT_GNU_HASH`, 0 if absent.
+  unsigned long symtab = 0;   ///< `DT_SYMTAB`; its length comes from the hash table.
+  unsigned long hash = 0;     ///< `DT_HASH` (SysV), 0 if absent.
+  unsigned long gnu_hash = 0; ///< `DT_GNU_HASH`, 0 if absent.
 
   table_range rela{};
   table_range rel{};
   table_range relr{};
   table_range jmprel{};       ///< PLT relocations; `jmprel_is_rela` says which format.
   bool jmprel_is_rela = false;
-  std::uint64_t pltgot = 0;
+  unsigned long pltgot = 0;
 
-  std::uint64_t init = 0;
-  std::uint64_t fini = 0;
+  unsigned long init = 0;
+  unsigned long fini = 0;
   table_range init_array{};
   table_range fini_array{};
   table_range preinit_array{};
 
-  std::uint64_t versym = 0;
-  std::uint64_t verdef = 0;
-  std::uint64_t verdefnum = 0;
-  std::uint64_t verneed = 0;
-  std::uint64_t verneednum = 0;
+  unsigned long versym = 0;
+  unsigned long verdef = 0;
+  unsigned long verdefnum = 0;
+  unsigned long verneed = 0;
+  unsigned long verneednum = 0;
 
-  std::uint64_t flags = 0;   ///< `DT_FLAGS`.
-  std::uint64_t flags_1 = 0; ///< `DT_FLAGS_1`.
+  unsigned long flags = 0;   ///< `DT_FLAGS`.
+  unsigned long flags_1 = 0; ///< `DT_FLAGS_1`.
 
-  std::uint64_t soname = 0;   ///< String table offset; valid when `has_soname`.
-  std::uint64_t rpath = 0;    ///< `DT_RPATH` string table offset; valid when `has_rpath`.
-  std::uint64_t runpath = 0;  ///< `DT_RUNPATH` string table offset; valid when `has_runpath`.
+  unsigned long soname = 0;   ///< String table offset; valid when `has_soname`.
+  unsigned long rpath = 0;    ///< `DT_RPATH` string table offset; valid when `has_rpath`.
+  unsigned long runpath = 0;  ///< `DT_RUNPATH` string table offset; valid when `has_runpath`.
   std::size_t needed_count = 0;
   bool has_soname = false;
   bool has_rpath = false;
@@ -82,7 +82,7 @@ struct RELOCO_COPYABLE dynamic_info {
    *         `error::invalid_argument` (an entry size that does not match the class, a malformed `DT_PLTREL`).
    */
   [[nodiscard]] static reloco::result<dynamic_info> try_parse(const image_view &image RELOCO_COPIES,
-                                                              std::uint64_t vaddr, std::uint64_t size) noexcept;
+                                                              unsigned long vaddr, unsigned long size) noexcept;
 
   /** @brief All relocations must be applied before the image runs (`DT_BIND_NOW`, `DF_BIND_NOW`, `DF_1_NOW`). */
   [[nodiscard]] bool bind_now() const noexcept;

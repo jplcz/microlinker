@@ -18,17 +18,17 @@ namespace {
 
 struct dyn_entry {
   std::int64_t tag = dt_null;
-  std::uint64_t value = 0;
+  unsigned long value = 0;
 };
 
 /// Reads dynamic entry `index`: `d_tag` is signed (Elf32_Sword/Elf64_Sxword), `d_un` an address-sized word.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<dyn_entry> try_read_entry(const image_view &image, std::uint64_t vaddr,
+RELOCO_SAFE_MATH [[nodiscard]] reloco::result<dyn_entry> try_read_entry(const image_view &image, unsigned long vaddr,
                                                                        std::size_t index) noexcept {
-  const std::uint64_t word = image.word_size();
-  const std::uint64_t entry_size = RELOCO_TRY(reloco::checked_mul(word, std::uint64_t{2}));
-  const std::uint64_t offset = RELOCO_TRY(reloco::checked_mul(std::uint64_t{index}, entry_size));
-  const std::uint64_t at = RELOCO_TRY(reloco::checked_add(vaddr, offset));
-  const std::uint64_t value_at = RELOCO_TRY(reloco::checked_add(at, word));
+  const unsigned long word = image.word_size();
+  const unsigned long entry_size = RELOCO_TRY(reloco::checked_mul(word, 2UL));
+  const unsigned long offset = RELOCO_TRY(reloco::checked_mul(static_cast<unsigned long>(index), entry_size));
+  const unsigned long at = RELOCO_TRY(reloco::checked_add(vaddr, offset));
+  const unsigned long value_at = RELOCO_TRY(reloco::checked_add(at, word));
   dyn_entry entry{};
   if (image.file_class() == elf_class::elf64) {
     entry.tag = std::bit_cast<std::int64_t>(RELOCO_TRY(image.try_read_u64(at)));
@@ -46,8 +46,8 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<dyn_entry> try_read_entry(const im
   return {};
 }
 
-[[nodiscard]] reloco::result<void> try_check_entry_size(const table_range &table, std::uint64_t entry_size,
-                                                        std::uint64_t expected) noexcept {
+[[nodiscard]] reloco::result<void> try_check_entry_size(const table_range &table, unsigned long entry_size,
+                                                        unsigned long expected) noexcept {
   if (table.present() && entry_size != expected) {
     return reloco::unexpected(reloco::error::invalid_argument);
   }
@@ -56,16 +56,16 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<dyn_entry> try_read_entry(const im
 
 /// Entry sizes from the dynamic section, checked against the class once parsing is done.
 struct entry_sizes {
-  std::uint64_t relaent = 0;
-  std::uint64_t relent = 0;
-  std::uint64_t relrent = 0;
-  std::uint64_t syment = 0;
-  std::uint64_t pltrel = 0;
+  unsigned long relaent = 0;
+  unsigned long relent = 0;
+  unsigned long relrent = 0;
+  unsigned long syment = 0;
+  unsigned long pltrel = 0;
 };
 
 /// Records one entry; returns false for DT_NULL (end of the section).
 [[nodiscard]] bool record(dynamic_info &info, entry_sizes &sizes, const dyn_entry &entry) noexcept {
-  const std::uint64_t v = entry.value;
+  const unsigned long v = entry.value;
   switch (entry.tag) {
   case dt_null:
     return false;
@@ -200,9 +200,9 @@ struct entry_sizes {
 
 RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate(const image_view &image, dynamic_info &info,
                                                                 const entry_sizes &sizes) noexcept {
-  const std::uint64_t word = image.word_size();
-  const std::uint64_t rela_size = RELOCO_TRY(reloco::checked_mul(word, std::uint64_t{3}));
-  const std::uint64_t rel_size = RELOCO_TRY(reloco::checked_mul(word, std::uint64_t{2}));
+  const unsigned long word = image.word_size();
+  const unsigned long rela_size = RELOCO_TRY(reloco::checked_mul(word, 3UL));
+  const unsigned long rel_size = RELOCO_TRY(reloco::checked_mul(word, 2UL));
   RELOCO_RETURN_IF_ERROR(try_check_entry_size(info.rela, sizes.relaent, rela_size));
   RELOCO_RETURN_IF_ERROR(try_check_entry_size(info.rel, sizes.relent, rel_size));
   RELOCO_RETURN_IF_ERROR(try_check_entry_size(info.relr, sizes.relrent, word));
@@ -210,9 +210,9 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate(const image_vie
     return reloco::unexpected(reloco::error::invalid_argument);
   }
   if (info.jmprel.present()) {
-    if (sizes.pltrel == static_cast<std::uint64_t>(dt_rela)) {
+    if (sizes.pltrel == static_cast<unsigned long>(dt_rela)) {
       info.jmprel_is_rela = true;
-    } else if (sizes.pltrel != static_cast<std::uint64_t>(dt_rel)) {
+    } else if (sizes.pltrel != static_cast<unsigned long>(dt_rel)) {
       return reloco::unexpected(reloco::error::invalid_argument);
     }
   }
@@ -234,17 +234,17 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate(const image_vie
 
 } // namespace
 
-reloco::result<dynamic_info> dynamic_info::try_parse(const image_view &image, std::uint64_t vaddr,
-                                                     std::uint64_t size) noexcept {
+reloco::result<dynamic_info> dynamic_info::try_parse(const image_view &image, unsigned long vaddr,
+                                                     unsigned long size) noexcept {
   dynamic_info info{};
   info.dynamic_vaddr = vaddr;
   info.dynamic_size = size;
   static_cast<void>(RELOCO_TRY(image.try_bytes(vaddr, size)));
 
   entry_sizes sizes{};
-  const std::uint64_t entry_size = std::uint64_t{image.word_size()} * 2U;
-  const std::uint64_t count = size / entry_size;
-  for (std::uint64_t index = 0; index < count; ++index) {
+  const unsigned long entry_size = static_cast<unsigned long>(image.word_size()) * 2U;
+  const unsigned long count = size / entry_size;
+  for (unsigned long index = 0; index < count; ++index) {
     const std::size_t position = RELOCO_TRY(reloco::try_from<std::size_t>(index));
     const dyn_entry entry = RELOCO_TRY(try_read_entry(image, vaddr, position));
     if (!record(info, sizes, entry)) {
@@ -263,10 +263,10 @@ reloco::result<reloco::string_view> dynamic_info::try_needed(const image_view &i
   if (index >= needed_count) {
     return reloco::unexpected(reloco::error::out_of_bounds);
   }
-  const std::uint64_t entry_size = std::uint64_t{image.word_size()} * 2U;
-  const std::uint64_t count = dynamic_size / entry_size;
+  const unsigned long entry_size = static_cast<unsigned long>(image.word_size()) * 2U;
+  const unsigned long count = dynamic_size / entry_size;
   std::size_t seen = 0;
-  for (std::uint64_t position = 0; position < count; ++position) {
+  for (unsigned long position = 0; position < count; ++position) {
     const std::size_t slot = RELOCO_TRY(reloco::try_from<std::size_t>(position));
     const dyn_entry entry = RELOCO_TRY(try_read_entry(image, dynamic_vaddr, slot));
     if (entry.tag == dt_null) {

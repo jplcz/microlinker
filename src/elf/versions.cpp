@@ -15,19 +15,19 @@ namespace {
 // Elf_Verdef / Elf_Verdaux / Elf_Verneed / Elf_Vernaux have the same layout in ELF32 and ELF64.
 inline constexpr std::uint16_t version_structure_revision = 1; // VER_DEF_CURRENT, VER_NEED_CURRENT
 
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_at(std::uint64_t base, std::uint64_t offset) noexcept {
+RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_at(unsigned long base, unsigned long offset) noexcept {
   return reloco::checked_add(base, offset);
 }
 
-[[nodiscard]] reloco::result<std::uint16_t> try_u16_at(const image_view &image, std::uint64_t base,
-                                                       std::uint64_t offset) noexcept {
-  const std::uint64_t at = RELOCO_TRY(try_at(base, offset));
+[[nodiscard]] reloco::result<std::uint16_t> try_u16_at(const image_view &image, unsigned long base,
+                                                       unsigned long offset) noexcept {
+  const unsigned long at = RELOCO_TRY(try_at(base, offset));
   return image.try_read_u16(at);
 }
 
-[[nodiscard]] reloco::result<std::uint32_t> try_u32_at(const image_view &image, std::uint64_t base,
-                                                       std::uint64_t offset) noexcept {
-  const std::uint64_t at = RELOCO_TRY(try_at(base, offset));
+[[nodiscard]] reloco::result<std::uint32_t> try_u32_at(const image_view &image, unsigned long base,
+                                                       unsigned long offset) noexcept {
+  const unsigned long at = RELOCO_TRY(try_at(base, offset));
   return image.try_read_u32(at);
 }
 
@@ -39,11 +39,11 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_at(std::uint64_
 } // namespace
 
 reloco::result<std::uint16_t> try_version_index(const image_view &image, const dynamic_info &dynamic,
-                                                std::uint64_t symbol_index) noexcept {
+                                                unsigned long symbol_index) noexcept {
   if (dynamic.versym == 0U) {
     return reloco::unexpected(reloco::error::not_found);
   }
-  const std::uint64_t offset = RELOCO_TRY(reloco::checked_mul(symbol_index, std::uint64_t{2}));
+  const unsigned long offset = RELOCO_TRY(reloco::checked_mul(symbol_index, 2UL));
   return try_u16_at(image, dynamic.versym, offset);
 }
 
@@ -52,9 +52,9 @@ reloco::result<void> try_for_each_version_definition(const image_view &image, co
   if (dynamic.verdef == 0U) {
     return {};
   }
-  std::uint64_t entry = dynamic.verdef;
+  unsigned long entry = dynamic.verdef;
   // DT_VERDEFNUM bounds the walk, so a cyclic vd_next chain cannot loop.
-  for (std::uint64_t remaining = dynamic.verdefnum; remaining > 0U; --remaining) {
+  for (unsigned long remaining = dynamic.verdefnum; remaining > 0U; --remaining) {
     if (RELOCO_TRY(try_u16_at(image, entry, 0)) != version_structure_revision) {
       return reloco::unexpected(reloco::error::unsupported_operation);
     }
@@ -68,7 +68,7 @@ reloco::result<void> try_for_each_version_definition(const image_view &image, co
     if (aux_count == 0U) {
       return reloco::unexpected(reloco::error::invalid_argument); // a definition always names itself
     }
-    const std::uint64_t aux_entry = RELOCO_TRY(try_at(entry, aux));
+    const unsigned long aux_entry = RELOCO_TRY(try_at(entry, aux));
     const std::uint32_t name = RELOCO_TRY(try_u32_at(image, aux_entry, 0));
     definition.name = RELOCO_TRY(try_name(image, dynamic, name));
     if (!RELOCO_TRY(visit(definition)) || next == 0U) {
@@ -84,9 +84,9 @@ reloco::result<void> try_for_each_version_requirement(const image_view &image, c
   if (dynamic.verneed == 0U) {
     return {};
   }
-  std::uint64_t entry = dynamic.verneed;
+  unsigned long entry = dynamic.verneed;
   // DT_VERNEEDNUM bounds the files, vn_cnt the versions of each, so cyclic chains cannot loop.
-  for (std::uint64_t remaining = dynamic.verneednum; remaining > 0U; --remaining) {
+  for (unsigned long remaining = dynamic.verneednum; remaining > 0U; --remaining) {
     if (RELOCO_TRY(try_u16_at(image, entry, 0)) != version_structure_revision) {
       return reloco::unexpected(reloco::error::unsupported_operation);
     }
@@ -96,7 +96,7 @@ reloco::result<void> try_for_each_version_requirement(const image_view &image, c
     const std::uint32_t next = RELOCO_TRY(try_u32_at(image, entry, 12));
     version_requirement requirement{};
     requirement.file = RELOCO_TRY(try_name(image, dynamic, file));
-    std::uint64_t aux_entry = RELOCO_TRY(try_at(entry, aux));
+    unsigned long aux_entry = RELOCO_TRY(try_at(entry, aux));
     for (std::uint16_t position = 0; position < aux_count; ++position) {
       requirement.hash = RELOCO_TRY(try_u32_at(image, aux_entry, 0));
       requirement.flags = RELOCO_TRY(try_u16_at(image, aux_entry, 4));

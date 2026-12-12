@@ -191,19 +191,44 @@ TEST_F(Tls, ObjectsLoadedAfterThreadsGetBlocksOnFirstUse) {
   const std::uintptr_t tp = new_thread(); // freezes the static TLS area
   ASSERT_NE(tp, 0U);
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN);
-  if (!loaded.has_value() && loaded.error() == reloco::error::unsupported_operation) {
-    GTEST_SKIP() << "this target reaches TLS through descriptors, which need static TLS so far: "
-                 << str(loader_->last_error());
-  }
   ASSERT_TRUE(loaded.has_value()) << str(loader_->last_error());
   EXPECT_FALSE(loader_->object(*loaded).tls_static);
-  EXPECT_EQ(run(tp, {"tls_dyn_get", "tls_dyn_bump", "tls_dyn_get", "tls_dyn_big_sum"}),
-            (std::vector<int>{11, 12, 12, 0}));
+  EXPECT_EQ(run(tp, {"tls_dyn_get", "tls_dyn_bump", "tls_dyn_get", "tls_dyn_big_sum", "tls_dyn_live"}),
+            (std::vector<int>{11, 12, 12, 0, 72}));
   EXPECT_EQ(run(tp, {"tls_dyn_get"}), std::vector<int>{12}); // the block stays allocated
   const std::uintptr_t other = new_thread();
   ASSERT_NE(other, 0U);
   EXPECT_EQ(run(other, {"tls_dyn_get"}), std::vector<int>{11});
 }
+
+#if defined(MICROLINKER_FIXTURE_TLS_DYN_DESC)
+// tls_dyn through TLS descriptors: the static resolver while the static area is open, the dynamic one (block
+// allocated on first use, registers preserved) once it is frozen.
+TEST_F(Tls, DescriptorsReachStaticBlocks) {
+  MICROLINKER_REQUIRE_TLS_THREADS();
+  auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN_DESC);
+  ASSERT_TRUE(loaded.has_value()) << str(loader_->last_error());
+  EXPECT_TRUE(loader_->object(*loaded).tls_static);
+  const std::uintptr_t tp = new_thread();
+  ASSERT_NE(tp, 0U);
+  EXPECT_EQ(run(tp, {"tls_dyn_get", "tls_dyn_bump", "tls_dyn_live", "tls_dyn_big_sum"}),
+            (std::vector<int>{11, 12, 72, 0}));
+}
+
+TEST_F(Tls, DescriptorsReachBlocksAllocatedOnFirstUse) {
+  MICROLINKER_REQUIRE_TLS_THREADS();
+  const std::uintptr_t tp = new_thread();
+  ASSERT_NE(tp, 0U);
+  auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN_DESC);
+  ASSERT_TRUE(loaded.has_value()) << str(loader_->last_error());
+  EXPECT_FALSE(loader_->object(*loaded).tls_static);
+  EXPECT_EQ(run(tp, {"tls_dyn_live", "tls_dyn_get", "tls_dyn_bump", "tls_dyn_live", "tls_dyn_big_sum"}),
+            (std::vector<int>{72, 11, 12, 72, 0}));
+  const std::uintptr_t other = new_thread();
+  ASSERT_NE(other, 0U);
+  EXPECT_EQ(run(other, {"tls_dyn_get"}), std::vector<int>{11});
+}
+#endif
 
 TEST_F(Tls, StaticTlsObjectsCannotBeLoadedOnceThreadsExist) {
   ASSERT_NE(new_thread(), 0U);

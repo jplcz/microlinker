@@ -80,7 +80,7 @@ template <> struct os_backend_traits<linux_backend_tag> {
                                                          std::uint64_t offset, address_range range,
                                                          memory_protection protection) noexcept;
   [[nodiscard]] static reloco::result<void> try_set_thread_pointer(reloco::value_ref<context_type> ctx,
-                                                                   std::uintptr_t address) noexcept;
+                                                                   unsigned long address) noexcept;
   static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text RELOCO_COPIES) noexcept;
   [[noreturn]] static void terminate(reloco::value_ref<context_type> ctx, int status) noexcept;
 
@@ -89,7 +89,7 @@ template <> struct os_backend_traits<linux_backend_tag> {
   static void wake_one(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept;
   static void wake_all(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept;
   /// The kernel thread id (`gettid`); it changes in a forked child.
-  [[nodiscard]] static std::uintptr_t current_thread(reloco::value_ref<const context_type> ctx) noexcept;
+  [[nodiscard]] static unsigned long current_thread(reloco::value_ref<const context_type> ctx) noexcept;
 
   /// Blocks every signal except the synchronous fault signals (SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS).
   [[nodiscard]] static signal_mask_type block_signals(reloco::value_ref<context_type> ctx) noexcept;

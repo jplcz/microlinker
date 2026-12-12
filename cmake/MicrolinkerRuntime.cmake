@@ -165,6 +165,12 @@ function(jplcz_microlinker_string_configure target)
     set(compat_header "${_jplcz_microlinker_freebsd}/compat/freebsd_compat.h")
     target_include_directories(${target} PRIVATE "${_jplcz_microlinker_freebsd}/compat")
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${compat_header}>")
+    # Weak aliases the upstream assembly defines outside ENTRY; compat <machine/asm.h> hides the one named here.
+    set(riscv "${_jplcz_microlinker_freebsd}/lib/libc/riscv/string")
+    set_property(SOURCE "${riscv}/strchrnul.S" TARGET_DIRECTORY ${target}
+                 APPEND PROPERTY COMPILE_DEFINITIONS MICROLINKER_HIDDEN_ALIAS=strchrnul)
+    set_property(SOURCE "${riscv}/strrchr.S" TARGET_DIRECTORY ${target}
+                 APPEND PROPERTY COMPILE_DEFINITIONS MICROLINKER_HIDDEN_ALIAS=rindex)
 endfunction()
 
 function(jplcz_microlinker_builtins_configure target)

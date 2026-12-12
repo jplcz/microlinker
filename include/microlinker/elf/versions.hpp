@@ -60,7 +60,7 @@ struct RELOCO_POINTER version_requirement {
 /** @brief Raw `DT_VERSYM` entry of dynamic symbol `symbol_index`; `error::not_found` if the object has none. */
 [[nodiscard]] reloco::result<std::uint16_t> try_version_index(const image_view &image RELOCO_COPIES,
                                                               const dynamic_info &dynamic RELOCO_COPIES,
-                                                              std::uint64_t symbol_index) noexcept;
+                                                              unsigned long symbol_index) noexcept;
 
 /** @brief Visitor over version entries: return true to continue, false to stop. */
 template <typename Entry> using version_visitor = reloco::function_ref<reloco::result<bool>(const Entry &)>;

@@ -93,7 +93,7 @@ public:
   }
 
   /** @brief Moves a block to new pages of at least `new_size` bytes, copying what fits, and frees the old ones. */
-  [[nodiscard]] reloco::result<os::address_range> try_reallocate(std::uintptr_t base, std::size_t old_size,
+  [[nodiscard]] reloco::result<os::address_range> try_reallocate(unsigned long base, std::size_t old_size,
                                                                  std::size_t new_size, std::size_t alignment) noexcept {
     const os::address_range fresh = RELOCO_TRY(try_allocate(new_size, alignment));
     const std::size_t count = old_size < new_size ? old_size : new_size;
@@ -110,7 +110,7 @@ public:
   }
 
   /** @brief Gives back the pages of a block of `bytes` at `base` (as allocated: the size rounds the same way). */
-  void deallocate(std::uintptr_t base, std::size_t bytes) noexcept {
+  void deallocate(unsigned long base, std::size_t bytes) noexcept {
     const auto size = try_round(bytes);
     if (size.has_value()) {
       traits::release(ctx_, os::address_range{.base = base, .size = *size});
@@ -170,7 +170,7 @@ template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_
   }
 
   static void deallocate(value_ref<context_type> ctx, void *ptr, std::size_t bytes) noexcept {
-    ctx->deallocate(std::bit_cast<std::uintptr_t>(ptr), bytes);
+    ctx->deallocate(std::bit_cast<unsigned long>(ptr), bytes);
   }
 
   [[nodiscard]] static result<std::size_t> expand_in_place(value_ref<context_type> ctx, void *ptr, std::size_t old_size,
@@ -182,7 +182,7 @@ template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_
   [[nodiscard]] static result<mem_block> reallocate(value_ref<context_type> ctx, void *ptr, std::size_t old_size,
                                                     std::size_t new_size, std::size_t alignment) noexcept {
     const microlinker::os::address_range range =
-        RELOCO_TRY(ctx->try_reallocate(std::bit_cast<std::uintptr_t>(ptr), old_size, new_size, alignment));
+        RELOCO_TRY(ctx->try_reallocate(std::bit_cast<unsigned long>(ptr), old_size, new_size, alignment));
     return mem_block{.ptr = std::bit_cast<void *>(range.base), .size = range.size};
   }
 };

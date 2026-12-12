@@ -35,11 +35,11 @@ template <typename T>
 
 } // namespace
 
-RELOCO_SAFE_MATH reloco::result<void> image_view::try_check_segment(std::uint64_t vaddr, std::uint64_t size,
+RELOCO_SAFE_MATH reloco::result<void> image_view::try_check_segment(unsigned long vaddr, unsigned long size,
                                                                    bool writable) const noexcept {
-  const std::uint64_t end = RELOCO_TRY(reloco::checked_add(vaddr, size));
+  const unsigned long end = RELOCO_TRY(reloco::checked_add(vaddr, size));
   for (const segment_access &segment : segments_) {
-    const std::uint64_t segment_end = RELOCO_TRY(reloco::checked_add(segment.vaddr, segment.size));
+    const unsigned long segment_end = RELOCO_TRY(reloco::checked_add(segment.vaddr, segment.size));
     if (vaddr >= segment.vaddr && end <= segment_end) {
       if (writable && !segment.writable) {
         return reloco::unexpected(reloco::error::permission_denied);
@@ -51,54 +51,55 @@ RELOCO_SAFE_MATH reloco::result<void> image_view::try_check_segment(std::uint64_
 }
 
 RELOCO_SAFE_MATH reloco::result<reloco::span<std::byte>>
-image_view::try_bytes(std::uint64_t vaddr, std::uint64_t size, bool writable) const noexcept {
+image_view::try_bytes(unsigned long vaddr, unsigned long size, bool writable) const noexcept {
   if (!segments_.empty()) {
     RELOCO_RETURN_IF_ERROR(try_check_segment(vaddr, size, writable));
   }
   if (vaddr < vaddr_base_) {
     return reloco::unexpected(reloco::error::out_of_bounds);
   }
-  const std::uint64_t offset = RELOCO_TRY(reloco::checked_sub(vaddr, vaddr_base_));
+  const unsigned long offset = RELOCO_TRY(reloco::checked_sub(vaddr, vaddr_base_));
   const std::size_t start = RELOCO_TRY(reloco::try_from<std::size_t>(offset));
   const std::size_t count = RELOCO_TRY(reloco::try_from<std::size_t>(size));
   return memory_.try_subspan(start, count);
 }
 
-reloco::result<std::uint8_t> image_view::try_read_u8(std::uint64_t vaddr) const noexcept {
+reloco::result<std::uint8_t> image_view::try_read_u8(unsigned long vaddr) const noexcept {
   return try_load<std::uint8_t>(RELOCO_TRY(try_bytes(vaddr, 1)), order_);
 }
 
-reloco::result<std::uint16_t> image_view::try_read_u16(std::uint64_t vaddr) const noexcept {
+reloco::result<std::uint16_t> image_view::try_read_u16(unsigned long vaddr) const noexcept {
   return try_load<std::uint16_t>(RELOCO_TRY(try_bytes(vaddr, 2)), order_);
 }
 
-reloco::result<std::uint32_t> image_view::try_read_u32(std::uint64_t vaddr) const noexcept {
+reloco::result<std::uint32_t> image_view::try_read_u32(unsigned long vaddr) const noexcept {
   return try_load<std::uint32_t>(RELOCO_TRY(try_bytes(vaddr, 4)), order_);
 }
 
-reloco::result<std::uint64_t> image_view::try_read_u64(std::uint64_t vaddr) const noexcept {
+reloco::result<std::uint64_t> image_view::try_read_u64(unsigned long vaddr) const noexcept {
   return try_load<std::uint64_t>(RELOCO_TRY(try_bytes(vaddr, 8)), order_);
 }
 
-reloco::result<std::uint64_t> image_view::try_read_word(std::uint64_t vaddr) const noexcept {
+reloco::result<unsigned long> image_view::try_read_word(unsigned long vaddr) const noexcept {
   if (class_ == elf_class::elf64) {
-    return try_read_u64(vaddr);
+    const std::uint64_t word = RELOCO_TRY(try_read_u64(vaddr));
+    return reloco::try_from<unsigned long>(word);
   }
   const std::uint32_t word = RELOCO_TRY(try_read_u32(vaddr));
-  return std::uint64_t{word};
+  return static_cast<unsigned long>(word);
 }
 
-reloco::result<void> image_view::try_write_word(std::uint64_t vaddr, std::uint64_t value) const noexcept {
+reloco::result<void> image_view::try_write_word(unsigned long vaddr, unsigned long value) const noexcept {
   if (class_ == elf_class::elf64) {
-    return try_store<std::uint64_t>(RELOCO_TRY(try_bytes(vaddr, 8, true)), order_, value);
+    return try_store<std::uint64_t>(RELOCO_TRY(try_bytes(vaddr, 8, true)), order_, std::uint64_t{value});
   }
   const std::uint32_t word = RELOCO_TRY(reloco::try_from<std::uint32_t>(value));
   return try_store<std::uint32_t>(RELOCO_TRY(try_bytes(vaddr, 4, true)), order_, word);
 }
 
 // Not RELOCO_SAFE_MATH: the scan index is bounded by the span size; every address computation is checked.
-reloco::result<reloco::string_view> image_view::try_string(std::uint64_t table, std::uint64_t table_size,
-                                                           std::uint64_t offset) const noexcept {
+reloco::result<reloco::string_view> image_view::try_string(unsigned long table, unsigned long table_size,
+                                                           unsigned long offset) const noexcept {
   if (offset >= table_size) {
     return reloco::unexpected(reloco::error::out_of_bounds);
   }

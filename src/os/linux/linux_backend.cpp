@@ -60,10 +60,10 @@ inline constexpr std::size_t max_path_length = PATH_MAX - 1;
 [[nodiscard]] bool is_power_of_two(std::size_t value) noexcept { return __builtin_popcountll(value) == 1; }
 
 /// Rounds `value` up to `alignment`, a power of two.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uintptr_t> try_align_up(std::uintptr_t value,
-                                                                          std::uintptr_t alignment) noexcept {
-  const std::uintptr_t mask = RELOCO_TRY(reloco::checked_sub(alignment, std::uintptr_t{1}));
-  const std::uintptr_t bumped = RELOCO_TRY(reloco::checked_add(value, mask));
+RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_align_up(unsigned long value,
+                                                                          unsigned long alignment) noexcept {
+  const unsigned long mask = RELOCO_TRY(reloco::checked_sub(alignment, 1UL));
+  const unsigned long bumped = RELOCO_TRY(reloco::checked_add(value, mask));
   return bumped & ~mask;
 }
 
@@ -72,15 +72,15 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uintptr_t> try_align_up(std::
 // addresses and pointers right at the call and does nothing else with the pointer.
 RELOCO_BEGIN_UNSAFE_CODE
 
-[[nodiscard]] reloco::result<std::uintptr_t> sys_mmap_anonymous(std::size_t size) noexcept {
+[[nodiscard]] reloco::result<unsigned long> sys_mmap_anonymous(std::size_t size) noexcept {
   void *const address = ::mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (address == MAP_FAILED) {
     return reloco::unexpected(last_error());
   }
-  return std::bit_cast<std::uintptr_t>(address);
+  return std::bit_cast<unsigned long>(address);
 }
 
-void sys_munmap(std::uintptr_t base, std::size_t size) noexcept {
+void sys_munmap(unsigned long base, std::size_t size) noexcept {
   if (size != 0U) {
     // munmap fails only for arguments the callers already validated; nothing useful can be done about it.
     static_cast<void>(::munmap(std::bit_cast<void *>(base), size));
@@ -151,7 +151,7 @@ void sys_munmap(std::uintptr_t base, std::size_t size) noexcept {
   }
 }
 
-[[nodiscard]] reloco::result<void> sys_set_thread_pointer(std::uintptr_t address) noexcept {
+[[nodiscard]] reloco::result<void> sys_set_thread_pointer(unsigned long address) noexcept {
 #if defined(__x86_64__)
   if (::syscall(SYS_arch_prctl, ARCH_SET_FS, address) != 0) {
     return reloco::unexpected(last_error());
@@ -185,7 +185,7 @@ constexpr std::size_t max_execfn_length = PATH_MAX;
   if (address == 0U) {
     return {};
   }
-  const char *const text = std::bit_cast<const char *>(static_cast<std::uintptr_t>(address));
+  const char *const text = std::bit_cast<const char *>(static_cast<unsigned long>(address));
   std::size_t length = 0;
   RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
   while (length < max_execfn_length && text[length] != '\0') {
@@ -207,8 +207,8 @@ void sys_futex(const wait_word &word, int operation, std::uint32_t value) noexce
   return old;
 }
 
-[[nodiscard]] std::uintptr_t sys_gettid() noexcept {
-  return static_cast<std::uintptr_t>(::syscall(SYS_gettid));
+[[nodiscard]] unsigned long sys_gettid() noexcept {
+  return static_cast<unsigned long>(::syscall(SYS_gettid));
 }
 
 [[noreturn]] void sys_exit_group(int status) noexcept {
@@ -232,7 +232,7 @@ reloco::result<traits::context_type> traits::try_create_context() noexcept {
     return reloco::unexpected(reloco::error::invalid_state);
   }
 
-  const std::uintptr_t phdr = ::getauxval(AT_PHDR);
+  const unsigned long phdr = ::getauxval(AT_PHDR);
   if (phdr != 0U) {
     context.preloaded[context.preloaded_count] = preloaded_image{
         .role = image_role::main_executable,
@@ -243,12 +243,12 @@ reloco::result<traits::context_type> traits::try_create_context() noexcept {
     };
     ++context.preloaded_count;
   }
-  const std::uintptr_t loader_base = ::getauxval(AT_BASE);
+  const unsigned long loader_base = ::getauxval(AT_BASE);
   if (loader_base != 0U) {
     context.preloaded[context.preloaded_count] = preloaded_image{.role = image_role::loader, .header = loader_base};
     ++context.preloaded_count;
   }
-  const std::uintptr_t vdso = ::getauxval(AT_SYSINFO_EHDR);
+  const unsigned long vdso = ::getauxval(AT_SYSINFO_EHDR);
   if (vdso != 0U) {
     // The vDSO is linked to run where the kernel maps it; it has no relocations to apply.
     context.preloaded[context.preloaded_count] =
@@ -283,13 +283,13 @@ RELOCO_SAFE_MATH reloco::result<address_range> traits::try_reserve(reloco::value
   // Over-reserve by the alignment slack, then trim both ends so the kept range starts aligned.
   const std::size_t slack = RELOCO_TRY(reloco::checked_sub(effective_alignment, page));
   const std::size_t reserved = RELOCO_TRY(reloco::checked_add(length, slack));
-  const std::uintptr_t raw = RELOCO_TRY(sys_mmap_anonymous(reserved));
+  const unsigned long raw = RELOCO_TRY(sys_mmap_anonymous(reserved));
 
-  const std::uintptr_t base = RELOCO_TRY(try_align_up(raw, effective_alignment));
+  const unsigned long base = RELOCO_TRY(try_align_up(raw, effective_alignment));
   const std::size_t head = RELOCO_TRY(reloco::checked_sub(base, raw));
   const std::size_t tail = RELOCO_TRY(reloco::checked_sub(slack, head));
   sys_munmap(raw, head);
-  sys_munmap(RELOCO_TRY(reloco::checked_add(base, length)), tail);
+  sys_munmap(RELOCO_TRY(reloco::checked_add(base, static_cast<unsigned long>(length))), tail);
   return address_range{.base = base, .size = length};
 }
 
@@ -352,7 +352,7 @@ reloco::result<void> traits::try_map_file(reloco::value_ref<context_type> ctx, f
 }
 
 reloco::result<void> traits::try_set_thread_pointer(reloco::value_ref<context_type> ctx,
-                                                    std::uintptr_t address) noexcept {
+                                                    unsigned long address) noexcept {
   static_cast<void>(ctx); // Installing the thread pointer needs no backend state.
   return sys_set_thread_pointer(address);
 }
@@ -407,7 +407,7 @@ void traits::wake_all(reloco::value_ref<context_type> ctx, const wait_word &word
   sys_futex(word, FUTEX_WAKE_PRIVATE, 0x7fffffffU); // INT_MAX: every waiter
 }
 
-std::uintptr_t traits::current_thread(reloco::value_ref<const context_type> ctx) noexcept {
+unsigned long traits::current_thread(reloco::value_ref<const context_type> ctx) noexcept {
   static_cast<void>(ctx);
   return sys_gettid();
 }

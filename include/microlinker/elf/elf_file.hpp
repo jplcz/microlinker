@@ -66,9 +66,9 @@ struct RELOCO_COPYABLE file_header {
   std::uint16_t type = et_none;
   std::uint16_t machine = 0;
   std::uint32_t flags = 0;
-  std::uint64_t entry = 0;
-  std::uint64_t phoff = 0;
-  std::uint64_t shoff = 0;
+  unsigned long entry = 0;
+  unsigned long phoff = 0;
+  unsigned long shoff = 0;
   std::uint16_t ehsize = 0;
   std::uint16_t phentsize = 0;
   std::uint16_t phnum = 0;
@@ -81,12 +81,12 @@ struct RELOCO_COPYABLE file_header {
 struct RELOCO_COPYABLE program_header {
   std::uint32_t type = pt_null;
   std::uint32_t flags = 0;
-  std::uint64_t offset = 0;
-  std::uint64_t vaddr = 0;
-  std::uint64_t paddr = 0;
-  std::uint64_t filesz = 0;
-  std::uint64_t memsz = 0;
-  std::uint64_t align = 0;
+  unsigned long offset = 0;
+  unsigned long vaddr = 0;
+  unsigned long paddr = 0;
+  unsigned long filesz = 0;
+  unsigned long memsz = 0;
+  unsigned long align = 0;
 };
 
 /**

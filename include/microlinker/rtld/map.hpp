@@ -56,10 +56,10 @@ struct mapped_image {
   explicit mapped_image(reloco::allocator_ref alloc) noexcept : segments(alloc) {}
 
   os::address_range reservation{};
-  std::uint64_t vaddr_base = 0; ///< Link-time address of `reservation.base`.
-  std::uint64_t load_bias = 0;  ///< Run-time address = link-time address + load bias (modulo 2^N).
-  std::uint64_t entry = 0;      ///< Link-time entry point (`e_entry`).
-  std::uint64_t phdr = 0;       ///< Link-time address of the program headers, 0 if they are not loaded.
+  unsigned long vaddr_base = 0; ///< Link-time address of `reservation.base`.
+  unsigned long load_bias = 0;  ///< Run-time address = link-time address + load bias (modulo 2^N).
+  unsigned long entry = 0;      ///< Link-time entry point (`e_entry`).
+  unsigned long phdr = 0;       ///< Link-time address of the program headers, 0 if they are not loaded.
   std::size_t phnum = 0;
   elf::table_range dynamic{};   ///< `PT_DYNAMIC`.
   elf::table_range relro{};     ///< `PT_GNU_RELRO`.
@@ -69,7 +69,7 @@ struct mapped_image {
   reloco::sso_vector<elf::segment_access, inline_load_segments> segments;
 
   /** @brief Run-time address of link-time address `vaddr`. */
-  [[nodiscard]] std::uint64_t runtime(std::uint64_t vaddr) const noexcept { return vaddr + load_bias; }
+  [[nodiscard]] unsigned long runtime(unsigned long vaddr) const noexcept { return vaddr + load_bias; }
 };
 
 /**
@@ -93,22 +93,22 @@ namespace detail {
       .read = (flags & elf::pf_r) != 0U, .write = (flags & elf::pf_w) != 0U, .execute = (flags & elf::pf_x) != 0U};
 }
 
-RELOCO_SAFE_MATH [[nodiscard]] inline reloco::result<std::uint64_t> try_page_up(std::uint64_t value,
-                                                                               std::uint64_t page) noexcept {
-  const std::uint64_t mask = RELOCO_TRY(reloco::checked_sub(page, std::uint64_t{1}));
-  const std::uint64_t bumped = RELOCO_TRY(reloco::checked_add(value, mask));
+RELOCO_SAFE_MATH [[nodiscard]] inline reloco::result<unsigned long> try_page_up(unsigned long value,
+                                                                               unsigned long page) noexcept {
+  const unsigned long mask = RELOCO_TRY(reloco::checked_sub(page, 1UL));
+  const unsigned long bumped = RELOCO_TRY(reloco::checked_add(value, mask));
   return bumped & ~mask;
 }
 
-[[nodiscard]] inline std::uint64_t page_down(std::uint64_t value, std::uint64_t page) noexcept {
+[[nodiscard]] inline unsigned long page_down(unsigned long value, unsigned long page) noexcept {
   return value & ~(page - 1U);
 }
 
 /// Image layout gathered from the program headers before anything is mapped.
 struct layout {
-  std::uint64_t low = ~std::uint64_t{0};
-  std::uint64_t high = 0;
-  std::uint64_t alignment = 0;
+  unsigned long low = ~0UL;
+  unsigned long high = 0;
+  unsigned long alignment = 0;
   std::size_t loads = 0;
 };
 
@@ -142,11 +142,11 @@ private:
 template <typename Tag>
 [[nodiscard]] reloco::result<void> try_read_exact(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
                                                   typename os::os_backend_traits<Tag>::file_type file,
-                                                  std::uint64_t offset, reloco::span<std::byte> out) noexcept {
+                                                  unsigned long offset, reloco::span<std::byte> out) noexcept {
   std::size_t done = 0;
   while (done < out.size()) {
     const reloco::span<std::byte> rest = RELOCO_TRY(out.try_subspan(done));
-    const std::uint64_t at = RELOCO_TRY(reloco::checked_add(offset, std::uint64_t{done}));
+    const unsigned long at = RELOCO_TRY(reloco::checked_add(offset, static_cast<unsigned long>(done)));
     const std::size_t count = RELOCO_TRY(os::os_backend_traits<Tag>::try_read(ctx, file, at, rest));
     if (count == 0U) {
       return reloco::unexpected(reloco::error::io_error); // the file is shorter than its headers claim
@@ -156,17 +156,17 @@ template <typename Tag>
   return {};
 }
 
-[[nodiscard]] inline reloco::result<layout> try_layout(const elf::elf_file &file, std::uint64_t page) noexcept {
+[[nodiscard]] inline reloco::result<layout> try_layout(const elf::elf_file &file, unsigned long page) noexcept {
   layout result{.alignment = page};
-  std::uint64_t previous_end = 0;
+  unsigned long previous_end = 0;
   for (std::size_t index = 0; index < file.program_header_count(); ++index) {
     const elf::program_header phdr = file.program_header_at(index);
     if (phdr.type != elf::pt_load || phdr.memsz == 0U) {
       continue;
     }
-    const std::uint64_t start = page_down(phdr.vaddr, page);
-    const std::uint64_t end_vaddr = RELOCO_TRY(reloco::checked_add(phdr.vaddr, phdr.memsz));
-    const std::uint64_t end = RELOCO_TRY(try_page_up(end_vaddr, page));
+    const unsigned long start = page_down(phdr.vaddr, page);
+    const unsigned long end_vaddr = RELOCO_TRY(reloco::checked_add(phdr.vaddr, phdr.memsz));
+    const unsigned long end = RELOCO_TRY(try_page_up(end_vaddr, page));
     if (result.loads != 0U && start < previous_end) {
       return reloco::unexpected(reloco::error::unsupported_operation); // two segments share a run-time page
     }
@@ -205,7 +205,7 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
     return reloco::unexpected(reloco::error::unsupported_operation);
   }
 
-  const std::uint64_t page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
+  const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
   const detail::layout layout = RELOCO_TRY(detail::try_layout(elf, page));
   const std::size_t total = RELOCO_TRY(reloco::try_from<std::size_t>(layout.high - layout.low));
   const std::size_t alignment = RELOCO_TRY(reloco::try_from<std::size_t>(layout.alignment));
@@ -216,7 +216,7 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
   RELOCO_RETURN_IF_ERROR(image.segments.try_reserve(layout.loads));
   image.reservation = reservation;
   image.vaddr_base = layout.low;
-  image.load_bias = std::uint64_t{reservation.base} - layout.low; // modular: the image may move down
+  image.load_bias = reservation.base - layout.low; // modular: the image may move down
   image.entry = header.entry;
 
   for (std::size_t index = 0; index < elf.program_header_count(); ++index) {
@@ -248,12 +248,12 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
     }
 
     const os::memory_protection protection = detail::protection_of(phdr.flags);
-    const std::uint64_t start = detail::page_down(phdr.vaddr, page);
-    const std::uint64_t file_end = RELOCO_TRY(reloco::checked_add(phdr.vaddr, phdr.filesz));
-    const std::uint64_t memory_end = RELOCO_TRY(reloco::checked_add(phdr.vaddr, phdr.memsz));
-    const std::uint64_t file_pages_end = RELOCO_TRY(detail::try_page_up(file_end, page));
-    const std::uint64_t memory_pages_end = RELOCO_TRY(detail::try_page_up(memory_end, page));
-    const std::uintptr_t base = reservation.base + static_cast<std::uintptr_t>(start - layout.low);
+    const unsigned long start = detail::page_down(phdr.vaddr, page);
+    const unsigned long file_end = RELOCO_TRY(reloco::checked_add(phdr.vaddr, phdr.filesz));
+    const unsigned long memory_end = RELOCO_TRY(reloco::checked_add(phdr.vaddr, phdr.memsz));
+    const unsigned long file_pages_end = RELOCO_TRY(detail::try_page_up(file_end, page));
+    const unsigned long memory_pages_end = RELOCO_TRY(detail::try_page_up(memory_end, page));
+    const unsigned long base = reservation.base + (start - layout.low);
     // Bytes of the last file page past p_filesz that belong to .bss and must read as zero.
     const bool zero_tail = phdr.filesz != 0U && phdr.memsz > phdr.filesz && file_end != file_pages_end;
     const os::memory_protection writable{.read = true, .write = true, .execute = protection.execute};
@@ -263,7 +263,7 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
                                          .size = RELOCO_TRY(reloco::try_from<std::size_t>(file_pages_end - start))};
       bool copied = true;
       if constexpr (os::can_map_file<Tag>) {
-        const std::uint64_t offset = detail::page_down(phdr.offset, page);
+        const unsigned long offset = detail::page_down(phdr.offset, page);
         RELOCO_RETURN_IF_ERROR(traits::try_map_file(ctx, file, offset, file_pages, zero_tail ? writable : protection));
         copied = false;
       } else {
@@ -291,10 +291,10 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
       }
     }
 
-    const std::uint64_t anonymous_start = phdr.filesz != 0U ? file_pages_end : start;
+    const unsigned long anonymous_start = phdr.filesz != 0U ? file_pages_end : start;
     if (memory_pages_end > anonymous_start) {
       const os::address_range bss{
-          .base = reservation.base + static_cast<std::uintptr_t>(anonymous_start - layout.low),
+          .base = reservation.base + (anonymous_start - layout.low),
           .size = RELOCO_TRY(reloco::try_from<std::size_t>(memory_pages_end - anonymous_start))};
       RELOCO_RETURN_IF_ERROR(traits::try_protect(ctx, bss, protection));
     }
@@ -323,10 +323,10 @@ template <typename Tag>
   if (image.relro.size == 0U) {
     return {};
   }
-  const std::uint64_t page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
-  const std::uint64_t relro_end = RELOCO_TRY(reloco::checked_add(image.relro.vaddr, image.relro.size));
-  const std::uint64_t start = detail::page_down(image.relro.vaddr, page);
-  const std::uint64_t end = detail::page_down(relro_end, page);
+  const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
+  const unsigned long relro_end = RELOCO_TRY(reloco::checked_add(image.relro.vaddr, image.relro.size));
+  const unsigned long start = detail::page_down(image.relro.vaddr, page);
+  const unsigned long end = detail::page_down(relro_end, page);
   if (end <= start) {
     return {}; // less than a page: nothing can be protected without also protecting ordinary data
   }
@@ -335,7 +335,7 @@ template <typename Tag>
   std::size_t holder = image.segments.size();
   for (std::size_t index = 0; index < image.segments.size(); ++index) {
     const elf::segment_access &segment = image.segments[index];
-    const std::uint64_t segment_end = RELOCO_TRY(reloco::checked_add(segment.vaddr, segment.size));
+    const unsigned long segment_end = RELOCO_TRY(reloco::checked_add(segment.vaddr, segment.size));
     if (segment.writable && image.relro.vaddr >= segment.vaddr && image.relro.vaddr < segment_end) {
       holder = index;
       break;
@@ -346,17 +346,17 @@ template <typename Tag>
   }
   RELOCO_RETURN_IF_ERROR(image.segments.try_reserve(image.segments.size() + 2U));
 
-  const std::uint64_t runtime_start = image.runtime(start);
-  const std::uintptr_t base = RELOCO_TRY(reloco::try_from<std::uintptr_t>(runtime_start));
+  const unsigned long runtime_start = image.runtime(start);
+  const unsigned long base = RELOCO_TRY(reloco::try_from<unsigned long>(runtime_start));
   const std::size_t length = RELOCO_TRY(reloco::try_from<std::size_t>(end - start));
   RELOCO_RETURN_IF_ERROR(traits::try_protect(ctx, os::address_range{.base = base, .size = length},
                                              os::memory_protection{.read = true}));
 
   // Capacity is reserved, so nothing below can fail.
   const elf::segment_access segment = image.segments[holder];
-  const std::uint64_t segment_end = segment.vaddr + segment.size;
-  const std::uint64_t window_start = start > segment.vaddr ? start : segment.vaddr;
-  const std::uint64_t window_end = end < segment_end ? end : segment_end;
+  const unsigned long segment_end = segment.vaddr + segment.size;
+  const unsigned long window_start = start > segment.vaddr ? start : segment.vaddr;
+  const unsigned long window_end = end < segment_end ? end : segment_end;
   image.segments[holder] =
       elf::segment_access{.vaddr = window_start, .size = window_end - window_start, .writable = false};
   if (window_start > segment.vaddr) {

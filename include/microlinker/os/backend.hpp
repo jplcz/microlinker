@@ -72,7 +72,7 @@ namespace microlinker::os {
 
 /** @brief A range of addresses in the address space images are loaded into. */
 struct RELOCO_COPYABLE address_range {
-  std::uintptr_t base = 0;
+  unsigned long base = 0;
   std::size_t size = 0;
 };
 
@@ -88,9 +88,9 @@ struct RELOCO_POINTER RELOCO_COPYABLE image_info {
   reloco::string_view path{};      ///< Path the image was opened from; borrowed for the call only.
   reloco::string_view soname{};    ///< `DT_SONAME`, empty if absent; borrowed for the call only.
   address_range mapping{};         ///< The whole reservation.
-  std::uintptr_t load_bias = 0;    ///< Added to every `p_vaddr` of the image.
-  std::uintptr_t dynamic = 0;      ///< Run-time address of `PT_DYNAMIC`, 0 if absent.
-  std::uintptr_t entry = 0;        ///< Run-time entry point, 0 if none.
+  unsigned long load_bias = 0;    ///< Added to every `p_vaddr` of the image.
+  unsigned long dynamic = 0;      ///< Run-time address of `PT_DYNAMIC`, 0 if absent.
+  unsigned long entry = 0;        ///< Run-time entry point, 0 if none.
   std::uint16_t machine = 0;       ///< `e_machine`.
 };
 
@@ -114,10 +114,10 @@ enum class image_role : std::uint8_t {
  */
 struct RELOCO_POINTER RELOCO_COPYABLE preloaded_image {
   image_role role = image_role::library;
-  std::uintptr_t header = 0; ///< Address of the ELF header, 0 if the kernel did not say.
-  std::uintptr_t phdr = 0;   ///< Address of the program header table, 0 to read it through `header`.
+  unsigned long header = 0; ///< Address of the ELF header, 0 if the kernel did not say.
+  unsigned long phdr = 0;   ///< Address of the program header table, 0 to read it through `header`.
   std::size_t phnum = 0;     ///< Program header count (with `phdr`).
-  std::uintptr_t entry = 0;  ///< Run-time entry point, 0 if none or unknown.
+  unsigned long entry = 0;  ///< Run-time entry point, 0 if none or unknown.
   bool relocated = false;    ///< The kernel already applied the image's relocations.
   reloco::string_view path{}; ///< Path or name, empty if unknown; borrowed from the backend context.
 };
@@ -133,7 +133,7 @@ struct RELOCO_POINTER RELOCO_COPYABLE preloaded_image {
 struct RELOCO_POINTER RELOCO_COPYABLE relro_key {
   reloco::string_view soname{};       ///< `DT_SONAME` or path; borrowed for the call only.
   reloco::span<const std::byte> identity{}; ///< Content identity, such as the GNU build ID; borrowed for the call.
-  std::uintptr_t load_bias = 0;
+  unsigned long load_bias = 0;
   std::uint64_t dependencies = 0;
 };
 
@@ -171,7 +171,7 @@ concept os_backend =
              reloco::value_ref<const typename os_backend_traits<Tag>::context_type> cctx,
              typename os_backend_traits<Tag>::file_type file, std::size_t size, std::uint64_t offset,
              address_range range, memory_protection protection, reloco::string_view path,
-             reloco::span<std::byte> out, std::uintptr_t address, int status, const wait_word &word,
+             reloco::span<std::byte> out, unsigned long address, int status, const wait_word &word,
              std::uint32_t expected) {
       { os_backend_traits<Tag>::page_size(cctx) } noexcept -> std::same_as<std::size_t>;
       { os_backend_traits<Tag>::try_reserve(ctx, size, size) } noexcept -> std::same_as<reloco::result<address_range>>;
@@ -191,7 +191,7 @@ concept os_backend =
       { os_backend_traits<Tag>::wait(ctx, word, expected) } noexcept -> std::same_as<void>;
       { os_backend_traits<Tag>::wake_one(ctx, word) } noexcept -> std::same_as<void>;
       { os_backend_traits<Tag>::wake_all(ctx, word) } noexcept -> std::same_as<void>;
-      { os_backend_traits<Tag>::current_thread(cctx) } noexcept -> std::same_as<std::uintptr_t>;
+      { os_backend_traits<Tag>::current_thread(cctx) } noexcept -> std::same_as<unsigned long>;
     };
 
 /**

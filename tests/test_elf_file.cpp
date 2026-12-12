@@ -22,9 +22,9 @@ using microlinker::test::build;
 using microlinker::test::image_buffer;
 using microlinker::test::test_image;
 
-constexpr elf::program_header load_segment(std::uint32_t flags, std::uint64_t offset, std::uint64_t vaddr,
-                                           std::uint64_t filesz, std::uint64_t memsz,
-                                           std::uint64_t align = 0x1000) noexcept {
+constexpr elf::program_header load_segment(std::uint32_t flags, unsigned long offset, unsigned long vaddr,
+                                           unsigned long filesz, unsigned long memsz,
+                                           unsigned long align = 0x1000) noexcept {
   return elf::program_header{.type = elf::pt_load,
                              .flags = flags,
                              .offset = offset,

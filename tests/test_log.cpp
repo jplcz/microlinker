@@ -55,7 +55,7 @@ template <> struct microlinker::os::os_backend_traits<capture_backend_tag> {
     return reloco::unexpected(reloco::error::bad_file_descriptor);
   }
   static void close(reloco::value_ref<context_type>, file_type) noexcept {}
-  static reloco::result<void> try_set_thread_pointer(reloco::value_ref<context_type>, std::uintptr_t) noexcept {
+  static reloco::result<void> try_set_thread_pointer(reloco::value_ref<context_type>, unsigned long) noexcept {
     return {};
   }
   static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text) noexcept {
@@ -65,7 +65,7 @@ template <> struct microlinker::os::os_backend_traits<capture_backend_tag> {
   static void wait(reloco::value_ref<context_type>, const wait_word &, std::uint32_t) noexcept {}
   static void wake_one(reloco::value_ref<context_type>, const wait_word &) noexcept {}
   static void wake_all(reloco::value_ref<context_type>, const wait_word &) noexcept {}
-  static std::uintptr_t current_thread(reloco::value_ref<const context_type>) noexcept { return 1; }
+  static unsigned long current_thread(reloco::value_ref<const context_type>) noexcept { return 1; }
 };
 
 namespace {

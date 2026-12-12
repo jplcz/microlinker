@@ -85,6 +85,10 @@ set_target_properties(jplcz_microlinker PROPERTIES
     # The dynamic loader is itself a position-independent image that relocates itself before running C++ code.
     POSITION_INDEPENDENT_CODE ON
     CXX_EXTENSIONS OFF
+    # Nothing is exported unless marked MICROLINKER_RTLD_ABI (config.hpp); the no_exports test checks it.
+    CXX_VISIBILITY_PRESET hidden
+    C_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
 )
 target_compile_features(jplcz_microlinker PUBLIC cxx_std_20)
 target_include_directories(jplcz_microlinker PUBLIC
@@ -121,6 +125,9 @@ if(JPLCZ_MICROLINKER_OS STREQUAL "linux")
         EXPORT_NAME os_linux
         POSITION_INDEPENDENT_CODE ON
         CXX_EXTENSIONS OFF
+        CXX_VISIBILITY_PRESET hidden
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
     )
     target_link_libraries(jplcz_microlinker_os_linux
         PUBLIC jplcz_microlinker

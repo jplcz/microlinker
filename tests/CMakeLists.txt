@@ -153,6 +153,23 @@ if(TARGET jplcz_microlinker_os_linux)
         MICROLINKER_FIXTURE_TLS_LIB="$<TARGET_FILE:jplcz_microlinker_fixture_tls_lib>"
         MICROLINKER_FIXTURE_TLS_USER="$<TARGET_FILE:jplcz_microlinker_fixture_tls_user>"
         MICROLINKER_FIXTURE_TLS_DYN="$<TARGET_FILE:jplcz_microlinker_fixture_tls_dyn>")
+    # tls_dyn again, reaching TLS through descriptors: x86-64 and RISC-V default to __tls_get_addr. 64-bit only,
+    # like microlinker's dynamic descriptors.
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        include(CheckCXXCompilerFlag)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+            set(_tls_desc_flag -mtls-dialect=gnu2)
+        else()
+            set(_tls_desc_flag -mtls-dialect=desc)
+        endif()
+        check_cxx_compiler_flag(${_tls_desc_flag} JPLCZ_MICROLINKER_HAVE_TLS_DESC_DIALECT)
+        if(JPLCZ_MICROLINKER_HAVE_TLS_DESC_DIALECT)
+            _microlinker_fixture(tls_dyn_desc tls_dyn.cpp .)
+            target_compile_options(jplcz_microlinker_fixture_tls_dyn_desc PRIVATE ${_tls_desc_flag})
+            target_compile_definitions(jplcz_microlinker_tests PRIVATE
+                MICROLINKER_FIXTURE_TLS_DYN_DESC="$<TARGET_FILE:jplcz_microlinker_fixture_tls_dyn_desc>")
+        endif()
+    endif()
     target_sources(jplcz_microlinker_tests PRIVATE test_tls.cpp)
     set_source_files_properties(test_tls.cpp PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # a raw thread stack for clone()
@@ -227,4 +244,18 @@ if(JPLCZ_MICROLINKER_OBJDUMP)
                      "-DARCHIVES=${_no_simd_archives}" -P "${CMAKE_CURRENT_SOURCE_DIR}/check_no_simd.cmake")
 else()
     message(WARNING "microlinker: no objdump found; the no-SIMD check is skipped")
+endif()
+
+# Only MICROLINKER_RTLD_ABI symbols are exported, and only from the dynamic loader itself: in this build, none.
+find_program(JPLCZ_MICROLINKER_READELF NAMES llvm-readelf-24 llvm-readelf ${CMAKE_READELF} readelf)
+if(JPLCZ_MICROLINKER_READELF)
+    set(_export_archives "$<TARGET_FILE:jplcz_microlinker>" "$<TARGET_FILE:jplcz_microlinker_runtime>")
+    if(TARGET jplcz_microlinker_os_linux)
+        list(APPEND _export_archives "$<TARGET_FILE:jplcz_microlinker_os_linux>")
+    endif()
+    add_test(NAME jplcz_microlinker_no_exports
+             COMMAND "${CMAKE_COMMAND}" "-DREADELF=${JPLCZ_MICROLINKER_READELF}" "-DARCHIVES=${_export_archives}"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/check_no_exports.cmake")
+else()
+    message(WARNING "microlinker: no readelf found; the export check is skipped")
 endif()

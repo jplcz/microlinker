@@ -102,7 +102,7 @@ template <> struct arch_traits<arch_id::x86> {
   };
   static constexpr tls_variant tls = tls_variant::variant_2;
   static constexpr std::size_t tls_tcb_size = 0;
-  static constexpr std::uint64_t tls_dtv_offset = 0;
+  static constexpr unsigned long tls_dtv_offset = 0;
   static constexpr std::ptrdiff_t tls_dtv_slot = 4;
 };
 
@@ -126,7 +126,7 @@ template <> struct arch_traits<arch_id::x86_64> {
   };
   static constexpr tls_variant tls = tls_variant::variant_2;
   static constexpr std::size_t tls_tcb_size = 0;
-  static constexpr std::uint64_t tls_dtv_offset = 0;
+  static constexpr unsigned long tls_dtv_offset = 0;
   static constexpr std::ptrdiff_t tls_dtv_slot = 8;
 };
 
@@ -150,7 +150,7 @@ template <> struct arch_traits<arch_id::arm> {
   };
   static constexpr tls_variant tls = tls_variant::variant_1;
   static constexpr std::size_t tls_tcb_size = 8;
-  static constexpr std::uint64_t tls_dtv_offset = 0;
+  static constexpr unsigned long tls_dtv_offset = 0;
   static constexpr std::ptrdiff_t tls_dtv_slot = 0;
 };
 
@@ -174,7 +174,7 @@ template <> struct arch_traits<arch_id::aarch64> {
   };
   static constexpr tls_variant tls = tls_variant::variant_1;
   static constexpr std::size_t tls_tcb_size = 16;
-  static constexpr std::uint64_t tls_dtv_offset = 0;
+  static constexpr unsigned long tls_dtv_offset = 0;
   static constexpr std::ptrdiff_t tls_dtv_slot = 0;
 };
 
@@ -198,7 +198,7 @@ template <> struct arch_traits<arch_id::riscv32> {
   };
   static constexpr tls_variant tls = tls_variant::variant_1;
   static constexpr std::size_t tls_tcb_size = 0;
-  static constexpr std::uint64_t tls_dtv_offset = 0x800;
+  static constexpr unsigned long tls_dtv_offset = 0x800;
   static constexpr std::ptrdiff_t tls_dtv_slot = -4;
 };
 
@@ -222,7 +222,7 @@ template <> struct arch_traits<arch_id::riscv64> {
   };
   static constexpr tls_variant tls = tls_variant::variant_1;
   static constexpr std::size_t tls_tcb_size = 0;
-  static constexpr std::uint64_t tls_dtv_offset = 0x800;
+  static constexpr unsigned long tls_dtv_offset = 0x800;
   static constexpr std::ptrdiff_t tls_dtv_slot = -8;
 };
 

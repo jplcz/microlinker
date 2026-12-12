@@ -49,8 +49,8 @@ struct RELOCO_COPYABLE symbol {
   std::uint8_t info = 0;
   std::uint8_t other = 0;
   std::uint16_t shndx = shn_undef;
-  std::uint64_t value = 0;
-  std::uint64_t size = 0;
+  unsigned long value = 0;
+  unsigned long size = 0;
 
   [[nodiscard]] std::uint8_t binding() const noexcept { return static_cast<std::uint8_t>(info >> 4U); }
   [[nodiscard]] std::uint8_t type() const noexcept { return static_cast<std::uint8_t>(info & 0xfU); }
@@ -72,7 +72,7 @@ struct RELOCO_COPYABLE symbol_match {
 /** @brief Symbol `index` of the dynamic symbol table. */
 [[nodiscard]] reloco::result<symbol> try_read_symbol(const image_view &image RELOCO_COPIES,
                                                      const dynamic_info &dynamic RELOCO_COPIES,
-                                                     std::uint64_t index) noexcept;
+                                                     unsigned long index) noexcept;
 
 /** @brief The name of `sym`. */
 [[nodiscard]] reloco::result<reloco::string_view> try_symbol_name(const image_view &image RELOCO_COPIES,

@@ -17,7 +17,8 @@ upstream paths and licence notices. Do not edit them here.
 They compile against the target's own C headers, which are a build requirement anyway (nothing from the target's
 libc is linked). `compat/` supplies only the FreeBSD-specific names other libcs lack:
 
-- `<machine/asm.h>` (`ENTRY`/`END`, with hidden symbols);
+- `<machine/asm.h>` (`ENTRY`/`END`, with hidden symbols; it also hides the weak alias the build names in
+  `MICROLINKER_HIDDEN_ALIAS`, for upstream files that define one outside `ENTRY`);
 - `<sys/limits.h>` (`LONG_BIT`);
 - `freebsd_compat.h`, force-included into the C files: `__weak_reference`, `LONG_BIT`, and `<stdint.h>` for
   `uintptr_t`, which FreeBSD's `<sys/types.h>` provides.

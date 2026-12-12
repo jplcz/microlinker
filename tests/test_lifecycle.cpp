@@ -80,10 +80,10 @@ protected:
   /// Start of the RELRO page of `id`, or 0 if the object has no whole RELRO page.
   static std::uintptr_t relro_page(loader &ld, rtld::object_id id) {
     const rtld::mapped_image &image = ld.object(id).image;
-    const std::uint64_t page = 4096;
-    const std::uint64_t start = image.relro.vaddr & ~(page - 1U);
-    const std::uint64_t end = (image.relro.vaddr + image.relro.size) & ~(page - 1U);
-    return end > start ? static_cast<std::uintptr_t>(image.runtime(start)) : 0U;
+    const unsigned long page = 4096;
+    const unsigned long start = image.relro.vaddr & ~(page - 1U);
+    const unsigned long end = (image.relro.vaddr + image.relro.size) & ~(page - 1U);
+    return end > start ? image.runtime(start) : 0U;
   }
 
   backend::context_type context_{};

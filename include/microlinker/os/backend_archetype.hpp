@@ -64,13 +64,13 @@ template <> struct os_backend_traits<archetype_backend_tag> {
                                                             reloco::span<std::byte> out RELOCO_COPIES) noexcept;
   static void close(reloco::value_ref<context_type> ctx, file_type file) noexcept;
   [[nodiscard]] static reloco::result<void> try_set_thread_pointer(reloco::value_ref<context_type> ctx,
-                                                                   std::uintptr_t address) noexcept;
+                                                                   unsigned long address) noexcept;
   static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text RELOCO_COPIES) noexcept;
   [[noreturn]] static void terminate(reloco::value_ref<context_type> ctx, int status) noexcept;
   static void wait(reloco::value_ref<context_type> ctx, const wait_word &word, std::uint32_t expected) noexcept;
   static void wake_one(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept;
   static void wake_all(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept;
-  [[nodiscard]] static std::uintptr_t current_thread(reloco::value_ref<const context_type> ctx) noexcept;
+  [[nodiscard]] static unsigned long current_thread(reloco::value_ref<const context_type> ctx) noexcept;
 
   // Optional.
   [[nodiscard]] static reloco::result<void> try_map_file(reloco::value_ref<context_type> ctx, file_type file,

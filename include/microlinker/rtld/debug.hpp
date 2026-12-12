@@ -26,12 +26,6 @@
 
 #include <cstdint>
 
-#if defined(MICROLINKER_BUILDING_RTLD)
-#define MICROLINKER_RTLD_ABI __attribute__((visibility("default")))
-#else
-#define MICROLINKER_RTLD_ABI __attribute__((visibility("hidden")))
-#endif
-
 // The debugger ABI is C: these structures are read by debuggers out of process, so their members are the raw
 // pointers <link.h> defines (CODING_STANDARDS 6.8 allows raw pointers at an extern "C" boundary). The loader
 // builds and walks them only through the functions declared below.

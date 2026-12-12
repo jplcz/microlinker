@@ -34,20 +34,20 @@ namespace microlinker::rtld {
 
 /** @brief The argument of `__tls_get_addr` (`tls_index` in the psABIs). */
 struct tls_index {
-  std::uintptr_t module = 0;
-  std::uintptr_t offset = 0;
+  unsigned long module = 0;
+  unsigned long offset = 0;
 };
 
 /** @brief DTV words before `dtv[0]`. */
 inline constexpr std::size_t dtv_header_words = 3;
 
 /** @brief Called by `__tls_get_addr` when the DTV cannot answer; returns the address of `offset` in `module`. */
-using tls_slow_path = void *(*)(void *context, std::uintptr_t thread_pointer, std::uintptr_t module,
-                                std::uintptr_t offset) noexcept;
+using tls_slow_path = void *(*)(void *context, unsigned long thread_pointer, unsigned long module,
+                                unsigned long offset) noexcept;
 
 /** @brief The process's TLS generation, bumped whenever a TLS module is added. A DTV is current when its
  *         `dtv[0]` equals it. */
-[[nodiscard]] std::atomic<std::uintptr_t> &tls_generation() noexcept;
+[[nodiscard]] std::atomic<unsigned long> &tls_generation() noexcept;
 
 /** @brief The slow path `__tls_get_addr` calls, installed by the active loader. */
 [[nodiscard]] std::atomic<tls_slow_path> &tls_slow_path_hook() noexcept;
@@ -56,8 +56,8 @@ using tls_slow_path = void *(*)(void *context, std::uintptr_t thread_pointer, st
 [[nodiscard]] std::atomic<void *> &tls_slow_path_context() noexcept;
 
 /** @brief The calling thread's thread pointer. */
-[[nodiscard]] inline std::uintptr_t read_thread_pointer() noexcept {
-  std::uintptr_t tp = 0;
+[[nodiscard]] inline unsigned long read_thread_pointer() noexcept {
+  unsigned long tp = 0;
 #if defined(__x86_64__)
   __asm__("movq %%fs:0, %0" : "=r"(tp)); // the TCB's self pointer
 #elif defined(__i386__)
@@ -81,12 +81,20 @@ inline constexpr bool has_tlsdesc_static = true;
 inline constexpr bool has_tlsdesc_static = false;
 #endif
 
+/** @brief Whether this architecture has `microlinker_tlsdesc_dynamic` (TLS descriptors for blocks allocated on
+ *         first use). It packs its argument into one word (`tlsdesc_module_shift`), so 64-bit only. */
+#if defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
+inline constexpr bool has_tlsdesc_dynamic = true;
+#else
+inline constexpr bool has_tlsdesc_dynamic = false;
+#endif
+
 } // namespace microlinker::rtld
 
 extern "C" {
 
 /** @brief `__tls_get_addr`. A loader built as `ld.so` exports it under that name. */
-void *microlinker_tls_get_addr(microlinker::rtld::tls_index *index) noexcept;
+MICROLINKER_RTLD_ABI void *microlinker_tls_get_addr(microlinker::rtld::tls_index *index) noexcept;
 
 /**
  * @brief TLS descriptor resolver for a module in static TLS: returns the descriptor's argument, the variable's
@@ -94,6 +102,17 @@ void *microlinker_tls_get_addr(microlinker::rtld::tls_index *index) noexcept;
  *        preserves every register but the result). Only its address is used; never call it from C++.
  */
 void microlinker_tlsdesc_static() noexcept;
+
+/**
+ * @brief TLS descriptor resolver for any module: the argument packs the module id and the offset in its block
+ *        (`tlsdesc_module_shift`), and the result is the variable's address minus the thread pointer, allocating
+ *        the block on first use. Assembly that saves the general registers the C++ code may clobber; the loader
+ *        is built without SIMD or FP registers, so those survive untouched. Never call it from C++.
+ */
+void microlinker_tlsdesc_dynamic() noexcept;
+
+/** @brief The C++ half of `microlinker_tlsdesc_dynamic`: takes the descriptor's address. */
+__attribute__((visibility("hidden"))) unsigned long microlinker_tlsdesc_resolve(const unsigned long *descriptor) noexcept;
 
 #if defined(__i386__)
 /** @brief `___tls_get_addr`: `__tls_get_addr` with its argument in `%eax`, as i386 code calls it. Assembly. */

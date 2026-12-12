@@ -29,18 +29,20 @@ template <typename T>
   return reader.try_read_be<T>();
 }
 
-/// Reads an address/offset/size field: 4 bytes in ELF32, 8 bytes in ELF64, widened to 64 bits.
-[[nodiscard]] reloco::result<std::uint64_t> try_read_word(reloco::byte_reader &reader, elf_class file_class,
+/// Reads an address/offset/size field (4 bytes in ELF32, 8 in ELF64) as a native word. An ELF64 value that does
+/// not fit a 32-bit host's word fails: such an image cannot run there anyway.
+[[nodiscard]] reloco::result<unsigned long> try_read_word(reloco::byte_reader &reader, elf_class file_class,
                                                           reloco::byte_order order) noexcept {
   if (file_class == elf_class::elf64) {
-    return try_read<std::uint64_t>(reader, order);
+    const std::uint64_t word = RELOCO_TRY(try_read<std::uint64_t>(reader, order));
+    return reloco::try_from<unsigned long>(word);
   }
   const std::uint32_t word = RELOCO_TRY(try_read<std::uint32_t>(reader, order));
-  return std::uint64_t{word};
+  return static_cast<unsigned long>(word);
 }
 
-[[nodiscard]] bool is_power_of_two_or_zero(std::uint64_t value) noexcept {
-  return __builtin_popcountll(value) <= 1;
+[[nodiscard]] bool is_power_of_two_or_zero(unsigned long value) noexcept {
+  return __builtin_popcountl(value) <= 1;
 }
 
 [[nodiscard]] reloco::result<file_header> try_read_identification(reloco::byte_reader &reader) noexcept {
@@ -124,9 +126,9 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate_program_header_
   if (header.phentsize != expected_phentsize) {
     return reloco::unexpected(reloco::error::invalid_argument);
   }
-  const std::uint64_t table_size = RELOCO_TRY(
-      reloco::checked_mul(std::uint64_t{header.phnum}, std::uint64_t{header.phentsize}));
-  const std::uint64_t table_end = RELOCO_TRY(reloco::checked_add(header.phoff, table_size));
+  const unsigned long table_size = RELOCO_TRY(
+      reloco::checked_mul(static_cast<unsigned long>(header.phnum), static_cast<unsigned long>(header.phentsize)));
+  const unsigned long table_end = RELOCO_TRY(reloco::checked_add(header.phoff, table_size));
   if (table_end > image_size) {
     return reloco::unexpected(reloco::error::out_of_bounds);
   }
@@ -139,9 +141,9 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate_program_header_
   if (index >= header.phnum) {
     return reloco::unexpected(reloco::error::out_of_bounds);
   }
-  const std::uint64_t entry_offset = RELOCO_TRY(reloco::checked_mul(std::uint64_t{index},
-                                                                    std::uint64_t{header.phentsize}));
-  const std::uint64_t offset = RELOCO_TRY(reloco::checked_add(header.phoff, entry_offset));
+  const unsigned long entry_offset = RELOCO_TRY(reloco::checked_mul(static_cast<unsigned long>(index),
+                                                                    static_cast<unsigned long>(header.phentsize)));
+  const unsigned long offset = RELOCO_TRY(reloco::checked_add(header.phoff, entry_offset));
   reloco::byte_reader reader(image);
   const std::size_t position = RELOCO_TRY(reloco::try_from<std::size_t>(offset));
   RELOCO_RETURN_IF_ERROR(reader.try_seek(position));
@@ -166,19 +168,21 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate_program_header_
 }
 
 /// Exclusive end of `segment`'s address range, after checking that it fits the address space of its class.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_address_end(const program_header &segment,
+RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_address_end(const program_header &segment,
                                                                             elf_class file_class) noexcept {
-  const std::uint64_t end = RELOCO_TRY(reloco::checked_add(segment.vaddr, segment.memsz));
-  if (file_class == elf_class::elf32 && end > elf32_address_limit) {
-    return reloco::unexpected(reloco::error::integer_overflow);
+  const unsigned long end = RELOCO_TRY(reloco::checked_add(segment.vaddr, segment.memsz));
+  if constexpr (sizeof(unsigned long) > 4U) { // on a 32-bit host checked_add above already enforces the limit
+    if (file_class == elf_class::elf32 && std::uint64_t{end} > elf32_address_limit) {
+      return reloco::unexpected(reloco::error::integer_overflow);
+    }
   }
   return end;
 }
 
 /// Checks one segment against the file; returns the exclusive end of its address range.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t>
+RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long>
 try_validate_segment(std::uint64_t file_size, const program_header &segment, elf_class file_class) noexcept {
-  const std::uint64_t file_end = RELOCO_TRY(reloco::checked_add(segment.offset, segment.filesz));
+  const unsigned long file_end = RELOCO_TRY(reloco::checked_add(segment.offset, segment.filesz));
   if (file_end > file_size) {
     return reloco::unexpected(reloco::error::out_of_bounds);
   }
@@ -189,7 +193,7 @@ try_validate_segment(std::uint64_t file_size, const program_header &segment, elf
     return reloco::unexpected(reloco::error::invalid_argument);
   }
   if (segment.type == pt_load && segment.align > 1U) {
-    const std::uint64_t mask = RELOCO_TRY(reloco::checked_sub(segment.align, std::uint64_t{1}));
+    const unsigned long mask = RELOCO_TRY(reloco::checked_sub(segment.align, 1UL));
     if ((segment.vaddr & mask) != (segment.offset & mask)) {
       return reloco::unexpected(reloco::error::invalid_argument);
     }
@@ -206,10 +210,10 @@ reloco::result<elf_file> elf_file::try_parse(reloco::span<const std::byte> image
   const file_header header = RELOCO_TRY(try_read_file_header(image));
   RELOCO_RETURN_IF_ERROR(try_validate_program_header_table(image.size(), header));
 
-  std::uint64_t previous_load_end = 0;
+  unsigned long previous_load_end = 0;
   for (std::size_t index = 0; index < header.phnum; ++index) {
     const program_header segment = RELOCO_TRY(try_read_program_header(image, header, index));
-    const std::uint64_t address_end = RELOCO_TRY(try_validate_segment(file_size, segment, header.file_class));
+    const unsigned long address_end = RELOCO_TRY(try_validate_segment(file_size, segment, header.file_class));
     if (segment.type == pt_load) {
       if (segment.vaddr < previous_load_end) {
         return reloco::unexpected(reloco::error::invalid_argument);

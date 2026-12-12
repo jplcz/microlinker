@@ -127,14 +127,14 @@ inline constexpr std::int64_t dt_verneed = 0x6ffffffe;
 inline constexpr std::int64_t dt_verneednum = 0x6fffffff;
 
 // DT_FLAGS / DT_FLAGS_1 bits the loader honours.
-inline constexpr std::uint64_t df_origin = 0x1;
-inline constexpr std::uint64_t df_symbolic = 0x2;
-inline constexpr std::uint64_t df_textrel = 0x4;
-inline constexpr std::uint64_t df_bind_now = 0x8;
-inline constexpr std::uint64_t df_static_tls = 0x10;
-inline constexpr std::uint64_t df_1_now = 0x1;
-inline constexpr std::uint64_t df_1_nodelete = 0x8;
-inline constexpr std::uint64_t df_1_noopen = 0x40;
-inline constexpr std::uint64_t df_1_pie = 0x08000000;
+inline constexpr unsigned long df_origin = 0x1;
+inline constexpr unsigned long df_symbolic = 0x2;
+inline constexpr unsigned long df_textrel = 0x4;
+inline constexpr unsigned long df_bind_now = 0x8;
+inline constexpr unsigned long df_static_tls = 0x10;
+inline constexpr unsigned long df_1_now = 0x1;
+inline constexpr unsigned long df_1_nodelete = 0x8;
+inline constexpr unsigned long df_1_noopen = 0x40;
+inline constexpr unsigned long df_1_pie = 0x08000000;
 
 } // namespace microlinker::elf

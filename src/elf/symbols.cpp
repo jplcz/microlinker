@@ -59,16 +59,16 @@ namespace {
 }
 
 /// Address `base + index * scale`, checked.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_element(std::uint64_t base, std::uint64_t index,
-                                                                        std::uint64_t scale) noexcept {
-  const std::uint64_t offset = RELOCO_TRY(reloco::checked_mul(index, scale));
+RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_element(unsigned long base, unsigned long index,
+                                                                        unsigned long scale) noexcept {
+  const unsigned long offset = RELOCO_TRY(reloco::checked_mul(index, scale));
   return reloco::checked_add(base, offset);
 }
 
 /// 32-bit word `index` of the table at `base`.
-[[nodiscard]] reloco::result<std::uint32_t> try_u32(const image_view &image, std::uint64_t base,
-                                                    std::uint64_t index) noexcept {
-  const std::uint64_t at = RELOCO_TRY(try_element(base, index, 4));
+[[nodiscard]] reloco::result<std::uint32_t> try_u32(const image_view &image, unsigned long base,
+                                                    unsigned long index) noexcept {
+  const unsigned long at = RELOCO_TRY(try_element(base, index, 4));
   return image.try_read_u32(at);
 }
 
@@ -77,7 +77,7 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_element(std::ui
 [[nodiscard]] reloco::result<symbol_match> try_find_gnu(const image_view &image, const dynamic_info &dynamic,
                                                         reloco::string_view name,
                                                         const version_request &version) noexcept {
-  const std::uint64_t table = dynamic.gnu_hash;
+  const unsigned long table = dynamic.gnu_hash;
   const std::uint32_t nbuckets = RELOCO_TRY(try_u32(image, table, 0));
   const std::uint32_t symoffset = RELOCO_TRY(try_u32(image, table, 1));
   const std::uint32_t bloom_size = RELOCO_TRY(try_u32(image, table, 2));
@@ -87,21 +87,21 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_element(std::ui
   }
 
   const std::uint32_t hash = gnu_hash(name);
-  const std::uint64_t word = image.word_size();
-  const std::uint64_t word_bits = word * 8U;
-  const std::uint64_t bloom = RELOCO_TRY(try_element(table, 4, 4));
-  const std::uint64_t bloom_index = (std::uint64_t{hash} / word_bits) % std::uint64_t{bloom_size};
-  const std::uint64_t bloom_at = RELOCO_TRY(try_element(bloom, bloom_index, word));
-  const std::uint64_t bloom_word = RELOCO_TRY(image.try_read_word(bloom_at));
-  const std::uint64_t bit_low = std::uint64_t{hash} % word_bits;
-  const std::uint64_t bit_high = (std::uint64_t{hash} >> (bloom_shift & 31U)) % word_bits;
-  const std::uint64_t mask = (std::uint64_t{1} << bit_low) | (std::uint64_t{1} << bit_high);
+  const unsigned long word = image.word_size();
+  const unsigned long word_bits = word * 8U;
+  const unsigned long bloom = RELOCO_TRY(try_element(table, 4, 4));
+  const unsigned long bloom_index = (static_cast<unsigned long>(hash) / word_bits) % static_cast<unsigned long>(bloom_size);
+  const unsigned long bloom_at = RELOCO_TRY(try_element(bloom, bloom_index, word));
+  const unsigned long bloom_word = RELOCO_TRY(image.try_read_word(bloom_at));
+  const unsigned long bit_low = static_cast<unsigned long>(hash) % word_bits;
+  const unsigned long bit_high = (static_cast<unsigned long>(hash) >> (bloom_shift & 31U)) % word_bits;
+  const unsigned long mask = (1UL << bit_low) | (1UL << bit_high);
   if ((bloom_word & mask) != mask) {
     return reloco::unexpected(reloco::error::not_found);
   }
 
-  const std::uint64_t buckets = RELOCO_TRY(try_element(bloom, bloom_size, word));
-  const std::uint64_t chains = RELOCO_TRY(try_element(buckets, nbuckets, 4));
+  const unsigned long buckets = RELOCO_TRY(try_element(bloom, bloom_size, word));
+  const unsigned long chains = RELOCO_TRY(try_element(buckets, nbuckets, 4));
   std::uint32_t index = RELOCO_TRY(try_u32(image, buckets, hash % nbuckets));
   if (index < symoffset) {
     return reloco::unexpected(reloco::error::not_found);
@@ -126,14 +126,14 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_element(std::ui
 [[nodiscard]] reloco::result<symbol_match> try_find_sysv(const image_view &image, const dynamic_info &dynamic,
                                                          reloco::string_view name,
                                                          const version_request &version) noexcept {
-  const std::uint64_t table = dynamic.hash;
+  const unsigned long table = dynamic.hash;
   const std::uint32_t nbucket = RELOCO_TRY(try_u32(image, table, 0));
   const std::uint32_t nchain = RELOCO_TRY(try_u32(image, table, 1));
   if (nbucket == 0U) {
     return reloco::unexpected(reloco::error::not_found);
   }
-  const std::uint64_t buckets = RELOCO_TRY(try_element(table, 2, 4));
-  const std::uint64_t chains = RELOCO_TRY(try_element(buckets, nbucket, 4));
+  const unsigned long buckets = RELOCO_TRY(try_element(table, 2, 4));
+  const unsigned long chains = RELOCO_TRY(try_element(buckets, nbucket, 4));
   std::uint32_t index = RELOCO_TRY(try_u32(image, buckets, sysv_hash(name) % nbucket));
   // A chain visits each of the nchain symbols at most once; more steps than that means a cycle.
   for (std::uint32_t steps = 0; index != 0U; ++steps) {
@@ -173,18 +173,18 @@ std::uint32_t sysv_hash(reloco::string_view name) noexcept {
 }
 
 reloco::result<symbol> try_read_symbol(const image_view &image, const dynamic_info &dynamic,
-                                       std::uint64_t index) noexcept {
+                                       unsigned long index) noexcept {
   if (dynamic.symtab == 0U) {
     return reloco::unexpected(reloco::error::not_found);
   }
-  const std::uint64_t at = RELOCO_TRY(try_element(dynamic.symtab, index, dynamic_info::symbol_size(image.file_class())));
+  const unsigned long at = RELOCO_TRY(try_element(dynamic.symtab, index, dynamic_info::symbol_size(image.file_class())));
   // Field offsets of Elf64_Sym / Elf32_Sym.
   const bool is64 = image.file_class() == elf_class::elf64;
-  const std::uint64_t info_at = RELOCO_TRY(reloco::checked_add(at, std::uint64_t{is64 ? 4U : 12U}));
-  const std::uint64_t other_at = RELOCO_TRY(reloco::checked_add(at, std::uint64_t{is64 ? 5U : 13U}));
-  const std::uint64_t shndx_at = RELOCO_TRY(reloco::checked_add(at, std::uint64_t{is64 ? 6U : 14U}));
-  const std::uint64_t value_at = RELOCO_TRY(reloco::checked_add(at, std::uint64_t{is64 ? 8U : 4U}));
-  const std::uint64_t size_at = RELOCO_TRY(reloco::checked_add(at, std::uint64_t{is64 ? 16U : 8U}));
+  const unsigned long info_at = RELOCO_TRY(reloco::checked_add(at, (is64 ? 4UL : 12UL)));
+  const unsigned long other_at = RELOCO_TRY(reloco::checked_add(at, (is64 ? 5UL : 13UL)));
+  const unsigned long shndx_at = RELOCO_TRY(reloco::checked_add(at, (is64 ? 6UL : 14UL)));
+  const unsigned long value_at = RELOCO_TRY(reloco::checked_add(at, (is64 ? 8UL : 4UL)));
+  const unsigned long size_at = RELOCO_TRY(reloco::checked_add(at, (is64 ? 16UL : 8UL)));
   symbol sym{};
   sym.name = RELOCO_TRY(image.try_read_u32(at));
   sym.info = RELOCO_TRY(image.try_read_u8(info_at));

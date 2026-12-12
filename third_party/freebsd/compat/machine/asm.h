@@ -31,6 +31,15 @@
 
 #define END(sym) .size sym, . - sym
 
+/*
+ * Some upstream files define a weak alias before ENTRY (riscv strchrnul.S: `.weak strchrnul`, strrchr.S:
+ * `.weak rindex`), and that alias would be exported. The build names it per file in MICROLINKER_HIDDEN_ALIAS, so
+ * it is hidden too without editing the upstream file. A visibility directive may precede the definition.
+ */
+#if defined(MICROLINKER_HIDDEN_ALIAS)
+.hidden MICROLINKER_HIDDEN_ALIAS
+#endif
+
 /* No object file needs an executable stack. */
 .pushsection .note.GNU-stack, "", %progbits
 .popsection
