@@ -50,6 +50,7 @@
  * | `try_register_image(ctx, info) -> result<image_handle_type>` and `unregister_image(ctx, handle) -> void` | `can_register_images` | Tell the kernel about a loaded image (as Haiku does) |
  * | `preloaded_image_count(cctx) -> std::size_t` and `try_preloaded_image(cctx, index) -> result<preloaded_image>` | `can_query_preloaded_images` | Images the kernel mapped before the loader ran: the application, the loader itself, preloaded libraries, a vDSO |
  * | `try_attach_shared_relro(ctx, key, range) -> result<bool>` and `try_publish_shared_relro(ctx, key, range) -> result<void>` | `can_share_relro` | Reuse one relocated copy of an image's RELRO pages across processes |
+ * | `query_cpu_features(cctx) -> cpu_features` | `can_query_cpu_features` | The CPU's capability bits (Linux `AT_HWCAP` / `AT_HWCAP2`), passed to IFUNC resolvers |
  *
  * A complete, declarations-only archetype is `microlinker::os::archetype_backend_tag`
  * (`<microlinker/os/backend_archetype.hpp>`); `<microlinker/os/linux.hpp>` is a working backend.
@@ -69,6 +70,15 @@
 #include <cstdint>
 
 namespace microlinker::os {
+
+/**
+ * @brief The CPU capability bits IFUNC resolvers choose implementations by, in the kernel's encoding for the
+ *        architecture (Linux and FreeBSD `AT_HWCAP` / `AT_HWCAP2`). Zero means "nothing beyond the baseline".
+ */
+struct RELOCO_COPYABLE cpu_features {
+  unsigned long hwcap = 0;
+  unsigned long hwcap2 = 0;
+};
 
 /** @brief A range of addresses in the address space images are loaded into. */
 struct RELOCO_COPYABLE address_range {
@@ -238,6 +248,13 @@ concept can_register_images =
         os_backend_traits<Tag>::try_register_image(ctx, info)
       } noexcept -> std::same_as<reloco::result<typename os_backend_traits<Tag>::image_handle_type>>;
       { os_backend_traits<Tag>::unregister_image(ctx, handle) } noexcept -> std::same_as<void>;
+    };
+
+/** @brief The backend knows the CPU's capability bits; without it IFUNC resolvers see only the baseline. */
+template <typename Tag>
+concept can_query_cpu_features =
+    os_backend<Tag> && requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> cctx) {
+      { os_backend_traits<Tag>::query_cpu_features(cctx) } noexcept -> std::same_as<cpu_features>;
     };
 
 /** @brief The kernel maps images before the loader runs, and the loader can ask which. */

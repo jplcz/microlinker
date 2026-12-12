@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+// IFUNC symbols, IRELATIVE and COPY relocations, on real fixtures loaded by the loader.
+
+#include <microlinker/os/linux.hpp>
+#include <microlinker/rtld/allocator.hpp>
+#include <microlinker/rtld/debug.hpp>
+#include <microlinker/rtld/loader.hpp>
+
+#include <reloco/string_view.hpp>
+#include <reloco/value_ref.hpp>
+
+#include <gtest/gtest.h>
+
+#include <sys/auxv.h>
+
+#include <bit>
+#include <memory>
+#include <string>
+
+namespace {
+
+namespace rtld = microlinker::rtld;
+using tag = microlinker::os::linux_backend_tag;
+using backend = microlinker::os::os_backend_traits<tag>;
+using loader = rtld::loader<tag>;
+
+std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
+
+class Relocations : public ::testing::Test {
+protected:
+  void SetUp() override {
+    auto context = backend::try_create_context();
+    ASSERT_TRUE(context.has_value());
+    context_ = *context;
+    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
+    rtld::debug_initialize(0);
+    loader_ = std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(),
+                                       rtld::loader_options{.publish_to_debugger = false});
+  }
+
+  void load(reloco::string_view path) {
+    auto id = loader_->try_load(path);
+    ASSERT_TRUE(id.has_value()) << str(loader_->last_error());
+  }
+
+  template <typename Fn> Fn function(reloco::string_view name) {
+    auto address = loader_->try_lookup(name);
+    EXPECT_TRUE(address.has_value()) << str(name);
+    return address.has_value() ? std::bit_cast<Fn>(*address) : nullptr;
+  }
+
+  backend::context_type context_{};
+  std::unique_ptr<rtld::loader_heap<tag>> heap_;
+  std::unique_ptr<loader> loader_;
+};
+
+using int_function = int (*)();
+using argument_function = unsigned long (*)();
+
+TEST_F(Relocations, IfuncReferencesBindToWhatTheResolverPicks) {
+  load(MICROLINKER_FIXTURE_IFUNC_USER); // -> ifunc_lib
+  const auto calls = function<int_function>("ifunc_resolver_calls");
+  ASSERT_NE(calls, nullptr);
+  // Loading ran the resolver twice: for ifunc_lib's own IRELATIVE and for ifunc_user's reference.
+  EXPECT_EQ(calls(), 2);
+  const auto local = function<int_function>("ifunc_call_local");
+  const auto user = function<int_function>("ifunc_user_call");
+  ASSERT_NE(local, nullptr);
+  ASSERT_NE(user, nullptr);
+  EXPECT_EQ(local(), 42); // through the IRELATIVE slot
+  EXPECT_EQ(user(), 43);  // through another object's reference
+  // A lookup of an IFUNC symbol returns the implementation, as dlsym does: one more resolver call.
+  const auto value = function<int_function>("ifunc_value");
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value(), 42);
+  EXPECT_EQ(calls(), 3);
+}
+
+TEST_F(Relocations, IfuncResolversGetTheCpuFeatures) {
+  load(MICROLINKER_FIXTURE_IFUNC_LIB);
+  const auto argument = function<argument_function>("ifunc_resolver_argument");
+  ASSERT_NE(argument, nullptr);
+#if defined(__aarch64__)
+  constexpr unsigned long ifunc_arg_hwcap = 1UL << 62U; // and a pointer to __ifunc_arg_t follows
+  EXPECT_EQ(argument(), ::getauxval(AT_HWCAP) | ifunc_arg_hwcap);
+#elif defined(__arm__) || defined(__riscv)
+  EXPECT_EQ(argument(), ::getauxval(AT_HWCAP));
+#else
+  GTEST_SKIP() << "x86 resolvers take no arguments";
+#endif
+}
+
+TEST_F(Relocations, CopyRelocationsGiveTheExecutableTheDataAndShareIt) {
+  load(MICROLINKER_FIXTURE_COPY_EXE); // a PIE, -> copy_lib
+  const auto exe_read = function<int (*)(int)>("copy_exe_read");
+  const auto exe_write = function<void (*)(int, int)>("copy_exe_write");
+  const auto lib_read = function<int (*)(int)>("copy_lib_read");
+  ASSERT_NE(exe_read, nullptr);
+  ASSERT_NE(exe_write, nullptr);
+  ASSERT_NE(lib_read, nullptr);
+  // The executable's copy got the library's initial data.
+  EXPECT_EQ(exe_read(0), 1);
+  EXPECT_EQ(exe_read(3), 4);
+  // The scope's definition is the executable's copy (it comes first), so the library's own references reach it.
+  auto data = loader_->try_lookup("copy_data");
+  ASSERT_TRUE(data.has_value());
+  EXPECT_EQ(std::bit_cast<const int *>(*data)[1], 2);
+  exe_write(2, 30);
+  EXPECT_EQ(lib_read(2), 30);
+  EXPECT_EQ(exe_read(2), 30);
+}
+
+} // namespace

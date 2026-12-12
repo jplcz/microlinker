@@ -92,7 +92,7 @@ protected:
     }
     result.dynamic = *dynamic;
     // Scope: the image itself (the fixtures have no dependencies).
-    auto resolve = [&view, &result](std::uint32_t, const elf::symbol &sym) noexcept
+    auto resolve = [&view, &result](std::uint32_t, const elf::symbol &sym, rtld::symbol_lookup) noexcept
         -> reloco::result<rtld::symbol_binding> {
       const reloco::string_view name = RELOCO_TRY(elf::try_symbol_name(view, result.dynamic, sym));
       const elf::symbol_match match = RELOCO_TRY(elf::try_find_symbol(view, result.dynamic, name));

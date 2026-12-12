@@ -22,6 +22,7 @@
 #include <microlinker/panic.hpp>
 #include <microlinker/rtld/allocator.hpp>
 #include <microlinker/rtld/debug.hpp>
+#include <microlinker/rtld/ifunc.hpp>
 #include <microlinker/rtld/loader.hpp>
 #include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/map.hpp>
@@ -80,7 +81,8 @@ reloco::result<std::size_t> instantiate_loader(
   const elf::image_view view = rtld::unsafe_image_view(image);
   RELOCO_END_UNSAFE_BUFFER_USAGE
   const elf::dynamic_info dynamic = RELOCO_TRY(elf::dynamic_info::try_parse(view, image.dynamic.vaddr, image.dynamic.size));
-  auto resolve = [](std::uint32_t, const elf::symbol &) noexcept -> reloco::result<rtld::symbol_binding> {
+  auto resolve = [](std::uint32_t, const elf::symbol &, rtld::symbol_lookup) noexcept
+      -> reloco::result<rtld::symbol_binding> {
     return rtld::symbol_binding{};
   };
   const rtld::relocation_stats stats =

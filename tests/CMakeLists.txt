@@ -153,6 +153,34 @@ if(TARGET jplcz_microlinker_os_linux)
         MICROLINKER_FIXTURE_TLS_LIB="$<TARGET_FILE:jplcz_microlinker_fixture_tls_lib>"
         MICROLINKER_FIXTURE_TLS_USER="$<TARGET_FILE:jplcz_microlinker_fixture_tls_user>"
         MICROLINKER_FIXTURE_TLS_DYN="$<TARGET_FILE:jplcz_microlinker_fixture_tls_dyn>")
+    # Remaining relocations: IFUNC symbols and IRELATIVE (ifunc_user -> ifunc_lib); COPY (copy_exe -> copy_lib),
+    # where copy_exe is a position-independent executable that reaches copy_lib's data directly.
+    _microlinker_fixture(ifunc_lib ifunc_lib.cpp .)
+    _microlinker_fixture(ifunc_user ifunc_user.cpp .)
+    target_link_libraries(jplcz_microlinker_fixture_ifunc_user PRIVATE jplcz_microlinker_fixture_ifunc_lib)
+    target_link_options(jplcz_microlinker_fixture_ifunc_user PRIVATE
+        "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    _microlinker_fixture(copy_lib copy_lib.cpp .)
+    add_executable(jplcz_microlinker_fixture_copy_exe fixtures/copy_exe.cpp)
+    set_target_properties(jplcz_microlinker_fixture_copy_exe PROPERTIES
+        OUTPUT_NAME "microlinker_copy_exe" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        POSITION_INDEPENDENT_CODE ON SKIP_BUILD_RPATH ON)
+    target_compile_options(jplcz_microlinker_fixture_copy_exe PRIVATE
+        -O1 -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin
+        $<$<CXX_COMPILER_ID:Clang>:-fdirect-access-external-data>)
+    target_link_options(jplcz_microlinker_fixture_copy_exe PRIVATE
+        -pie -nostdlib "LINKER:-e,copy_exe_read" "LINKER:--export-dynamic" "LINKER:--enable-new-dtags"
+        "LINKER:-rpath,\$ORIGIN")
+    target_link_libraries(jplcz_microlinker_fixture_copy_exe PRIVATE jplcz_microlinker_fixture_copy_lib)
+    add_dependencies(jplcz_microlinker_tests jplcz_microlinker_fixture_copy_exe)
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_IFUNC_LIB="$<TARGET_FILE:jplcz_microlinker_fixture_ifunc_lib>"
+        MICROLINKER_FIXTURE_IFUNC_USER="$<TARGET_FILE:jplcz_microlinker_fixture_ifunc_user>"
+        MICROLINKER_FIXTURE_COPY_EXE="$<TARGET_FILE:jplcz_microlinker_fixture_copy_exe>")
+    target_sources(jplcz_microlinker_tests PRIVATE test_relocations.cpp)
+    set_source_files_properties(test_relocations.cpp PROPERTIES COMPILE_OPTIONS
+        "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # reads the copied data through its raw address
+
     # tls_dyn again, reaching TLS through descriptors: x86-64 and RISC-V default to __tls_get_addr. 64-bit only,
     # like microlinker's dynamic descriptors.
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)

@@ -46,6 +46,7 @@ template <> struct os_backend_traits<linux_backend_tag> {
     std::size_t page_size = 0;
     reloco::array<preloaded_image, max_preloaded_images> preloaded{};
     std::size_t preloaded_count = 0;
+    os::cpu_features cpu{}; ///< `AT_HWCAP` / `AT_HWCAP2`.
   };
 
   /// An open file descriptor.
@@ -96,6 +97,7 @@ template <> struct os_backend_traits<linux_backend_tag> {
   static void restore_signals(reloco::value_ref<context_type> ctx, signal_mask_type saved) noexcept;
 
   [[nodiscard]] static std::size_t preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept;
+  [[nodiscard]] static cpu_features query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static reloco::result<preloaded_image> try_preloaded_image(reloco::value_ref<const context_type> ctx,
                                                                            std::size_t index) noexcept;
 };

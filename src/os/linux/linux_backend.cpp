@@ -255,6 +255,7 @@ reloco::result<traits::context_type> traits::try_create_context() noexcept {
   }
   context_type context{};
   context.page_size = RELOCO_TRY(reloco::try_from<std::size_t>(page));
+  context.cpu = cpu_features{.hwcap = ::getauxval(AT_HWCAP), .hwcap2 = ::getauxval(AT_HWCAP2)};
   if (!is_power_of_two(context.page_size)) {
     return reloco::unexpected(reloco::error::invalid_state);
   }
@@ -284,6 +285,8 @@ reloco::result<traits::context_type> traits::try_create_context() noexcept {
   }
   return context;
 }
+
+cpu_features traits::query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept { return ctx->cpu; }
 
 std::size_t traits::preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept {
   return ctx->preloaded_count;

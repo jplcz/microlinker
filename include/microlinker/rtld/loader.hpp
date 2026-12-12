@@ -40,6 +40,7 @@
 #include <microlinker/loader_config.hpp>
 #include <microlinker/os/backend.hpp>
 #include <microlinker/rtld/debug.hpp>
+#include <microlinker/rtld/ifunc.hpp>
 #include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/map.hpp>
 #include <microlinker/rtld/memory.hpp>
@@ -71,6 +72,9 @@ namespace microlinker::rtld {
 
 /** @brief Index of a loaded object in its loader. */
 using object_id = std::uint32_t;
+
+/** @brief An `object_id` naming no object. */
+inline constexpr object_id no_object = ~object_id{0};
 
 /** @brief What initializers receive, as with glibc: `void init(int argc, char **argv, char **envp)`. Borrowed. */
 struct RELOCO_POINTER init_arguments {
@@ -134,6 +138,7 @@ public:
   [[nodiscard]] symbol_binding binding_of(const elf::symbol &sym) const noexcept {
     return symbol_binding{.address = sym.type() == elf::stt_tls ? 0U : image.runtime(sym.value),
                           .value = sym.value,
+                          .size = sym.size,
                           .tls_module = tls_module,
                           .tls_offset = tls_offset,
                           .tls_static = tls_static};
@@ -155,7 +160,11 @@ public:
   loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
          loader_options options) noexcept
       : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), objects_(alloc), scope_(alloc),
-        tls_modules_(alloc) {}
+        tls_modules_(alloc) {
+    if constexpr (os::can_query_cpu_features<Tag>) {
+      cpu_ = traits::query_cpu_features(reloco::value_ref<const context_type>(*ctx_));
+    }
+  }
   loader(const loader &) = delete;
   loader(loader &&) = delete;
   loader &operator=(const loader &) = delete;
@@ -580,19 +589,19 @@ private:
 
   [[nodiscard]] reloco::result<void> try_relocate_object(object_id id) noexcept {
     const loaded_object &object = at(id);
-    auto resolve = [this, id](std::uint32_t index, const elf::symbol &sym) noexcept -> reloco::result<symbol_binding> {
-      return try_resolve(id, index, sym);
+    auto resolve = [this, id](std::uint32_t index, const elf::symbol &sym,
+                              symbol_lookup lookup) noexcept -> reloco::result<symbol_binding> {
+      return try_resolve(id, index, sym, lookup);
     };
-    tls_relocation_context tls{};
-    tls.self = object.binding_of(elf::symbol{.info = elf::stt_tls});
+    relocation_context context{.tls_self = object.binding_of(elf::symbol{.info = elf::stt_tls}), .cpu = cpu_};
     if constexpr (has_tlsdesc_static) {
-      tls.tlsdesc_static = std::bit_cast<unsigned long>(&microlinker_tlsdesc_static);
+      context.tlsdesc_static = std::bit_cast<unsigned long>(&microlinker_tlsdesc_static);
     }
     if constexpr (has_tlsdesc_dynamic) {
-      tls.tlsdesc_dynamic = std::bit_cast<unsigned long>(&microlinker_tlsdesc_dynamic);
+      context.tlsdesc_dynamic = std::bit_cast<unsigned long>(&microlinker_tlsdesc_dynamic);
     }
     auto applied =
-        try_relocate<arch::host_arch>(object.view(), object.dynamic, object.image.load_bias, resolve, tls);
+        try_relocate<arch::host_arch>(object.view(), object.dynamic, object.image.load_bias, resolve, context);
     if (!applied.has_value()) {
       if (error_.empty()) {
         note("cannot relocate ");
@@ -614,10 +623,24 @@ private:
     return binding->address;
   }
 
-  /// The first definition of `name` in `version` in the global scope, then among the builtins.
+  /// What `sym`, defined by `object`, binds to: for an IFUNC, the implementation its resolver picks.
+  [[nodiscard]] symbol_binding bind(const loaded_object &object, const elf::symbol &sym) const noexcept {
+    symbol_binding binding = object.binding_of(sym);
+    if (sym.type() == elf::stt_gnu_ifunc && sym.defined()) {
+      binding.address = call_ifunc_resolver(binding.address, cpu_);
+    }
+    return binding;
+  }
+
+  /// The first definition of `name` in `version` in the global scope (skipping object `skip`, for `COPY`), then
+  /// among the builtins.
   [[nodiscard]] reloco::result<symbol_binding> try_lookup_scope(reloco::string_view name,
-                                                                const elf::version_request &version) noexcept {
+                                                                const elf::version_request &version,
+                                                                object_id skip = no_object) noexcept {
     for (const object_id id : reloco::span<const object_id>(scope_)) {
+      if (id == skip) {
+        continue;
+      }
       const loaded_object &object = at(id);
       auto match = elf::try_find_symbol(object.view(), object.dynamic, name, version);
       if (!match.has_value()) {
@@ -626,10 +649,7 @@ private:
         }
         return reloco::unexpected(match.error());
       }
-      if (match->sym.type() == elf::stt_gnu_ifunc) {
-        return reloco::unexpected(reloco::error::unsupported_operation); // IFUNC comes later
-      }
-      return object.binding_of(match->sym);
+      return bind(object, match->sym);
     }
     for (const builtin_symbol &builtin : options_.builtins) {
       if (builtin.name == name) {
@@ -674,18 +694,20 @@ private:
     return elf::version_request{};
   }
 
-  /// Binds reference `index` of `requester`, to `sym` (README: global scope with interposition).
+  /// Binds reference `index` of `requester`, to `sym` (README: global scope with interposition). A `COPY`
+  /// lookup skips `requester`, whose own definition is the copy's destination.
   [[nodiscard]] reloco::result<symbol_binding> try_resolve(object_id requester, std::uint32_t index,
-                                                           const elf::symbol &sym) noexcept {
+                                                           const elf::symbol &sym, symbol_lookup lookup) noexcept {
     const loaded_object &from = at(requester);
     const std::uint8_t visibility = sym.other & 3U; // STV_DEFAULT = 0
     const bool symbolic = (from.dynamic.flags & elf::df_symbolic) != 0U;
-    if (sym.defined() && (sym.binding() == elf::stb_local || visibility != 0U || symbolic)) {
-      return from.binding_of(sym);
+    const bool copy = lookup == symbol_lookup::copy;
+    if (!copy && sym.defined() && (sym.binding() == elf::stb_local || visibility != 0U || symbolic)) {
+      return bind(from, sym);
     }
     const reloco::string_view name = RELOCO_TRY(elf::try_symbol_name(from.view(), from.dynamic, sym));
     const elf::version_request version = RELOCO_TRY(try_requested_version(from, index));
-    auto found = try_lookup_scope(name, version);
+    auto found = try_lookup_scope(name, version, copy ? requester : no_object);
     if (found.has_value() || found.error() != reloco::error::not_found) {
       return found;
     }
@@ -1168,6 +1190,7 @@ private:
   tls::static_tls_layout<arch::host_arch> tls_layout_{};
   std::size_t tls_max_align_ = 1;
   bool tls_frozen_ = false; ///< Thread TLS exists: the static area can no longer grow.
+  os::cpu_features cpu_{};  ///< For IFUNC resolvers (`os::can_query_cpu_features`).
   active_loader registration_{.hooks = &hooks_, .loader = this}; ///< Published by try_activate.
 };
 

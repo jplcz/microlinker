@@ -24,7 +24,7 @@ versioning, TLS, init/fini ordering, link-map namespaces, and the `_r_debug` deb
 > - mapping a shared object through the backend;
 > - loading a `DT_NEEDED` tree through the search paths into one global scope, with interposition, weak
 >   symbols, rollback on failure and `_r_debug` publication;
-> - `RELATIVE`/`RELR`/symbolic relocation with immediate binding;
+> - `RELATIVE`/`RELR`/symbolic, `COPY` and `IRELATIVE` relocation and GNU IFUNC symbols, with immediate binding;
 > - RELRO protection, the `PT_GNU_STACK` policy, and initializers / finalizers in dependency order;
 > - thread-local storage: static and dynamic TLS blocks, `__tls_get_addr`, and TLS descriptors;
 > - the loader lock (threads, signals, fork), the backend-fed allocator, and the freestanding runtime;
@@ -410,8 +410,12 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   `DT_NEEDED` tree breadth first through `DT_RPATH` / library path / `DT_RUNPATH` / system path with `$ORIGIN`.)*
 - RELRO: implement `share` (build-ID based key, attach-or-publish after relocation) for backends that offer it;
   until then it is applied as `protect`. *(Done: `protect`, in memory and in the loader's own image views.)*
-- Relocations: `COPY`, `IRELATIVE`, `TEXTREL`, TLS relocations, per-architecture processing beyond the common
-  set. *(Done: `RELATIVE`, `RELR`, word / `GLOB_DAT` / `JUMP_SLOT` with immediate binding.)*
+- Relocations: `TEXTREL`; a `__riscv_hwprobe` for RISC-V IFUNC resolvers (passed as null now). *(Done:
+  `RELATIVE`, `RELR`, word / `GLOB_DAT` / `JUMP_SLOT` with immediate binding; the TLS relocations; `COPY` (the
+  first definition after the executable, `min` of both sizes, as glibc); `IRELATIVE` in a second pass after the
+  object's other relocations; references to `STT_GNU_IFUNC` definitions, and lookups of them, bind to what the
+  resolver returns. Resolvers get glibc's arguments for each architecture, with `AT_HWCAP` / `AT_HWCAP2` from the
+  backend (`os::can_query_cpu_features`). Tested on a PIE with a real `COPY` relocation.)*
 - Symbol lookup: local scopes (`RTLD_LOCAL`) and namespaces (`dlmopen` model). *(Done: GNU and SysV hash tables;
   one global scope with interposition, local binding for hidden / protected / `DF_SYMBOLIC`, weak undefined
   references; symbol versioning with glibc's matching rules, `dlvsym`-style lookup and the load-time check that
