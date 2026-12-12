@@ -388,6 +388,34 @@ public:
   }
 
   /**
+   * @brief Like `try_load_program`, for a program the caller already opened through the backend (`file`; the
+   *        kernel's `AT_EXECFD`, which binfmt_misc passes for execute-only binaries). The loader owns `file` and
+   *        closes it, whether or not the load succeeds; `path` names the program, and its directory is the
+   *        program's `$ORIGIN`.
+   */
+  [[nodiscard]] reloco::result<object_id> try_load_program_file(typename traits::file_type file,
+                                                                reloco::string_view path RELOCO_COPIES,
+                                                                program_start start = {}) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    error_.clear();
+    if (program_ != no_object) {
+      traits::close(ctx_, file);
+      note("the program is loaded already");
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    program_file_ = file;
+    start_ = start;
+    loading_program_ = true;
+    auto loaded = try_open_in(path, open_mode{.global = true, .nodelete = true, .lazy = start.lazy}, base_namespace);
+    loading_program_ = false;
+    if (program_file_.has_value()) {
+      traits::close(ctx_, *program_file_); // never reached the root mapping (an error before it)
+      program_file_.reset();
+    }
+    return loaded;
+  }
+
+  /**
    * @brief Like `try_load_program`, for a program the kernel mapped already (`image`, from
    *        `os::can_query_preloaded_images`): it is adopted, not mapped, then linked, and its initializers run
    *        (preinit array first). `path` names it (`AT_EXECFN`).
@@ -1248,7 +1276,16 @@ private:
   /// gives them TLS modules. Nothing is relocated or in a scope yet.
   [[nodiscard]] reloco::result<object_id> try_load_new(reloco::string_view name, reloco::sso_vector<object_id, 8> &added,
                                                        namespace_id ns) noexcept {
-    auto root = adopting_.has_value() ? try_adopt_root(*adopting_, name, added) : try_load_root(name, added);
+    reloco::result<object_id> root = reloco::unexpected(reloco::error::not_found);
+    if (adopting_.has_value()) {
+      root = try_adopt_root(*adopting_, name, added);
+    } else if (program_file_.has_value()) {
+      const typename traits::file_type file = *program_file_;
+      program_file_.reset(); // try_map_opened closes it
+      root = try_map_opened(file, name, added);
+    } else {
+      root = try_load_root(name, added);
+    }
     if (!root.has_value()) {
       note("cannot load ");
       note(name);
@@ -2919,6 +2956,8 @@ private:
   reloco::optional<os::preloaded_image> adopting_{}; ///< The kernel-mapped image the open in progress adopts.
   program_start start_{};          ///< How the program being loaded starts.
   bool adopting_loader_ = false;   ///< The image being adopted is the loader's own.
+  /// The open program file `try_load_program_file` maps as the root, until it is consumed (or closed).
+  reloco::optional<typename traits::file_type> program_file_{};
   bool loading_program_ = false;  ///< `try_load_program` is opening the program.
   bool tls_for_caller_ = false; ///< A lookup for the libc interface: TLS symbols give the calling thread's address. ///< Base scope entries before this index came from `try_preload`.
   loader_lock<Tag> lock_;

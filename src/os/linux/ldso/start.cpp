@@ -10,7 +10,9 @@
 // then restores the stack and jumps there, as if the kernel had started the program directly.
 //
 // Run directly (`microlinker-ld.so PROGRAM ARGS...`), the loader loads PROGRAM itself and shifts the arguments,
-// so that the program sees ARGS as its own.
+// so that the program sees ARGS as its own. binfmt_misc starts it the same way; with its `O` (open-binary) flag
+// the kernel also passes the program already open (`AT_EXECFD`), which the loader maps instead of the path, so
+// execute-only programs work.
 
 #include "self_relocate.hpp"
 
@@ -302,7 +304,10 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
                                          .preload = environment(envp, "LD_PRELOAD")};
   reloco::result<rtld::object_id> program = reloco::unexpected(reloco::error::not_found);
   if (direct) {
-    program = ld.try_load_program(program_path, start);
+    // binfmt_misc's `O` flag: the kernel opened the program (it may be execute-only, unreadable by path).
+    auto exec_file = traits::try_take_exec_file(reloco::value_ref(context));
+    program = exec_file.has_value() ? ld.try_load_program_file(*exec_file, program_path, start)
+                                    : ld.try_load_program(program_path, start);
   } else {
     for (std::size_t index = 0; index < traits::preloaded_image_count(reloco::value_ref<const traits::context_type>(context));
          ++index) {

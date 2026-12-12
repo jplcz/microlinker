@@ -37,6 +37,26 @@ std::string maps_line(unsigned long base) {
   return {};
 }
 
+// AT_EXECFD (binfmt_misc's open-binary flag): handed over once; fd 0 counts.
+TEST(OsLinux, HandsOverTheExecFileOnce) {
+  constexpr unsigned long at_pagesz = 6;
+  constexpr unsigned long at_execfd = 2;
+  const reloco::array<unsigned long, 6> with{at_pagesz, 4096, at_execfd, 0, 0, 0};
+  auto context = backend::try_create_context(reloco::span<const unsigned long>(with));
+  ASSERT_TRUE(context.has_value());
+  auto file = backend::try_take_exec_file(reloco::value_ref(*context));
+  ASSERT_TRUE(file.has_value());
+  EXPECT_EQ(file->fd, 0);
+  auto again = backend::try_take_exec_file(reloco::value_ref(*context));
+  ASSERT_FALSE(again.has_value());
+  EXPECT_EQ(again.error(), reloco::error::not_found);
+
+  const reloco::array<unsigned long, 4> without{at_pagesz, 4096, 0, 0};
+  auto plain = backend::try_create_context(reloco::span<const unsigned long>(without));
+  ASSERT_TRUE(plain.has_value());
+  EXPECT_FALSE(backend::try_take_exec_file(reloco::value_ref(*plain)).has_value());
+}
+
 TEST(OsLinux, AllocatesAlignedMemoryWithItsAccess) {
   auto context = backend::try_create_context();
   ASSERT_TRUE(context.has_value());

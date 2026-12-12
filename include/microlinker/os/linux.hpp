@@ -53,6 +53,9 @@ template <> struct os_backend_traits<linux_backend_tag> {
     std::size_t preloaded_count = 0;
     os::cpu_features cpu{}; ///< `AT_HWCAP` / `AT_HWCAP2`.
     bool secure = false;    ///< `AT_SECURE`.
+    /// `AT_EXECFD`: the program, already open, when binfmt_misc started the loader with the `O` (open-binary)
+    /// flag; -1 if none. Taken over once (`take_exec_file`).
+    int exec_fd = -1;
     /// Directory of shared RELRO copies, NUL-terminated; empty turns sharing off. Fixed size: the context is
     /// copied around and owns no memory.
     reloco::array<char, 64> relro_directory{'/', 'd', 'e', 'v', '/', 's', 'h', 'm', '\0'};
@@ -121,6 +124,12 @@ template <> struct os_backend_traits<linux_backend_tag> {
   [[nodiscard]] static std::size_t preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static cpu_features query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static bool is_secure(reloco::value_ref<const context_type> ctx) noexcept;
+  /**
+   * @brief The program file the kernel opened for the loader (`AT_EXECFD`, binfmt_misc's `O` flag), if any.
+   *        The caller owns it from then on (`close`, or hand it to `loader::try_load_program_file`); later calls
+   *        return `error::not_found`.
+   */
+  [[nodiscard]] static reloco::result<file_type> try_take_exec_file(reloco::value_ref<context_type> ctx) noexcept;
 
   /// Shared RELRO through files in `context_type::relro_directory` (see the file comment).
   [[nodiscard]] static reloco::result<bool> try_attach_shared_relro(reloco::value_ref<context_type> ctx,

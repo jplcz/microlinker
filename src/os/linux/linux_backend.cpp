@@ -375,6 +375,16 @@ namespace {
   return 0;
 }
 
+/// Whether `auxv` has an entry `type` (for entries whose value may be 0, such as `AT_EXECFD`).
+[[nodiscard]] bool auxv_has(reloco::span<const unsigned long> auxv, unsigned long type) noexcept {
+  for (std::size_t index = 0; index + 1U < auxv.size() && auxv[index] != AT_NULL; index += 2U) {
+    if (auxv[index] == type) {
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 reloco::result<traits::context_type> traits::try_create_context() noexcept {
@@ -423,6 +433,9 @@ reloco::result<traits::context_type> traits::try_create_context(reloco::span<con
   context.cpu.riscv_hwprobe = std::bit_cast<unsigned long>(&riscv_hwprobe);
 #endif
   context.secure = getauxval(AT_SECURE) != 0U;
+  if (auxv_has(auxv, AT_EXECFD)) {
+    context.exec_fd = RELOCO_TRY(reloco::try_from<int>(getauxval(AT_EXECFD)));
+  }
   if (!is_power_of_two(context.page_size)) {
     return reloco::unexpected(reloco::error::invalid_state);
   }
@@ -456,6 +469,15 @@ reloco::result<traits::context_type> traits::try_create_context(reloco::span<con
 cpu_features traits::query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept { return ctx->cpu; }
 
 bool traits::is_secure(reloco::value_ref<const context_type> ctx) noexcept { return ctx->secure; }
+
+reloco::result<traits::file_type> traits::try_take_exec_file(reloco::value_ref<context_type> ctx) noexcept {
+  if (ctx->exec_fd < 0) {
+    return reloco::unexpected(reloco::error::not_found);
+  }
+  const file_type file{.fd = ctx->exec_fd};
+  ctx->exec_fd = -1;
+  return file;
+}
 
 namespace {
 

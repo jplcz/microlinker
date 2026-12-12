@@ -14,6 +14,8 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+
 #include <bit>
 #include <memory>
 #include <string>
@@ -65,6 +67,28 @@ TEST_F(Preinit, OnlyOneProgram) {
   auto again = ld_->try_load_program(MICROLINKER_FIXTURE_PREINIT_EXE);
   ASSERT_FALSE(again.has_value());
   EXPECT_EQ(again.error(), reloco::error::invalid_argument);
+}
+
+// The AT_EXECFD route: the program comes in as a file the caller opened; the loader maps it and closes it.
+TEST_F(Preinit, TheProgramCanComeFromAnOpenFile) {
+  auto file = backend::try_open(reloco::value_ref(context_), MICROLINKER_FIXTURE_PREINIT_EXE);
+  ASSERT_TRUE(file.has_value());
+  const int fd = file->fd;
+  auto program = ld_->try_load_program_file(*file, MICROLINKER_FIXTURE_PREINIT_EXE); // $ORIGIN comes from it
+  ASSERT_TRUE(program.has_value()) << str(ld_->last_error());
+  EXPECT_EQ(ld_->program(), *program);
+  EXPECT_EQ(str(ld_->object(*program).path_view()), MICROLINKER_FIXTURE_PREINIT_EXE);
+  EXPECT_EQ(log(), "pli");
+  EXPECT_EQ(::fcntl(fd, F_GETFD), -1); // closed
+}
+
+TEST_F(Preinit, AProgramFileIsClosedEvenWhenItIsRefused) {
+  ASSERT_TRUE(ld_->try_load_program(MICROLINKER_FIXTURE_PREINIT_EXE).has_value());
+  auto file = backend::try_open(reloco::value_ref(context_), MICROLINKER_FIXTURE_PREINIT_EXE);
+  ASSERT_TRUE(file.has_value());
+  const int fd = file->fd;
+  EXPECT_FALSE(ld_->try_load_program_file(*file, "again").has_value());
+  EXPECT_EQ(::fcntl(fd, F_GETFD), -1);
 }
 
 TEST_F(Preinit, AnOpenedExecutableRunsNoPreinitArray) {
