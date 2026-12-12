@@ -36,14 +36,19 @@ template <> struct microlinker::os::os_backend_traits<capture_backend_tag> {
   };
 
   static std::size_t page_size(reloco::value_ref<const context_type>) noexcept { return 4096; }
-  static reloco::result<address_range> try_reserve(reloco::value_ref<context_type>, std::size_t,
-                                                   std::size_t) noexcept {
-    return reloco::unexpected(reloco::error::unsupported_operation);
-  }
-  static reloco::result<void> try_protect(reloco::value_ref<context_type>, address_range, memory_protection) noexcept {
+  static reloco::result<address_range> try_allocate(reloco::value_ref<context_type>, std::size_t, std::size_t,
+                                                    memory_protection, reloco::string_view) noexcept {
     return reloco::unexpected(reloco::error::unsupported_operation);
   }
   static void release(reloco::value_ref<context_type>, address_range) noexcept {}
+  static reloco::result<address_range> try_reserve(reloco::value_ref<context_type>, std::size_t, std::size_t) noexcept {
+    return reloco::unexpected(reloco::error::unsupported_operation);
+  }
+  static reloco::result<void> try_allocate_at(reloco::value_ref<context_type>, address_range, memory_protection,
+                                              reloco::string_view) noexcept {
+    return reloco::unexpected(reloco::error::unsupported_operation);
+  }
+  static void unreserve(reloco::value_ref<context_type>, address_range) noexcept {}
   static reloco::result<file_type> try_open(reloco::value_ref<context_type>, reloco::string_view) noexcept {
     return reloco::unexpected(reloco::error::not_found);
   }

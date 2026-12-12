@@ -40,7 +40,8 @@ caller, see reloco `docs/extending.md`). It is checked at compile time by C++20 
 | Operation | Required | Purpose |
 |---|---|---|
 | `page_size` | yes | Mapping granularity |
-| `try_reserve` / `try_protect` / `release` | yes | Reserve address space for an image, set access, return it |
+| `try_allocate` / `release` | yes | Zeroed memory anywhere, created with its access (Haiku `create_area(B_ANY_ADDRESS)`, `mmap`) |
+| `try_reserve` / `try_allocate_at` / `unreserve` | yes | Keep an address range free for one image, place memory at exact addresses inside it (`B_EXACT_ADDRESS`, `MAP_FIXED`), give the range back with everything in it |
 | `try_open` / `try_file_size` / `try_read` / `close` | yes | Read image files |
 | `try_set_thread_pointer` | yes | Install a thread's TLS pointer (register write, `arch_prctl`, ...) |
 | `debug_write` | yes | Diagnostics output (console, serial port, kernel log, or nowhere) |
@@ -48,10 +49,26 @@ caller, see reloco `docs/extending.md`). It is checked at compile time by C++20 
 | `wait` / `wake_one` / `wake_all` | yes | Block and wake threads on a 32-bit word (futex-style); the loader builds its own locks on these |
 | `current_thread` | yes | A non-zero id unique among live threads (it may change in a forked child) |
 | `block_signals` / `restore_signals` | no (`can_mask_signals`) | Defer asynchronous signals while the loader lock is held |
-| `try_map_file` | no (`can_map_file`) | Map file pages into a reservation instead of copying them |
+| `try_map_file` | no (`can_map_file`) | Map file pages at exact addresses inside a reservation instead of copying them |
+| `try_protect` | no (`can_change_protection`) | Change the access of memory already placed: RELRO, text relocations, copied read-only segments |
+| `try_provide_library` / `release_library` / `library_service_forked` | no (`can_provide_libraries`) | A service that supplies libraries on demand (IPC, flash, network): asked first for every name, its handles released on unload, told about forks with the instances the child holds |
 | `try_register_image` / `unregister_image` | no (`can_register_images`) | Tell the kernel about loaded images, as Haiku does |
 | `preloaded_image_count` / `try_preloaded_image` | no (`can_query_preloaded_images`) | List images the kernel mapped before the loader ran |
 | `try_attach_shared_relro` / `try_publish_shared_relro` | no (`can_share_relro`) | Share relocated RELRO pages between processes |
+
+Memory follows kernels whose only calls are "create an area" and "map a file" (Haiku): memory is created with
+its access, and a reservation holds no memory. The loader only places memory inside a reservation at exact
+addresses and never changes the reservation's own access. Pages it must write before use (copied segments, a
+zeroed `.bss` tail) are created readable and writable without execute access, then given their final access.
+Without `can_change_protection`, RELRO stays writable, objects with text relocations are refused, and read-only
+segments must be mapped from the file.
+
+`try_allocate`, `try_allocate_at` and `try_map_file` take a region name, for systems that list named memory
+(Haiku areas, Linux `[anon:...]`). Segments are called `<file>_seg<N>ro` / `rw` / `rx`, as in Haiku's
+runtime_loader, and the heap is "microlinker heap". A backend states its kernel's length limit as
+`region_name_length` (Haiku's `B_OS_NAME_LENGTH` allows 31 characters, Linux 79); longer names lose the end of the
+file name, never the segment suffix. Without the constant names are kept to 31 characters, and a backend may
+ignore names.
 
 Optional operations are detected and left out when absent, never stubbed, so "unsupported" and "failed" stay
 distinguishable. `<microlinker/os/backend_archetype.hpp>` is a declarations-only template of a complete port,
@@ -106,7 +123,7 @@ measured hot paths. In practice:
   would reach libc's heap. Containers take an explicit `reloco::allocator_ref` from the `loader_heap`
   (`rtld/allocator.hpp`), which has two layers:
   - small size classes (16 to 512 bytes) in a `reloco::bucket_allocator` whose slabs are single pages;
-  - whole pages from the backend (`try_reserve` + `try_protect`), released with `release`.
+  - whole pages from the backend (`try_allocate`, readable and writable), released with `release`.
 - **Inline first.** Per-image lists that are almost always short use `reloco::sso_vector` with a small inline
   capacity; the `PT_LOAD` segment list keeps five inline. Only the rare large image spills to the heap, and there
   is no arbitrary fixed limit.
@@ -156,7 +173,7 @@ many preloaded libraries as it likes, or none, in which case the loader opens ev
 | Mode | Behaviour |
 |---|---|
 | `off` | Leave them writable; for kernels without page protection or when startup cost matters most |
-| `protect` (default) | Make them read-only through the backend's `try_protect` once the image is relocated |
+| `protect` (default) | Make them read-only through the backend's `try_protect` once the image is relocated (left writable without `can_change_protection`) |
 | `share` | `protect`, and reuse one relocated copy of the pages across processes |
 
 `share` is the memory and startup optimization. Processes that load the same library at the same address, with
@@ -411,6 +428,12 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 
 - Mapping a shared object through the backend, refusing objects whose `PT_GNU_STACK` asks for an executable
   stack (glibc 2.41's default).
+- Library services (`can_provide_libraries`): a backend's service is asked first for every root and dependency
+  name and hands over an open file and a handle; unknown names fall through to the path search. Handles are
+  released when their objects are unmapped (unloading, a failed open, the loader's end), and a forked child tells
+  the service which instances it now holds, by handle and name.
+- Segments placed only by exact-address allocation and file mapping inside a reservation, created with their
+  access (Haiku-style kernels), and named for the OS (`<file>_seg<N>rx`, Linux `[anon:...]`).
 - Loading a `DT_NEEDED` tree breadth first through `DT_RPATH`, the library path, `DT_RUNPATH` and the system
   path, with `$ORIGIN`; rollback of everything a failed open added.
 - Open counts and unloading. An object stays while it is open, `nodelete` (`DF_1_NODELETE`, `RTLD_NODELETE`), or

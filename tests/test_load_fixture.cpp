@@ -9,6 +9,7 @@
 #include <microlinker/elf/dynamic.hpp>
 #include <microlinker/elf/elf_file.hpp>
 #include <microlinker/elf/symbols.hpp>
+#include <microlinker/os/backend_archetype.hpp>
 #include <microlinker/os/linux.hpp>
 #include <microlinker/rtld/allocator.hpp>
 #include <microlinker/rtld/map.hpp>
@@ -25,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <optional>
 #include <utility>
 
@@ -124,6 +126,23 @@ protected:
   backend::context_type context_{};
   std::unique_ptr<rtld::loader_heap<tag>> heap_;
 };
+
+TEST(SegmentNames, KeepTheSuffixWithinTheBackendsLimit) {
+  using microlinker::os::archetype_backend_tag;
+  using microlinker::os::linux_backend_tag;
+  using microlinker::os::memory_protection;
+  const auto text = [](reloco::string_view view) { return std::string(view.begin(), view.end()); };
+  // Haiku-sized (31 characters): the file name gives way, "_seg2rx" stays.
+  const microlinker::rtld::detail::segment_name<archetype_backend_tag> haiku(
+      "libmicrolinker_rather_long_name.so", 2, memory_protection{.read = true, .execute = true});
+  EXPECT_EQ(text(haiku.view()), "libmicrolinker_rather_lo_seg2rx");
+  const microlinker::rtld::detail::segment_name<linux_backend_tag> linux_name(
+      "libmicrolinker_rather_long_name.so", 0, memory_protection{.read = true, .write = true});
+  EXPECT_EQ(text(linux_name.view()), "libmicrolinker_rather_long_name.so_seg0rw");
+  const microlinker::rtld::detail::segment_name<linux_backend_tag> short_name("a.so", 1,
+                                                                              memory_protection{.read = true});
+  EXPECT_EQ(text(short_name.view()), "a.so_seg1ro");
+}
 
 TEST_P(LoadFixture, MapsRelocatesAndRuns) {
   auto lib = load(GetParam());

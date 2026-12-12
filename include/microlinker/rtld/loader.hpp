@@ -204,6 +204,25 @@ template <typename Tag>
 class RELOCO_OWNER loader {
 public:
   using traits = os::os_backend_traits<Tag>;
+
+private:
+  /// Placeholder handle when the backend has no library service.
+  struct RELOCO_COPYABLE no_library_handle {};
+  template <typename T, bool = os::can_provide_libraries<T>> struct library_handle_of {
+    using type = no_library_handle;
+  };
+  template <typename T> struct library_handle_of<T, true> {
+    using type = typename os::os_backend_traits<T>::library_handle_type;
+  };
+  using library_handle = typename library_handle_of<Tag>::type;
+
+  /// An object the library service provided, and the service's handle on it.
+  struct RELOCO_COPYABLE provided_record {
+    object_id object = no_object;
+    library_handle handle{};
+  };
+
+public:
   using context_type = typename traits::context_type;
 
   /** @brief Longest message `last_error()` keeps. */
@@ -211,7 +230,7 @@ public:
 
   loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
          loader_options options) noexcept
-      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), gate_(ctx), objects_(alloc), base_space_(alloc),
+      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), gate_(ctx), objects_(alloc), provided_(alloc), base_space_(alloc),
         namespaces_(alloc), tls_modules_(alloc), tls_assigned_(alloc) {
     if constexpr (os::can_query_cpu_features<Tag>) {
       cpu_ = traits::query_cpu_features(reloco::value_ref<const context_type>(*ctx_));
@@ -640,24 +659,83 @@ private:
   /// `added`.
   [[nodiscard]] reloco::result<object_id> try_map_path(reloco::string_view path,
                                                        reloco::sso_vector<object_id, 8> &added) noexcept {
+    const typename traits::file_type file = RELOCO_TRY(traits::try_open(ctx_, path));
+    return try_map_opened(file, path, added);
+  }
+
+  /// Asks the library service (`os::can_provide_libraries`) for `name` and maps what it hands over; keeps its
+  /// handle until the object is unmapped. `error::not_found` when there is no service or it does not have `name`.
+  [[nodiscard]] reloco::result<object_id> try_map_provided(reloco::string_view name,
+                                                           reloco::sso_vector<object_id, 8> &added) noexcept {
+    if constexpr (os::can_provide_libraries<Tag>) {
+      RELOCO_RETURN_IF_ERROR(provided_.try_reserve(provided_.size() + 1U)); // so recording the handle cannot fail
+      const auto provided = RELOCO_TRY(traits::try_provide_library(ctx_, name));
+      auto mapped = try_map_opened(provided.file, name, added);
+      if (!mapped.has_value()) {
+        traits::release_library(ctx_, provided.handle);
+        // The service had it, so the search must not go on as if it did not.
+        return reloco::unexpected(mapped.error() == reloco::error::not_found ? reloco::error::io_error
+                                                                              : mapped.error());
+      }
+      RELOCO_RETURN_IF_ERROR(provided_.try_push_back(provided_record{.object = *mapped, .handle = provided.handle}));
+      return *mapped;
+    } else {
+      static_cast<void>(name);
+      static_cast<void>(added);
+      return reloco::unexpected(reloco::error::not_found);
+    }
+  }
+
+  /// Gives the library service back its handle on `id`, if `id` came from it. Call when `id` is unmapped.
+  void release_provided(object_id id) noexcept {
+    if constexpr (os::can_provide_libraries<Tag>) {
+      for (std::size_t index = 0; index < provided_.size(); ++index) {
+        if (provided_[index].object == id) {
+          traits::release_library(ctx_, provided_[index].handle);
+          static_cast<void>(provided_.try_erase_at(index)); // in range: cannot fail
+          return;
+        }
+      }
+    } else {
+      static_cast<void>(id);
+    }
+  }
+
+  /// Unmaps `id`, gives back its service handle and frees its slot (`trim_slots` afterwards).
+  void drop_object(object_id id) noexcept {
+    unmap_image<Tag>(ctx_, at(id).image);
+    release_provided(id);
+    objects_[id].reset();
+  }
+
+  /// Maps `file` (opened as `path`, closed here) like `try_map_path`.
+  [[nodiscard]] reloco::result<object_id> try_map_opened(typename traits::file_type file, reloco::string_view path,
+                                                         reloco::sso_vector<object_id, 8> &added) noexcept {
+    auto mapped = try_map_file(file, file_name_of(path));
+    traits::close(ctx_, file); // the mapping keeps the pages
+    if (!mapped.has_value()) {
+      return reloco::unexpected(mapped.error());
+    }
     std::size_t slot = 0;
     while (slot < objects_.size() && objects_[slot]) {
       ++slot;
     }
+    reloco::result<void> reserved{};
     if (slot == objects_.size()) {
       if (objects_.size() >= std::size_t{UINT32_MAX}) {
-        return reloco::unexpected(reloco::error::capacity_exceeded);
+        reserved = reloco::unexpected(reloco::error::capacity_exceeded);
+      } else {
+        // Reserved before storing, so that storing the object cannot fail. Growing may move the table.
+        const lookup_write_guard<Tag> writing(gate_);
+        reserved = objects_.try_reserve(objects_.size() + 1U);
       }
-      // Reserve first, so that once the object is mapped, storing it cannot fail. Growing may move the table.
-      const lookup_write_guard<Tag> writing(gate_);
-      RELOCO_RETURN_IF_ERROR(objects_.try_reserve(objects_.size() + 1U));
     }
-    RELOCO_RETURN_IF_ERROR(added.try_reserve(added.size() + 1U));
-    const typename traits::file_type file = RELOCO_TRY(traits::try_open(ctx_, path));
-    auto mapped = try_map_file(file);
-    traits::close(ctx_, file); // the mapping keeps the pages
-    if (!mapped.has_value()) {
-      return reloco::unexpected(mapped.error());
+    if (reserved.has_value()) {
+      reserved = added.try_reserve(added.size() + 1U);
+    }
+    if (!reserved.has_value()) {
+      unmap_image<Tag>(ctx_, *mapped);
+      return reloco::unexpected(reserved.error());
     }
     auto allocated = reloco::unique_ptr<loaded_object>::try_allocate(alloc_, std::move(*mapped), alloc_);
     if (!allocated.has_value()) {
@@ -691,16 +769,20 @@ private:
     return id_of(slot);
   }
 
-  [[nodiscard]] reloco::result<mapped_image> try_map_file(typename traits::file_type file) noexcept {
+  [[nodiscard]] reloco::result<mapped_image> try_map_file(typename traits::file_type file,
+                                                          reloco::string_view name) noexcept {
     reloco::array<std::byte, header_bytes> header{};
     const std::uint64_t size = RELOCO_TRY(traits::try_file_size(ctx_, file));
+    if (size == 0U) {
+      return reloco::unexpected(reloco::error::invalid_argument); // empty: not an ELF file
+    }
     const reloco::span<std::byte> buffer(header);
     const std::size_t prefix = size < header_bytes ? static_cast<std::size_t>(size) : header_bytes;
     const reloco::span<std::byte> want = RELOCO_TRY(buffer.try_first(prefix));
     const std::size_t read = RELOCO_TRY(traits::try_read(ctx_, file, 0, want));
     const reloco::span<const std::byte> bytes = RELOCO_TRY(reloco::span<const std::byte>(header).try_first(read));
     const elf::elf_file elf = RELOCO_TRY(elf::elf_file::try_parse(bytes, size));
-    return try_map_image<Tag>(ctx_, file, elf, alloc_);
+    return try_map_image<Tag>(ctx_, file, elf, alloc_, name);
   }
 
   [[nodiscard]] static reloco::result<elf::dynamic_info> try_parse_dynamic(const loaded_object &object) noexcept {
@@ -764,6 +846,10 @@ private:
   /// Finds `name` for `requester` (search.hpp order) and maps it.
   [[nodiscard]] reloco::result<object_id> try_search(reloco::string_view name, object_id requester,
                                                      reloco::sso_vector<object_id, 8> &added) noexcept {
+    auto provided = try_map_provided(name, added);
+    if (provided.has_value() || provided.error() != reloco::error::not_found) {
+      return provided;
+    }
     if (name.find('/') != reloco::string_view::npos) {
       return try_map_path(name, added);
     }
@@ -790,6 +876,10 @@ private:
   /// The root: a path is opened as given; a bare name is searched in the loader's own lists only.
   [[nodiscard]] reloco::result<object_id> try_load_root(reloco::string_view name,
                                                         reloco::sso_vector<object_id, 8> &added) noexcept {
+    auto provided = try_map_provided(name, added);
+    if (provided.has_value() || provided.error() != reloco::error::not_found) {
+      return provided;
+    }
     if (name.find('/') != reloco::string_view::npos) {
       return try_map_path(name, added);
     }
@@ -1003,9 +1093,7 @@ private:
   void discard(reloco::span<const object_id> added) noexcept {
     const lookup_write_guard<Tag> writing(gate_);
     for (std::size_t index = added.size(); index > 0U; --index) {
-      const object_id id = added[index - 1U];
-      unmap_image<Tag>(ctx_, at(id).image);
-      objects_[id].reset();
+      drop_object(added[index - 1U]);
     }
     trim_slots();
   }
@@ -1862,7 +1950,21 @@ private:
     self_of(self).lock_.fork_parent();
   }
   static void hook_fork_child(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
-    self_of(self).lock_.fork_child();
+    loader &ld = self_of(self);
+    ld.lock_.fork_child();
+    if constexpr (os::can_provide_libraries<Tag>) {
+      const os::loaded_libraries<library_handle> libraries(&ld, ld.provided_.size(), &provided_entry);
+      traits::library_service_forked(ld.ctx_, libraries);
+    }
+  }
+
+  /// Entry `index` of `provided_` for `os::loaded_libraries`: the handle and the name the service was asked for.
+  static os::loaded_library<library_handle> provided_entry(const void *self, std::size_t index) noexcept {
+    RELOCO_BEGIN_UNSAFE_CODE
+    const loader &ld = *static_cast<const loader *>(self);
+    RELOCO_END_UNSAFE_CODE
+    const provided_record &record = ld.provided_[index];
+    return os::loaded_library<library_handle>{.handle = record.handle, .name = ld.at(record.object).path_view()};
   }
 
   /// Copies `error_` (or, if it is empty and `fallback` is not, `fallback`) into `out`, NUL-terminated, truncated.
@@ -2261,8 +2363,7 @@ private:
       loaded_object &object = at(id);
       released_tls = released_tls || object.tls_module != 0U;
       release_tls_module(object);
-      unmap_image<Tag>(ctx_, object.image);
-      objects_[id].reset();
+      drop_object(id);
       ++subs_;
     }
     trim_slots();
@@ -2283,6 +2384,8 @@ private:
   loader_lock<Tag> lock_;
   lookup_gate<Tag> gate_; ///< Lazy binding reads lookup state without the lock; changes to it go through here.
   reloco::vector<reloco::unique_ptr<loaded_object>> objects_;
+  /// The objects the library service provided, with its handles on them (`os::can_provide_libraries`).
+  reloco::vector<provided_record> provided_;
   reloco::inline_string<error_capacity> error_{};
   std::uint32_t init_counter_ = 0;
   link_namespace base_space_;                                 ///< The base namespace.

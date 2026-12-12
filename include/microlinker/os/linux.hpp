@@ -63,11 +63,17 @@ template <> struct os_backend_traits<linux_backend_tag> {
   [[nodiscard]] static reloco::result<context_type> try_create_context() noexcept;
 
   [[nodiscard]] static std::size_t page_size(reloco::value_ref<const context_type> ctx) noexcept;
+  [[nodiscard]] static reloco::result<address_range> try_allocate(reloco::value_ref<context_type> ctx,
+                                                                  std::size_t size, std::size_t alignment,
+                                                                  memory_protection protection,
+                                                                  reloco::string_view name RELOCO_COPIES) noexcept;
+  static void release(reloco::value_ref<context_type> ctx, address_range range) noexcept;
   [[nodiscard]] static reloco::result<address_range> try_reserve(reloco::value_ref<context_type> ctx,
                                                                  std::size_t size, std::size_t alignment) noexcept;
-  [[nodiscard]] static reloco::result<void> try_protect(reloco::value_ref<context_type> ctx, address_range range,
-                                                        memory_protection protection) noexcept;
-  static void release(reloco::value_ref<context_type> ctx, address_range range) noexcept;
+  [[nodiscard]] static reloco::result<void> try_allocate_at(reloco::value_ref<context_type> ctx, address_range range,
+                                                            memory_protection protection,
+                                                            reloco::string_view name RELOCO_COPIES) noexcept;
+  static void unreserve(reloco::value_ref<context_type> ctx, address_range range) noexcept;
   [[nodiscard]] static reloco::result<file_type> try_open(reloco::value_ref<context_type> ctx,
                                                           reloco::string_view path RELOCO_COPIES) noexcept;
   [[nodiscard]] static reloco::result<std::uint64_t> try_file_size(reloco::value_ref<context_type> ctx,
@@ -79,7 +85,11 @@ template <> struct os_backend_traits<linux_backend_tag> {
 
   [[nodiscard]] static reloco::result<void> try_map_file(reloco::value_ref<context_type> ctx, file_type file,
                                                          std::uint64_t offset, address_range range,
-                                                         memory_protection protection) noexcept;
+                                                         memory_protection protection,
+                                                         reloco::string_view name RELOCO_COPIES) noexcept;
+  /// `mprotect`.
+  [[nodiscard]] static reloco::result<void> try_protect(reloco::value_ref<context_type> ctx, address_range range,
+                                                        memory_protection protection) noexcept;
   [[nodiscard]] static reloco::result<void> try_set_thread_pointer(reloco::value_ref<context_type> ctx,
                                                                    unsigned long address) noexcept;
   static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text RELOCO_COPIES) noexcept;
@@ -99,6 +109,9 @@ template <> struct os_backend_traits<linux_backend_tag> {
   [[nodiscard]] static std::size_t preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static cpu_features query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept;
 
+  /// Anonymous mapping names (`PR_SET_VMA_ANON_NAME`): `ANON_VMA_NAME_MAX_LEN` (80) less the terminator.
+  static constexpr std::size_t region_name_length = 79;
+
   /// Link-map namespaces: as many as glibc allows (`DL_NNS`).
   static constexpr std::size_t namespace_limit = 16;
   [[nodiscard]] static reloco::result<preloaded_image> try_preloaded_image(reloco::value_ref<const context_type> ctx,
@@ -107,9 +120,11 @@ template <> struct os_backend_traits<linux_backend_tag> {
 
 static_assert(os_backend<linux_backend_tag>);
 static_assert(can_map_file<linux_backend_tag>);
+static_assert(can_change_protection<linux_backend_tag>);
 static_assert(!can_register_images<linux_backend_tag>);
 static_assert(can_query_preloaded_images<linux_backend_tag>);
 static_assert(!can_share_relro<linux_backend_tag>);
 static_assert(can_mask_signals<linux_backend_tag>);
+static_assert(!can_provide_libraries<linux_backend_tag>);
 
 } // namespace microlinker::os

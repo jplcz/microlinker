@@ -8,8 +8,8 @@
  * @file allocator.hpp
  * @brief The loader's memory: reloco allocators fed by the OS backend, never by libc.
  *
- * - `page_allocator_tag<Tag>` hands out whole pages straight from the backend (`try_reserve` + `try_protect`),
- *   and gives them back with `release`. Large or long-lived blocks (link maps of big images, TLS images, symbol
+ * - `page_allocator_tag<Tag>` hands out whole pages straight from the backend (`try_allocate`, readable and
+ *   writable, named "microlinker heap"), and gives them back with `release`. Large or long-lived blocks (link maps of big images, TLS images, symbol
  *   scopes of large dependency trees) come from here.
  * - `loader_heap<Tag>` puts small size classes (16 to 512 bytes) in front of that as a `reloco::bucket_allocator`
  *   whose slabs are single pages. Small loader objects (link maps, per-image segment lists that outgrow their
@@ -74,13 +74,8 @@ public:
     }
     const std::size_t size = RELOCO_TRY(try_round(bytes));
     const std::size_t page = page_size();
-    const os::address_range range = RELOCO_TRY(traits::try_reserve(ctx_, size, alignment > page ? alignment : page));
-    auto made_writable = traits::try_protect(ctx_, range, os::memory_protection{.read = true, .write = true});
-    if (!made_writable.has_value()) {
-      traits::release(ctx_, range);
-      return reloco::unexpected(made_writable.error());
-    }
-    return range;
+    return traits::try_allocate(ctx_, size, alignment > page ? alignment : page,
+                                os::memory_protection{.read = true, .write = true}, "microlinker heap");
   }
 
   /** @brief Whether a block of `old_size` bytes already has room for `new_size` (both round to the same pages). */

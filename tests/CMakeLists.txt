@@ -193,7 +193,7 @@ if(TARGET jplcz_microlinker_os_linux)
         "LINKER:-z,lazy" "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
         MICROLINKER_FIXTURE_LAZY_USER="$<TARGET_FILE:jplcz_microlinker_fixture_lazy_user>")
-    target_sources(jplcz_microlinker_tests PRIVATE test_lazy.cpp)
+    target_sources(jplcz_microlinker_tests PRIVATE test_lazy.cpp test_library_service.cpp)
     set_source_files_properties(test_lazy.cpp PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage-in-libc-call>") # EXPECT_EXIT expands to fprintf
 

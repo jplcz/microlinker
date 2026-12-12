@@ -8,14 +8,17 @@
  * @file map.hpp
  * @brief Mapping a shared object's `PT_LOAD` segments through the OS backend.
  *
- * `try_map_image<Tag>` reserves one range for the whole image, then for each `PT_LOAD` segment:
+ * `try_map_image<Tag>` reserves one range for the whole image, then places each `PT_LOAD` segment in it at its
+ * exact address (the only thing done with a reservation; see backend.hpp):
  *
- * - maps its file pages straight from the file when the backend can (`can_map_file`), otherwise reads them into
- *   the reservation (README design point 3: map rather than copy where possible);
- * - zeroes the `.bss` part of the last file page;
- * - leaves the remaining `.bss` pages as the reservation's anonymous zero pages, with the segment's protection.
+ * - its file pages are mapped straight from the file when the backend can (`can_map_file`), otherwise allocated
+ *   (`try_allocate_at`) and read into (README design point 3: map rather than copy where possible);
+ * - the `.bss` part of the last file page is zeroed;
+ * - the remaining `.bss` pages are allocated zeroed (`try_allocate_at`), with the segment's access.
  *
- * Gaps between segments stay inaccessible. The result records each segment's range and writability, so every
+ * Pages the loader writes before use (copied pages, a zeroed tail) are created readable and writable but not
+ * executable, then given the segment's access (`can_change_protection`); every other page is created with its
+ * final access. Gaps between segments stay unallocated. The result records each segment's range and writability, so every
  * later access through `unsafe_image_view` is checked against it.
  *
  * Only position-independent images (`ET_DYN`) built for the host architecture are mapped. Fixed-address
@@ -31,6 +34,8 @@
 #include <microlinker/elf/image_view.hpp>
 #include <microlinker/os/backend.hpp>
 #include <microlinker/rtld/memory.hpp>
+
+#include <microfmt/microfmt.hpp>
 
 #include <reloco/allocator.hpp>
 #include <reloco/convert.hpp>
@@ -127,7 +132,7 @@ public:
   reservation_guard &operator=(reservation_guard &&) = delete;
   ~reservation_guard() {
     if (!committed_) {
-      traits::release(ctx_, range_);
+      traits::unreserve(ctx_, range_); // with every segment placed so far
     }
   }
 
@@ -183,12 +188,44 @@ template <typename Tag>
   return result;
 }
 
+/**
+ * @brief `<file>_seg<N>` plus `ro` / `rw` / `rx`, within the backend's `os::region_name_length<Tag>()`: the file
+ *        name is shortened, never the suffix, which tells the segments apart.
+ */
+template <typename Tag> class RELOCO_OWNER segment_name {
+public:
+  segment_name(reloco::string_view file, std::size_t index, os::memory_protection protection) noexcept {
+    microfmt::buffer_sink<suffix_capacity> suffix;
+    microfmt::format_to(suffix.as_sink(), "_seg{}{}", index,
+                        protection.write ? "rw" : (protection.execute ? "rx" : "ro"));
+    const reloco::string_view tail = suffix.view();
+    const std::size_t room = limit > tail.size() ? limit - tail.size() : 0U;
+    const auto head = file.try_substr(0, room);
+    microfmt::format_to(text_.as_sink(), "{}{}", head.has_value() ? *head : reloco::string_view(), tail);
+  }
+  segment_name(const segment_name &) = delete;
+  segment_name(segment_name &&) = delete;
+  segment_name &operator=(const segment_name &) = delete;
+  segment_name &operator=(segment_name &&) = delete;
+  ~segment_name() = default;
+
+  [[nodiscard]] reloco::string_view view() const & noexcept RELOCO_LIFETIMEBOUND { return text_.view(); }
+  reloco::string_view view() const && = delete;
+
+private:
+  static constexpr std::size_t limit = os::region_name_length<Tag>();
+  static constexpr std::size_t suffix_capacity = 32; ///< `_seg` + a 64-bit index + two letters
+  microfmt::buffer_sink<limit> text_;
+};
+
 } // namespace detail
 
 /**
  * @brief Maps `file` (already opened through the backend, headers parsed into `elf`) into a fresh reservation.
  *
- * `alloc` (normally the `loader_heap`) holds the segment list once it outgrows its inline storage.
+ * `alloc` (normally the `loader_heap`) holds the segment list once it outgrows its inline storage. `name` (the
+ * library's file name) names the memory for the OS: each segment's memory is called `name_seg<N>` plus `ro`, `rw`
+ * or `rx`, as Haiku's runtime_loader names its areas.
  * @return The mapped image, or the backend's error, or `error::unsupported_operation` (not `ET_DYN`, wrong
  *         architecture or byte order, segments sharing a page), `error::invalid_argument` (no loadable
  *         segment), `error::allocation_failed` (segment list), `error::io_error` (file too
@@ -199,7 +236,7 @@ template <typename Tag>
 [[nodiscard]] reloco::result<mapped_image>
 try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
               typename os::os_backend_traits<Tag>::file_type file, const elf::elf_file &elf RELOCO_COPIES,
-              reloco::allocator_ref alloc) noexcept {
+              reloco::allocator_ref alloc, reloco::string_view name RELOCO_COPIES = {}) noexcept {
   using traits = os::os_backend_traits<Tag>;
   const elf::file_header header = elf.header();
   if (header.type != elf::et_dyn || !arch::matches<arch::host_arch>(elf) || elf.order() != reloco::native_byte_order) {
@@ -266,20 +303,26 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
     const unsigned long base = reservation.base + (start - layout.low);
     // Bytes of the last file page past p_filesz that belong to .bss and must read as zero.
     const bool zero_tail = phdr.filesz != 0U && phdr.memsz > phdr.filesz && file_end != file_pages_end;
-    const os::memory_protection writable{.read = true, .write = true, .execute = protection.execute};
+    const detail::segment_name<Tag> segment_name(name, image.segments.size(), protection);
 
     if (phdr.filesz != 0U) {
       const os::address_range file_pages{.base = base,
                                          .size = RELOCO_TRY(reloco::try_from<std::size_t>(file_pages_end - start))};
-      bool copied = true;
-      if constexpr (os::can_map_file<Tag>) {
-        const unsigned long offset = detail::page_down(phdr.offset, page);
-        RELOCO_RETURN_IF_ERROR(traits::try_map_file(ctx, file, offset, file_pages, zero_tail ? writable : protection));
-        copied = false;
-      } else {
-        RELOCO_RETURN_IF_ERROR(traits::try_protect(ctx, file_pages, writable));
+      constexpr bool copied = !os::can_map_file<Tag>;
+      // Pages written before use are created writable and not executable, then given their final access.
+      const bool filled = copied || zero_tail;
+      const bool reprotect = filled && !protection.write;
+      if (reprotect && !os::can_change_protection<Tag>) {
+        return reloco::unexpected(reloco::error::unsupported_operation); // could not be made read-only again
       }
-      // The file pages were just mapped (or made writable) above, inside this image's own reservation.
+      const os::memory_protection initial = filled ? os::memory_protection{.read = true, .write = true} : protection;
+      if constexpr (copied) {
+        RELOCO_RETURN_IF_ERROR(traits::try_allocate_at(ctx, file_pages, initial, segment_name.view()));
+      } else {
+        const unsigned long offset = detail::page_down(phdr.offset, page);
+        RELOCO_RETURN_IF_ERROR(traits::try_map_file(ctx, file, offset, file_pages, initial, segment_name.view()));
+      }
+      // The file pages were just placed above, inside this image's own reservation.
       RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
       const reloco::span<std::byte> pages = unsafe_bytes(file_pages);
       RELOCO_END_UNSAFE_BUFFER_USAGE
@@ -296,8 +339,12 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
           b = std::byte{0};
         }
       }
-      if (copied || zero_tail) {
-        RELOCO_RETURN_IF_ERROR(traits::try_protect(ctx, file_pages, protection));
+      if constexpr (os::can_change_protection<Tag>) {
+        if (reprotect || (filled && protection.execute)) {
+          RELOCO_RETURN_IF_ERROR(traits::try_protect(ctx, file_pages, protection));
+        }
+      } else if (filled && protection.execute) {
+        return reloco::unexpected(reloco::error::unsupported_operation); // could not be made executable
       }
     }
 
@@ -306,7 +353,7 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
       const os::address_range bss{
           .base = reservation.base + (anonymous_start - layout.low),
           .size = RELOCO_TRY(reloco::try_from<std::size_t>(memory_pages_end - anonymous_start))};
-      RELOCO_RETURN_IF_ERROR(traits::try_protect(ctx, bss, protection));
+      RELOCO_RETURN_IF_ERROR(traits::try_allocate_at(ctx, bss, protection, segment_name.view()));
     }
 
     RELOCO_RETURN_IF_ERROR(image.segments.try_push_back(
@@ -320,17 +367,11 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
   return reloco::result<mapped_image>(std::move(image));
 }
 
-/**
- * @brief Makes `image`'s `PT_GNU_RELRO` pages read-only, in memory and in its segment list (so `image_view` refuses
- *        writes there too). Call once the image is relocated.
- *
- * As in glibc, the start is rounded down and the end rounded down to whole pages: the partial page at the end is
- * shared with ordinary data and stays writable. `try_layout` guarantees no other segment shares those pages.
- * Nothing changes if any step fails.
- */
+namespace detail {
+
 template <typename Tag>
-  requires os::os_backend<Tag>
-[[nodiscard]] reloco::result<void> try_protect_relro(
+  requires os::can_change_protection<Tag>
+[[nodiscard]] reloco::result<void> try_protect_relro_now(
     reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image) noexcept {
   using traits = os::os_backend_traits<Tag>;
   if (image.relro.size == 0U) {
@@ -384,18 +425,35 @@ template <typename Tag>
   return {};
 }
 
+} // namespace detail
+
 /**
- * @brief Opens (`writable`) or closes the segments without `PF_W` of an image with text relocations
- *        (`DT_TEXTREL`), around relocating it.
+ * @brief Makes `image`'s `PT_GNU_RELRO` pages read-only, in memory and in its segment list (so `image_view` refuses
+ *        writes there too). Call once the image is relocated.
  *
- * Opening adds write access to each such segment's pages and keeps its other access, as FreeBSD's rtld does, so an
- * IFUNC resolver in the image can still run while it is relocated; a backend that refuses writable and executable
- * pages (W^X) fails it. Closing restores the access the segment's flags give. Call before `try_protect_relro`.
+ * As in glibc, the start is rounded down and the end rounded down to whole pages: the partial page at the end is
+ * shared with ordinary data and stays writable. `try_layout` guarantees no other segment shares those pages.
+ * Nothing changes if any step fails. Without `can_change_protection` nothing is done: RELRO stays writable.
  */
 template <typename Tag>
   requires os::os_backend<Tag>
+[[nodiscard]] reloco::result<void> try_protect_relro(
+    reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image) noexcept {
+  if constexpr (os::can_change_protection<Tag>) {
+    return detail::try_protect_relro_now<Tag>(ctx, image);
+  } else {
+    static_cast<void>(ctx);
+    static_cast<void>(image);
+    return {};
+  }
+}
+
+namespace detail {
+
+template <typename Tag>
+  requires os::can_change_protection<Tag>
 [[nodiscard]] reloco::result<void>
-try_set_text_writable(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image,
+try_set_text_writable_now(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image,
                       bool writable) noexcept {
   using traits = os::os_backend_traits<Tag>;
   const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
@@ -416,12 +474,38 @@ try_set_text_writable(reloco::value_ref<typename os::os_backend_traits<Tag>::con
   return {};
 }
 
+} // namespace detail
+
+/**
+ * @brief Opens (`writable`) or closes the segments without `PF_W` of an image with text relocations
+ *        (`DT_TEXTREL`), around relocating it.
+ *
+ * Opening adds write access to each such segment's pages and keeps its other access, as FreeBSD's rtld does, so an
+ * IFUNC resolver in the image can still run while it is relocated; a backend that refuses writable and executable
+ * pages (W^X) fails it. Closing restores the access the segment's flags give. Call before `try_protect_relro`.
+ * Without `can_change_protection` it fails with `error::unsupported_operation`: such objects cannot be loaded.
+ */
+template <typename Tag>
+  requires os::os_backend<Tag>
+[[nodiscard]] reloco::result<void>
+try_set_text_writable(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image,
+                      bool writable) noexcept {
+  if constexpr (os::can_change_protection<Tag>) {
+    return detail::try_set_text_writable_now<Tag>(ctx, image, writable);
+  } else {
+    static_cast<void>(ctx);
+    static_cast<void>(image);
+    static_cast<void>(writable);
+    return reloco::unexpected(reloco::error::unsupported_operation);
+  }
+}
+
 /** @brief Unmaps an image mapped by `try_map_image`. */
 template <typename Tag>
   requires os::os_backend<Tag>
 void unmap_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
                  const mapped_image &image RELOCO_COPIES) noexcept {
-  os::os_backend_traits<Tag>::release(ctx, image.reservation);
+  os::os_backend_traits<Tag>::unreserve(ctx, image.reservation); // with every segment placed in it
 }
 
 } // namespace microlinker::rtld

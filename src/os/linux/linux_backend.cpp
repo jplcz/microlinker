@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -75,12 +76,32 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_align_up(unsign
 // addresses and pointers right at the call and does nothing else with the pointer.
 RELOCO_BEGIN_UNSAFE_CODE
 
-[[nodiscard]] reloco::result<unsigned long> sys_mmap_anonymous(std::size_t size) noexcept {
-  void *const address = ::mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+/// Anonymous memory anywhere; `PROT_NONE` with `MAP_NORESERVE` is a reservation.
+[[nodiscard]] reloco::result<unsigned long> sys_mmap_anonymous(std::size_t size, int prot) noexcept {
+  const int flags = MAP_PRIVATE | MAP_ANONYMOUS | (prot == PROT_NONE ? MAP_NORESERVE : 0);
+  void *const address = ::mmap(nullptr, size, prot, flags, -1, 0);
   if (address == MAP_FAILED) {
     return reloco::unexpected(last_error());
   }
   return std::bit_cast<unsigned long>(address);
+}
+
+/// Anonymous memory at exactly `range`, replacing what was there (the reservation's `PROT_NONE` pages).
+[[nodiscard]] reloco::result<void> sys_mmap_anonymous_fixed(address_range range, int prot) noexcept {
+  void *const address =
+      ::mmap(std::bit_cast<void *>(range.base), range.size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (address == MAP_FAILED) {
+    return reloco::unexpected(last_error());
+  }
+  return {};
+}
+
+/// `PR_SET_VMA_ANON_NAME` (Linux 5.17 with `CONFIG_ANON_VMA_NAME`); `name` is NUL-terminated.
+[[nodiscard]] reloco::result<void> sys_name_anonymous(address_range range, const char *name) noexcept {
+  if (::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, range.base, range.size, name) != 0) {
+    return reloco::unexpected(last_error());
+  }
+  return {};
 }
 
 void sys_munmap(unsigned long base, std::size_t size) noexcept {
@@ -302,18 +323,43 @@ reloco::result<preloaded_image> traits::try_preloaded_image(reloco::value_ref<co
 
 std::size_t traits::page_size(reloco::value_ref<const context_type> ctx) noexcept { return ctx->page_size; }
 
-RELOCO_SAFE_MATH reloco::result<address_range> traits::try_reserve(reloco::value_ref<context_type> ctx,
-                                                                   std::size_t size, std::size_t alignment) noexcept {
-  const std::size_t page = ctx->page_size;
+namespace {
+
+/// Labels an anonymous range `[anon:name]` in /proc/PID/maps. Best effort: a name is only a label, and kernels
+/// without `CONFIG_ANON_VMA_NAME` refuse it. Characters the kernel rejects become '_'.
+void name_anonymous(address_range range, reloco::string_view name) noexcept {
+  if (name.empty()) {
+    return;
+  }
+  constexpr std::size_t limit = traits::region_name_length;
+  reloco::array<char, limit + 1U> terminated{};
+  const std::size_t length = name.size() < limit ? name.size() : limit;
+  for (std::size_t index = 0; index < length; ++index) {
+    const char c = name[index];
+    const bool printable = c >= ' ' && c <= '~';
+    terminated[index] = printable && c != '\\' && c != '`' && c != '$' && c != '[' && c != ']' ? c : '_';
+  }
+  RELOCO_BEGIN_UNSAFE_CODE
+  static_cast<void>(sys_name_anonymous(range, terminated.data()));
+  RELOCO_END_UNSAFE_CODE
+}
+
+} // namespace
+
+namespace {
+
+/// `size` bytes of anonymous memory with access `prot`, starting at a multiple of `alignment`.
+RELOCO_SAFE_MATH reloco::result<address_range> try_map_aligned(std::size_t page, std::size_t size,
+                                                               std::size_t alignment, int prot) noexcept {
   if (size == 0U || !is_power_of_two(alignment)) {
     return reloco::unexpected(reloco::error::invalid_argument);
   }
   const std::size_t effective_alignment = alignment < page ? page : alignment;
   const std::size_t length = RELOCO_TRY(try_align_up(size, page));
-  // Over-reserve by the alignment slack, then trim both ends so the kept range starts aligned.
+  // Over-map by the alignment slack, then trim both ends so the kept range starts aligned.
   const std::size_t slack = RELOCO_TRY(reloco::checked_sub(effective_alignment, page));
-  const std::size_t reserved = RELOCO_TRY(reloco::checked_add(length, slack));
-  const unsigned long raw = RELOCO_TRY(sys_mmap_anonymous(reserved));
+  const std::size_t mapped = RELOCO_TRY(reloco::checked_add(length, slack));
+  const unsigned long raw = RELOCO_TRY(sys_mmap_anonymous(mapped, prot));
 
   const unsigned long base = RELOCO_TRY(try_align_up(raw, effective_alignment));
   const std::size_t head = RELOCO_TRY(reloco::checked_sub(base, raw));
@@ -323,15 +369,46 @@ RELOCO_SAFE_MATH reloco::result<address_range> traits::try_reserve(reloco::value
   return address_range{.base = base, .size = length};
 }
 
-reloco::result<void> traits::try_protect(reloco::value_ref<context_type> ctx, address_range range,
-                                         memory_protection protection) noexcept {
-  static_cast<void>(ctx); // The protection change needs no backend state.
-  return sys_mprotect(range, to_prot(protection));
+} // namespace
+
+reloco::result<address_range> traits::try_allocate(reloco::value_ref<context_type> ctx, std::size_t size,
+                                                   std::size_t alignment, memory_protection protection,
+                                                   reloco::string_view name) noexcept {
+  const address_range range = RELOCO_TRY(try_map_aligned(ctx->page_size, size, alignment, to_prot(protection)));
+  name_anonymous(range, name);
+  return range;
 }
 
 void traits::release(reloco::value_ref<context_type> ctx, address_range range) noexcept {
   static_cast<void>(ctx); // Unmapping needs no backend state.
   sys_munmap(range.base, range.size);
+}
+
+reloco::result<address_range> traits::try_reserve(reloco::value_ref<context_type> ctx, std::size_t size,
+                                                  std::size_t alignment) noexcept {
+  return try_map_aligned(ctx->page_size, size, alignment, PROT_NONE);
+}
+
+reloco::result<void> traits::try_allocate_at(reloco::value_ref<context_type> ctx, address_range range,
+                                             memory_protection protection, reloco::string_view name) noexcept {
+  const std::size_t mask = ctx->page_size - 1U;
+  if (range.size == 0U || (range.base & mask) != 0U || (range.size & mask) != 0U) {
+    return reloco::unexpected(reloco::error::invalid_argument);
+  }
+  RELOCO_RETURN_IF_ERROR(sys_mmap_anonymous_fixed(range, to_prot(protection)));
+  name_anonymous(range, name);
+  return {};
+}
+
+void traits::unreserve(reloco::value_ref<context_type> ctx, address_range range) noexcept {
+  static_cast<void>(ctx); // One munmap drops the reservation and everything mapped in it.
+  sys_munmap(range.base, range.size);
+}
+
+reloco::result<void> traits::try_protect(reloco::value_ref<context_type> ctx, address_range range,
+                                         memory_protection protection) noexcept {
+  static_cast<void>(ctx); // The protection change needs no backend state.
+  return sys_mprotect(range, to_prot(protection));
 }
 
 reloco::result<traits::file_type> traits::try_open(reloco::value_ref<context_type> ctx,
@@ -360,6 +437,9 @@ reloco::result<std::uint64_t> traits::try_file_size(reloco::value_ref<context_ty
 reloco::result<std::size_t> traits::try_read(reloco::value_ref<context_type> ctx, file_type file,
                                              std::uint64_t offset, reloco::span<std::byte> out) noexcept {
   static_cast<void>(ctx); // pread needs no backend state.
+  if (out.empty()) {
+    return std::size_t{0};
+  }
   const off_t file_offset = RELOCO_TRY(reloco::try_from<off_t>(offset));
   return sys_pread(file.fd, out, file_offset);
 }
@@ -371,7 +451,9 @@ void traits::close(reloco::value_ref<context_type> ctx, file_type file) noexcept
 }
 
 reloco::result<void> traits::try_map_file(reloco::value_ref<context_type> ctx, file_type file, std::uint64_t offset,
-                                          address_range range, memory_protection protection) noexcept {
+                                          address_range range, memory_protection protection,
+                                          reloco::string_view name) noexcept {
+  static_cast<void>(name); // Linux lists file mappings by their file; only anonymous memory takes a name.
   const std::size_t page = ctx->page_size;
   const std::size_t mask = page - 1U;
   if ((offset & mask) != 0U || (range.base & mask) != 0U) {
