@@ -72,6 +72,11 @@ endfunction()
 function(jplcz_microlinker_loader_code_flags out_var lang)
     jplcz_microlinker_no_simd_flags(flags ${lang})
     list(APPEND flags -fno-stack-protector)
+    # AArch64 compilers call libgcc's out-of-line atomics (__aarch64_cas4_acq, ...) by default, which the loader
+    # cannot link: atomics are emitted inline instead.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+        list(APPEND flags -mno-outline-atomics)
+    endif()
     set(${out_var} "${flags}" PARENT_SCOPE)
 endfunction()
 

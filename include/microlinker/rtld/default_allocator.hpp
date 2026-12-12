@@ -23,9 +23,10 @@
 namespace microlinker::rtld {
 
 /**
- * @brief Makes `alloc` reloco's default allocator. Install once, before other threads exist; the allocator's
- *        context must live as long as the process. AS-safe to read afterwards.
+ * @brief Makes `*alloc` reloco's default allocator. `alloc` and the allocator it refers to must live as long as
+ *        the process (the `ld.so` keeps both in its process state). Installing again replaces it; reading the
+ *        default is AS-safe.
  */
-void install_default_allocator(reloco::allocator_ref alloc RELOCO_LT(static)) noexcept;
+void install_default_allocator(const reloco::allocator_ref &alloc RELOCO_LT(static)) noexcept;
 
 } // namespace microlinker::rtld

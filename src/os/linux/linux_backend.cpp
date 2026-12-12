@@ -246,7 +246,7 @@ void sys_close(int fd) noexcept { static_cast<void>(linux_syscall(__NR_close, fd
   struct statx info {};
   constexpr const char *empty = "";
   RELOCO_RETURN_IF_ERROR(checked(linux_syscall(__NR_statx, fd, std::bit_cast<long>(empty), AT_EMPTY_PATH,
-                                               STATX_TYPE | STATX_MODE | STATX_UID | STATX_SIZE,
+                                               STATX_TYPE | STATX_MODE | STATX_UID | STATX_SIZE | STATX_INO,
                                                std::bit_cast<long>(&info))));
   return info;
 }
@@ -469,6 +469,13 @@ reloco::result<traits::context_type> traits::try_create_context(reloco::span<con
 cpu_features traits::query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept { return ctx->cpu; }
 
 bool traits::is_secure(reloco::value_ref<const context_type> ctx) noexcept { return ctx->secure; }
+
+reloco::result<file_identity> traits::try_file_identity(reloco::value_ref<context_type> /*ctx*/,
+                                                        file_type file) noexcept {
+  const struct statx info = RELOCO_TRY(sys_statx(file.fd));
+  return file_identity{.device = (std::uint64_t{info.stx_dev_major} << 32U) | std::uint64_t{info.stx_dev_minor},
+                       .object = std::uint64_t{info.stx_ino}};
+}
 
 reloco::result<traits::file_type> traits::try_take_exec_file(reloco::value_ref<context_type> ctx) noexcept {
   if (ctx->exec_fd < 0) {

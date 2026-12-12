@@ -111,6 +111,8 @@ template <> struct os_backend_traits<archetype_backend_tag> {
 
   // can_isolate_namespaces
   static constexpr std::size_t namespace_limit = 16;
+  [[nodiscard]] static reloco::result<file_identity> try_file_identity(reloco::value_ref<context_type> ctx,
+                                                                       file_type file) noexcept;
   [[nodiscard]] static reloco::result<preloaded_image> try_preloaded_image(reloco::value_ref<const context_type> ctx,
                                                                            std::size_t index) noexcept;
   [[nodiscard]] static reloco::result<bool> try_attach_shared_relro(reloco::value_ref<context_type> ctx,
@@ -126,6 +128,7 @@ static_assert(can_map_file<archetype_backend_tag>);
 static_assert(can_change_protection<archetype_backend_tag>);
 static_assert(can_register_images<archetype_backend_tag>);
 static_assert(can_query_preloaded_images<archetype_backend_tag>);
+static_assert(can_identify_files<archetype_backend_tag>);
 static_assert(can_share_relro<archetype_backend_tag>);
 static_assert(can_mask_signals<archetype_backend_tag>);
 static_assert(can_query_security<archetype_backend_tag>);

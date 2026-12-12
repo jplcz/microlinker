@@ -130,6 +130,9 @@ template <> struct os_backend_traits<linux_backend_tag> {
    *        return `error::not_found`.
    */
   [[nodiscard]] static reloco::result<file_type> try_take_exec_file(reloco::value_ref<context_type> ctx) noexcept;
+  /// The device (`stx_dev_major:minor`) and inode of an open file (`statx`).
+  [[nodiscard]] static reloco::result<file_identity> try_file_identity(reloco::value_ref<context_type> ctx,
+                                                                       file_type file) noexcept;
 
   /// Shared RELRO through files in `context_type::relro_directory` (see the file comment).
   [[nodiscard]] static reloco::result<bool> try_attach_shared_relro(reloco::value_ref<context_type> ctx,
@@ -153,6 +156,7 @@ static_assert(can_map_file<linux_backend_tag>);
 static_assert(can_change_protection<linux_backend_tag>);
 static_assert(!can_register_images<linux_backend_tag>);
 static_assert(can_query_preloaded_images<linux_backend_tag>);
+static_assert(can_identify_files<linux_backend_tag>);
 static_assert(can_share_relro<linux_backend_tag>);
 static_assert(can_mask_signals<linux_backend_tag>);
 static_assert(can_query_security<linux_backend_tag>);

@@ -55,6 +55,7 @@
  * | `try_attach_shared_relro(ctx, key, range) -> result<bool>` and `try_publish_shared_relro(ctx, key, range) -> result<void>` | `can_share_relro` | Reuse one relocated copy of an image's RELRO pages across processes |
  * | `query_cpu_features(cctx) -> cpu_features` | `can_query_cpu_features` | The CPU's capability bits (Linux `AT_HWCAP` / `AT_HWCAP2`), passed to IFUNC resolvers |
  * | `try_provide_library(ctx, name) -> result<provided_library<file_type, library_handle_type>>`, `release_library(ctx, handle) -> void` and `library_service_forked(ctx, libraries) -> void` | `can_provide_libraries` | A service that loads or fetches libraries on demand (over IPC, from the network, ...) instead of, or before, the file system |
+ * | `try_file_identity(ctx, file) -> result<file_identity>` | `can_identify_files` | Which file an open file is (device and inode), so one file reached by two names (symlinks, hard links) is loaded once |
  * | `is_secure(cctx) -> bool` | `can_query_security` | The process runs with more privilege than its invoker (setuid / setgid, Linux `AT_SECURE`): the loader then trusts only system directories (secure mode) |
  * | `static constexpr std::size_t namespace_limit` | `can_isolate_namespaces` | Link-map namespaces (`dlmopen`): how many may exist at once, the base one included. Without it, only the base namespace exists |
  *
@@ -158,6 +159,20 @@ struct RELOCO_POINTER RELOCO_COPYABLE preloaded_image {
   unsigned long entry = 0;  ///< Run-time entry point, 0 if none or unknown.
   bool relocated = false;    ///< The kernel already applied the image's relocations.
   reloco::string_view path{}; ///< Path or name, empty if unknown; borrowed from the backend context.
+};
+
+/**
+ * @brief Which file an open file is, independent of the name it was opened by (`can_identify_files`): symlinks,
+ *        hard links and different spellings of one path give the same identity.
+ *
+ * Opaque to the loader, which only compares identities; a POSIX kernel reports the device and the inode. Both are
+ * file-system numbers, 64-bit on every host (as `statx` reports them), not addresses.
+ */
+struct RELOCO_COPYABLE file_identity {
+  std::uint64_t device = 0; ///< The file system (or volume) holding the file.
+  std::uint64_t object = 0; ///< The file within it (inode, vnode, ...).
+
+  [[nodiscard]] friend bool operator==(const file_identity &, const file_identity &) noexcept = default;
 };
 
 /**
@@ -374,6 +389,19 @@ concept can_change_protection =
     os_backend<Tag> && requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx,
                                 address_range range, memory_protection protection) {
       { os_backend_traits<Tag>::try_protect(ctx, range, protection) } noexcept -> std::same_as<reloco::result<void>>;
+    };
+
+/**
+ * @brief The backend can tell which file an open file is (`file_identity`). The loader then recognizes a file it
+ *        already loaded under another name (a symlink, a hard link, another search directory) and uses the
+ *        loaded object instead of loading a second copy, as glibc does with the device and inode. Without it,
+ *        objects are matched by name and soname only.
+ */
+template <typename Tag>
+concept can_identify_files =
+    os_backend<Tag> && requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx,
+                                typename os_backend_traits<Tag>::file_type file) {
+      { os_backend_traits<Tag>::try_file_identity(ctx, file) } noexcept -> std::same_as<reloco::result<file_identity>>;
     };
 
 /** @brief The kernel wants to know about every image the loader maps (Haiku-style image registration). */

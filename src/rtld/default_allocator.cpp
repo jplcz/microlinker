@@ -41,20 +41,23 @@ template <> struct reloco::allocator_traits<microlinker::detail::refusing_alloca
 
 namespace {
 
-// Written once before `g_installed` is published (release); read after it is seen (acquire).
-constinit reloco::allocator_ref g_default{};
-constinit std::atomic<bool> g_installed{false};
+// The installed allocator, which lives as long as the process (install_default_allocator's precondition).
+RELOCO_BEGIN_UNSAFE_CODE
+constinit std::atomic<const reloco::allocator_ref *> g_installed{nullptr};
+RELOCO_END_UNSAFE_CODE
 
 } // namespace
 
-void microlinker::rtld::install_default_allocator(reloco::allocator_ref alloc) noexcept {
-  g_default = alloc;
-  g_installed.store(true, std::memory_order_release);
+void microlinker::rtld::install_default_allocator(const reloco::allocator_ref &alloc) noexcept {
+  g_installed.store(&alloc, std::memory_order_release);
 }
 
 reloco::allocator_ref reloco::reloco_global_alloc::default_allocator() noexcept {
-  if (g_installed.load(std::memory_order_acquire)) {
-    return g_default;
+  RELOCO_BEGIN_UNSAFE_CODE
+  const reloco::allocator_ref *const installed = g_installed.load(std::memory_order_acquire);
+  if (installed != nullptr) {
+    return *installed; // lives as long as the process
   }
+  RELOCO_END_UNSAFE_CODE
   return reloco::allocator<microlinker::detail::refusing_allocator_tag>::ref();
 }

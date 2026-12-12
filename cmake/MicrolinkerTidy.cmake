@@ -46,6 +46,12 @@ foreach(target IN ITEMS jplcz_microlinker jplcz_microlinker_os_linux jplcz_micro
     endforeach()
 endforeach()
 
+# The ld.so's own sources (it compiles the core and the backend again; those are checked above).
+if(TARGET jplcz_microlinker_ldso)
+    list(APPEND _jplcz_microlinker_tidy_files
+        "${PROJECT_SOURCE_DIR}/src/os/linux/ldso/start.cpp" "${PROJECT_SOURCE_DIR}/src/os/linux/ldso/self_relocate.cpp")
+endif()
+
 add_custom_target(jplcz_microlinker_tidy
     COMMAND "${_jplcz_microlinker_tidy_bin}" "--load=${RELOCO_TIDY_PLUGIN}"
             "--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy" --warnings-as-errors=*

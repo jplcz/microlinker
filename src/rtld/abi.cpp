@@ -105,11 +105,9 @@ void *open_object(long lmid, const char *name, unsigned mode, char *error, std::
     report(out, no_loader);
     return nullptr;
   }
-  if (name == nullptr) {
-    report(out, "opening the program itself is not supported yet: the loader does not run programs");
-    return nullptr;
-  }
-  return std::bit_cast<void *>(loader->hooks->open(loader->loader, lmid, reloco::string_view(name), mode, out));
+  // NULL is the program itself, as "" is.
+  const reloco::string_view wanted = name == nullptr ? reloco::string_view() : reloco::string_view(name);
+  return std::bit_cast<void *>(loader->hooks->open(loader->loader, lmid, wanted, mode, out));
 }
 
 int close_object(void *handle, char *error, std::size_t error_size) noexcept {

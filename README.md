@@ -17,8 +17,9 @@ It aims to implement the standard `ld.so` feature set: relocation processing, la
 versioning, TLS, init/fini ordering, link-map namespaces, and the `_r_debug` debugger interface.
 
 > **Status: early.** What works is listed under [Features](#features), tested on Linux with GCC and Clang on
-> x86-64, and with Clang under qemu-user on i686, aarch64, armv7 and riscv64. Starting as the program's `ld.so` is
-> not implemented yet; see [Roadmap](#roadmap).
+> x86-64, and with Clang under qemu-user on i686, aarch64, armv7 and riscv64. `microlinker-ld.so` starts programs
+> as their interpreter (`PT_INTERP`) or when run directly; it serves a libc ported to the contract of design
+> point 14 and programs without libc, not glibc or musl binaries.
 
 ## Design
 
@@ -55,6 +56,7 @@ caller, see reloco `docs/extending.md`). It is checked at compile time by C++20 
 | `try_register_image` / `unregister_image` | no (`can_register_images`) | Tell the kernel about loaded images, as Haiku does |
 | `preloaded_image_count` / `try_preloaded_image` | no (`can_query_preloaded_images`) | List images the kernel mapped before the loader ran |
 | `try_attach_shared_relro` / `try_publish_shared_relro` | no (`can_share_relro`) | Share relocated RELRO pages between processes |
+| `try_file_identity` | no (`can_identify_files`) | Which file an open file is (device, inode), so a file reached by two names loads once |
 
 Memory follows kernels whose only calls are "create an area" and "map a file" (Haiku): memory is created with
 its access, and a reservation holds no memory. The loader only places memory inside a reservation at exact
@@ -102,6 +104,13 @@ Other rules:
   traps.
 - libstdc++'s debug-mode assertions are off in the core because they call into the library; reloco's checks
   cover the same cases.
+- reloco's default allocator is never libc's `malloc` (`RELOCO_DEFAULT_ALLOCATOR_CUSTOM`, set in the port header):
+  it is the allocator installed with `rtld::install_default_allocator` (the `ld.so` installs its loader heap), and
+  refuses every request before one is. Loader code still names its allocator everywhere, so several loaders can
+  live in one process.
+- No global constructors or destructors: the loader runs before anything could call them. Clang enforces it on
+  the loader targets (`-Wglobal-constructors`, `-Wexit-time-destructors`), and the `ld.so` refuses to start with
+  its own `DT_INIT_ARRAY` / `DT_FINI_ARRAY`.
 - Only header-only, freestanding-safe parts of the standard library are used (`<atomic>`, `<bit>`,
   `<concepts>`, ...).
 
@@ -302,13 +311,15 @@ so a libc built against an older version of the table keeps working with a newer
 | libc → loader | `fork_prepare` / `fork_parent` / `fork_child` | Called around the `fork` system call (design point 13) |
 | libc → loader | `open` / `close` / `symbol` / `address` / `iterate_phdr` / `handle_namespace` | Behind libc's `dlopen` / `dlmopen`, `dlclose`, `dlsym` / `dlvsym`, `dladdr`, `dl_iterate_phdr` and `dlinfo(RTLD_DI_LMID)` |
 | libc → loader | `is_initial_namespace` | With namespaces there can be several libc instances; only the initial one owns process-wide state (`brk`, `environ`, the main thread, `atexit` at exit) |
-| libc → loader | `auxv` lookup, `AT_RANDOM`, program name | Startup facts the loader already parsed |
+| libc → loader | `getauxval` / `program_name` | Startup facts the loader already parsed (the auxiliary vector, `AT_RANDOM` included) |
 | loader → libc | `rtld_fini` in the ABI register at entry | libc's `exit` calls it to run finalizers in order |
 
-The loader exports only what the psABI requires of it (`__tls_get_addr`; TLS descriptor resolvers are reached
-through relocations). The `dl*` functions belong to libc, as in glibc 2.34 and later: libc keeps `dlerror`'s
-per-thread message and its own `RTLD_*` values, and forwards to the table, which writes each failure's message
-into a buffer the caller passes. Handles are the objects' `struct link_map`s, as with glibc.
+The loader exports only `microlinker_rtld_interface`, the debugger rendezvous and what the psABI requires of it
+(`__tls_get_addr`, and `___tls_get_addr` on i386; TLS descriptor resolvers are reached through relocations). The
+`dl*` functions belong to libc, as in glibc 2.34 and later: libc keeps `dlerror`'s per-thread message and its own
+`RTLD_*` values, and forwards to the table, which writes each failure's message into a buffer the caller passes
+(`MICROLINKER_RTLD_ERROR_SIZE` bytes never truncate) and leaves it empty on success. Handles are the objects'
+`struct link_map`s, as with glibc.
 
 The contract leaves several things out on purpose:
 
@@ -332,6 +343,11 @@ cmake --preset gcc            # or: clang
 cmake --build --preset gcc
 ctest --preset gcc
 ```
+
+On Linux the build also produces `microlinker-ld.so`, the program interpreter. Link a program with
+`-Wl,--dynamic-linker=/path/to/microlinker-ld.so`, or run `microlinker-ld.so PROGRAM ARGS...`. Its last-resort
+search path is `JPLCZ_MICROLINKER_LDSO_SYSTEM_PATH` (default `/lib:/usr/lib`); it reads `LD_LIBRARY_PATH`,
+`LD_PRELOAD` and `LD_BIND_NOW`, the first two ignored in secure mode.
 
 ### Other architectures
 
@@ -415,7 +431,8 @@ include/microlinker/
                            library search paths (search), dependency loading and symbol scope (loader)
   log.hpp, panic.hpp       diagnostics and fatal errors through the backend
   detail/reloco_port.hpp   routes reloco/microfmt assertions to microlinker_panic
-src/                       out-of-line parts of the core and the Linux backend
+src/                       out-of-line parts of the core and the Linux backend (raw system calls)
+src/os/linux/ldso/         microlinker-ld.so: entry stubs, self-relocation, startup, export list
 third_party/freebsd/       vendored FreeBSD libc string functions (loader runtime), with compat glue
 third_party/llvm-project/  vendored compiler-rt integer builtins (loader runtime)
 tests/                     GoogleTest suite (host only), fixture shared objects, freestanding link check
@@ -424,6 +441,25 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 ```
 
 ## Features
+
+### Starting programs (`microlinker-ld.so`)
+
+- Entry stubs for x86-64, i386, aarch64, armv7 and riscv; self-relocation (RELA, REL, RELR) before any other
+  code runs. The build keeps the loader to relative relocations only (`-Bsymbolic`, `-z now`), and the loader
+  stops on PLT, text relocations or constructor tables in its own image.
+- As the interpreter: adopts the program the kernel mapped (`AT_PHDR`, the ELF header found through `PT_PHDR`)
+  and its own image (`try_adopt_program`, `try_adopt_loader`), never mapping either again.
+- Run directly (`microlinker-ld.so PROGRAM ARGS...`): loads the program, removes its own `argv[0]` and rewrites
+  `AT_PHDR`, `AT_PHNUM` and `AT_ENTRY` to describe the program. Under binfmt_misc's `O` flag it maps the file the
+  kernel opened (`AT_EXECFD`, `try_load_program_file`), so execute-only programs work.
+- `LD_LIBRARY_PATH`, `LD_PRELOAD` (loaded with the program, ahead of its dependencies) and `LD_BIND_NOW`; the
+  kernel's `AT_SECURE` turns on secure mode.
+- The main thread's TLS (with a libc TCB area) is in place before the preinit array runs, then every
+  initializer runs, and the program starts with the stack the kernel built.
+- Exports only the ABI names (version script); the core is compiled into it with `MICROLINKER_BUILDING_RTLD`.
+- Tested end to end with a program without libc: as the interpreter, run directly, with a preload and with
+  `LD_BIND_NOW` (arguments, init order, PLT calls, static and dynamic TLS, `getauxval`, `program_name`,
+  `dlopen(NULL)`).
 
 ### Loading and unloading
 
@@ -437,6 +473,10 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   access (Haiku-style kernels), and named for the OS (`<file>_seg<N>rx`, Linux `[anon:...]`).
 - Loading a `DT_NEEDED` tree breadth first through `DT_RPATH`, the library path, `DT_RUNPATH` and the system
   path, with `$ORIGIN`; rollback of everything a failed open added.
+- One file under several names (symlinks, hard links, another search directory) is loaded once per namespace:
+  objects remember the file they came from (`can_identify_files`, Linux device and inode), and opening another
+  name for it reopens the loaded object. Kernel-mapped images get their identity from their path (the `ld.so`
+  takes its own from the program's `PT_INTERP`).
 - Secure mode for programs more privileged than their invoker (`loader_options::secure`, or the backend's
   `os::can_query_security`, Linux `AT_SECURE`): the library path is ignored, and only absolute `DT_RPATH` /
   `DT_RUNPATH` entries without `$` count. The system path and library services still apply.
@@ -534,7 +574,9 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   - `allocate_tls` (with `copy_from`), `free_tls`, and `thread_exit`, which frees the exiting thread's dynamic
     blocks;
   - the fork hooks, tested with a real `fork`;
-  - `is_initial_namespace`, answered per object.
+  - `is_initial_namespace`, answered per object;
+  - `open(NULL)` (`dlopen(NULL)`): the program, whose handle searches the global scope;
+  - `getauxval` and `program_name`, from what the `ld.so` received at startup.
 
 ### Infrastructure
 
@@ -544,25 +586,23 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 
 ## Roadmap
 
-- Loader core: adopt kernel-mapped images; self-relocate the loader at startup.
 - Lazy binding: riscv32; readers that are safe in signal handlers (design point 13).
-- Public API: `dlinfo` beyond `RTLD_DI_LMID` / `RTLD_DI_LINKMAP`; `dlopen(NULL)` (needs the program, so it comes
-  with startup); `dl_iterate_phdr` without the loader lock (through lazy binding's `lookup_gate`).
-- libc contract: finalize `<microlinker/rtld_abi.h>`; `getauxval` and `program_name` (they need the startup state
-  the loader does not keep yet, so the table's `size` ends before them); setting up the main thread's TLS at
-  startup.
-- Loader image: the per-architecture entry stub and a version script exporting only the ABI names.
+- Public API: `dlinfo` beyond `RTLD_DI_LMID` / `RTLD_DI_LINKMAP`; `dl_iterate_phdr` without the loader lock
+  (through lazy binding's `lookup_gate`).
+- libc contract: finalize `<microlinker/rtld_abi.h>` and version the `ld.so`'s exports.
+- Kernel-mapped images: register them with a backend that tracks images (`can_register_images`).
 
 ### Known gaps
 
-- The Linux backend still calls libc wrappers (`mmap`, `open`, `pread`, `getauxval`, ...). Before it can serve an
-  `ld.so` it has to switch to raw per-architecture system calls and take the auxiliary vector from the loader's
-  entry point.
+- Run directly or through binfmt_misc, the program's `$ORIGIN` comes from the path it was named by, and
+  binfmt_misc's `P` flag (an extra original `argv[0]`) is not told apart from a real argument, as with glibc.
+- The `ld.so` does not adopt the vDSO yet; libc finds it through `AT_SYSINFO_EHDR` itself.
 - riscv32 is not built or tested: there is no glibc cross root for it. A freestanding riscv32 test setup (for
   example picolibc headers) is still to do.
 - The cross presets are run by hand; there is no hosted CI workflow yet.
-- glibc's i386 system call stubs call through the TCB's `sysinfo` word (`%gs:0x10`). While the backend uses libc
-  wrappers, a thread whose TCB the loader allocated needs that word filled in by libc (the TLS tests copy it).
+- glibc's i386 system call stubs call through the TCB's `sysinfo` word (`%gs:0x10`). The loader's own calls do
+  not (raw `int $0x80`), but glibc code running on a thread whose TCB the loader allocated needs that word filled
+  in by libc (the TLS tests copy it).
 
 ## License
 

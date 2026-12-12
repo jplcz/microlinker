@@ -1,0 +1,218 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+// The end-to-end program for microlinker-ld.so (tests/CMakeLists.txt, "ldso" tests): a PIE without libc whose
+// interpreter is the built loader. It is started with the arguments "one two", checks what a program started by
+// the loader may rely on, and exits through the kernel with 0, or with the number of the first check that failed.
+//
+// Environment it reads: LDSO_EXPECT=99 when ldso_preload is preloaded (its ldso_dep_value interposes).
+
+#include <microlinker/rtld_abi.h>
+
+#include <cstddef>
+
+extern "C" {
+
+void ldso_note(char what);
+const char *ldso_order();
+int ldso_dep_value();
+int ldso_dep_bump();
+
+// Linker-defined: this program's ELF header (its run-time address).
+extern const unsigned char __ehdr_start[] __attribute__((visibility("hidden")));
+void _start();
+
+[[noreturn]] void ldso_program_main(unsigned long *sp);
+
+} // extern "C"
+
+// The entry: the stack pointer as the loader left it (argc, argv, envp, auxv) to ldso_program_main.
+#if defined(__x86_64__)
+__asm__(".text\n.globl _start\n.type _start,@function\n_start:\n"
+        "  xorl %ebp, %ebp\n  movq %rsp, %rdi\n  andq $-16, %rsp\n  call ldso_program_main\n  hlt\n");
+#elif defined(__i386__)
+__asm__(".text\n.globl _start\n.type _start,@function\n_start:\n"
+        "  xorl %ebp, %ebp\n  movl %esp, %eax\n  andl $-16, %esp\n  subl $12, %esp\n  pushl %eax\n"
+        "  call ldso_program_main\n  hlt\n");
+#elif defined(__aarch64__)
+__asm__(".text\n.globl _start\n.type _start,%function\n_start:\n"
+        "  mov x29, #0\n  mov x30, #0\n  mov x0, sp\n  bl ldso_program_main\n  brk #0\n");
+#elif defined(__arm__)
+__asm__(".text\n.arm\n.globl _start\n.type _start,%function\n_start:\n"
+        "  mov fp, #0\n  mov lr, #0\n  mov r0, sp\n  bic sp, sp, #7\n  bl ldso_program_main\n  udf #0\n");
+#elif defined(__riscv)
+__asm__(".text\n.globl _start\n.type _start,@function\n_start:\n"
+        "  .option push\n  .option norelax\n  lla gp, __global_pointer$\n  .option pop\n"
+        "  mv a0, sp\n  andi sp, sp, -16\n  call ldso_program_main\n  ebreak\n");
+#else
+#error "ldso_program: unsupported architecture"
+#endif
+
+namespace {
+
+[[noreturn]] void exit_with(long code) {
+#if defined(__x86_64__)
+  __asm__ volatile("syscall" ::"a"(231L), "D"(code) : "rcx", "r11", "memory");
+#elif defined(__i386__)
+  __asm__ volatile("movl %0, %%ebx\n movl $252, %%eax\n int $0x80" ::"r"(code) : "eax", "ebx", "memory");
+#elif defined(__aarch64__)
+  register long x0 __asm__("x0") = code;
+  register long x8 __asm__("x8") = 94;
+  __asm__ volatile("svc #0" ::"r"(x0), "r"(x8) : "memory");
+#elif defined(__arm__)
+  register long r0 __asm__("r0") = code;
+  __asm__ volatile("mov r7, #248\n svc #0" ::"r"(r0) : "r7", "memory");
+#elif defined(__riscv)
+  register long a0 __asm__("a0") = code;
+  register long a7 __asm__("a7") = 94;
+  __asm__ volatile("ecall" ::"r"(a0), "r"(a7) : "memory");
+#endif
+  __builtin_unreachable();
+}
+
+bool same(const char *text, const char *expected) {
+  if (text == nullptr) {
+    return false;
+  }
+  while (*text != '\0' && *text == *expected) {
+    ++text;
+    ++expected;
+  }
+  return *text == *expected;
+}
+
+bool ends_with(const char *text, const char *suffix) {
+  std::size_t length = 0;
+  std::size_t suffix_length = 0;
+  while (text[length] != '\0') {
+    ++length;
+  }
+  while (suffix[suffix_length] != '\0') {
+    ++suffix_length;
+  }
+  return length >= suffix_length && same(text + (length - suffix_length), suffix);
+}
+
+/// The value of `name` in `envp`, or NULL.
+const char *environment(char **envp, const char *name) {
+  for (char **entry = envp; *entry != nullptr; ++entry) {
+    const char *text = *entry;
+    const char *wanted = name;
+    while (*wanted != '\0' && *text == *wanted) {
+      ++text;
+      ++wanted;
+    }
+    if (*wanted == '\0' && *text == '=') {
+      return text + 1;
+    }
+  }
+  return nullptr;
+}
+
+/// This program's PT_INTERP string, through its own program headers (linked at 0: run-time = header + vaddr).
+const char *interpreter() {
+  constexpr bool elf64 = sizeof(void *) == 8;
+  const auto word = [](const unsigned char *at) { return *reinterpret_cast<const unsigned long *>(at); };
+  const unsigned long phoff = word(__ehdr_start + (elf64 ? 32 : 28));
+  const unsigned phnum = *reinterpret_cast<const unsigned short *>(__ehdr_start + (elf64 ? 56 : 44));
+  for (unsigned index = 0; index < phnum; ++index) {
+    const unsigned char *const entry = __ehdr_start + phoff + (index * (elf64 ? 56U : 32U));
+    if (*reinterpret_cast<const unsigned *>(entry) == 3U) { // PT_INTERP
+      return reinterpret_cast<const char *>(__ehdr_start + word(entry + (elf64 ? 16 : 8)));
+    }
+  }
+  return nullptr;
+}
+
+void program_preinit() { ldso_note('p'); }
+__attribute__((section(".preinit_array"), used)) void (*const preinit_entry)() = &program_preinit;
+
+__attribute__((constructor)) void program_init() { ldso_note('i'); }
+
+__thread int program_tls = 7;
+
+constexpr unsigned long at_phdr = 3;
+constexpr unsigned long at_pagesz = 6;
+constexpr unsigned long at_entry = 9;
+
+} // namespace
+
+extern "C" [[noreturn]] void ldso_program_main(unsigned long *sp) {
+  const auto argc = static_cast<long>(sp[0]);
+  char **const argv = reinterpret_cast<char **>(sp + 1);
+  char **const envp = argv + argc + 1;
+
+  // 1: the arguments, the loader's own (when run directly) removed.
+  if (argc != 3 || !same(argv[1], "one") || !same(argv[2], "two")) {
+    exit_with(1);
+  }
+  // 2: initialization order: the program's preinit array, the dependency, the program.
+  if (!same(ldso_order(), "pdi")) {
+    exit_with(2);
+  }
+  // 3: the dependency, through the PLT (or the preloaded definition interposing on it).
+  const char *const expect = environment(envp, "LDSO_EXPECT");
+  if (ldso_dep_value() != (expect != nullptr && same(expect, "99") ? 99 : 42)) {
+    exit_with(3);
+  }
+  // 4: the program's own TLS (static, local-exec): the main thread's block exists and is initialized.
+  if (program_tls != 7) {
+    exit_with(4);
+  }
+  program_tls = 8;
+  // 5: the dependency's TLS, through __tls_get_addr / descriptors.
+  if (ldso_dep_bump() != 6 || ldso_dep_bump() != 7 || program_tls != 8) {
+    exit_with(5);
+  }
+  // 6: the libc interface, with the startup members.
+  const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
+  if (!MICROLINKER_RTLD_HAS(ops, program_name)) {
+    exit_with(6);
+  }
+  // 7: getauxval answers from the vector the program got.
+  int found = 0;
+  if (ops->getauxval(at_pagesz, &found) == 0 || found != 1) {
+    exit_with(7);
+  }
+  // 8: AT_ENTRY and AT_PHDR describe the program, also when the loader was run directly.
+  const auto phoff = *reinterpret_cast<const unsigned long *>(__ehdr_start + (sizeof(void *) == 8 ? 32 : 28));
+  if (ops->getauxval(at_entry, nullptr) != reinterpret_cast<unsigned long>(&_start) ||
+      ops->getauxval(at_phdr, nullptr) != reinterpret_cast<unsigned long>(__ehdr_start) + phoff) {
+    exit_with(8);
+  }
+  // 9: the program's name.
+  if (!ends_with(ops->program_name(), "microlinker_ldso_program")) {
+    exit_with(9);
+  }
+  // 10: dlopen(NULL) and a lookup through it.
+  char error[MICROLINKER_RTLD_ERROR_SIZE];
+  void *const self = ops->open(MICROLINKER_NAMESPACE_BASE, nullptr, 0, error, sizeof error);
+  if (self == nullptr ||
+      ops->symbol(self, "ldso_dep_bump", nullptr, nullptr, error, sizeof error) !=
+          reinterpret_cast<void *>(&ldso_dep_bump) ||
+      ops->close(self, error, sizeof error) != 0) {
+    exit_with(10);
+  }
+  // 11: the loader itself, under another spelling of the path the program names it by (PT_INTERP, with an extra
+  // leading '/'): RTLD_NOLOAD finds it by file identity, and it is the object that holds the libc interface.
+  char path[512];
+  path[0] = '/';
+  const char *const interp = interpreter();
+  std::size_t length = 0;
+  while (interp != nullptr && interp[length] != '\0' && length + 2U < sizeof path) {
+    path[length + 1U] = interp[length];
+    ++length;
+  }
+  path[length + 1U] = '\0';
+  void *const loader = ops->open(MICROLINKER_NAMESPACE_BASE, path, MICROLINKER_OPEN_NOLOAD, error, sizeof error);
+  microlinker_symbol_info info{};
+  if (interp == nullptr || loader == nullptr ||
+      ops->address(reinterpret_cast<const void *>(&microlinker_rtld_interface), &info) != 1 ||
+      ops->symbol(loader, "microlinker_rtld_interface", nullptr, nullptr, error, sizeof error) !=
+          reinterpret_cast<void *>(&microlinker_rtld_interface) ||
+      ops->close(loader, error, sizeof error) != 0) {
+    exit_with(11);
+  }
+  exit_with(0);
+}

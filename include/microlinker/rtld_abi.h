@@ -45,6 +45,10 @@ extern "C" {
 /** Table layout described by this header. */
 #define MICROLINKER_RTLD_ABI_VERSION 1u
 
+/** Size of an error buffer that never truncates: the loader's messages are at most
+ *  `MICROLINKER_RTLD_ERROR_SIZE - 1` bytes. A libc keeps one per thread for `dlerror`. */
+#define MICROLINKER_RTLD_ERROR_SIZE 257u
+
 /** True when the loader's table `ops` is long enough to contain `member`. */
 #define MICROLINKER_RTLD_HAS(ops, member)                                                                              \
   ((ops) != NULL && (ops)->size >= offsetof(struct microlinker_rtld_ops, member) + sizeof((ops)->member))
@@ -136,9 +140,11 @@ struct microlinker_rtld_ops {
   /* --- Dynamic loading ----------------------------------------------------------------------------------- */
 
   /*
-   * Members that can fail write the reason to `error` (NUL-terminated, truncated to `error_size` bytes, which may
-   * be 0), or an empty string when there is none to report (an `RTLD_NOLOAD` miss). Each takes the loader lock,
-   * so the message belongs to the call that failed even when threads race.
+   * `dlerror` is libc's: these members keep no error state. Each one that can fail writes the reason to `error`
+   * (NUL-terminated, truncated to `error_size` bytes, which may be 0; `MICROLINKER_RTLD_ERROR_SIZE` bytes never
+   * truncate), or an empty string when it succeeds or has nothing to report (an `RTLD_NOLOAD` miss). libc copies a
+   * failure's message into the calling thread's `dlerror` state. Each takes the loader lock, so the message
+   * belongs to the call that failed even when threads race.
    */
 
   /**
@@ -146,7 +152,9 @@ struct microlinker_rtld_ops {
    * returns its handle, the object's `struct link_map`, or NULL. `dlopen` passes `MICROLINKER_NAMESPACE_BASE`,
    * `dlmopen` its `lmid`; `MICROLINKER_NAMESPACE_NEW` starts a namespace (not with `MICROLINKER_OPEN_GLOBAL`),
    * which lasts until its last object is unloaded. Runs the initializers of objects it loads. Every successful
-   * call is matched by one `close`. A NULL `name` (the program itself) fails until the loader runs programs.
+   * call is matched by one `close`. A NULL or empty `name` opens the program itself, as `dlopen(NULL)` does: its
+   * handle's lookups search the global scope. That fails when the loader did not start the program (it is a
+   * library inside a running process).
    */
   void *(*open)(long lmid, const char *name, unsigned mode, char *error, size_t error_size);
 

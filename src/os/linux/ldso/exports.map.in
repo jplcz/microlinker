@@ -1,0 +1,17 @@
+/* SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * What microlinker-ld.so exports: the MICROLINKER_RTLD_ABI symbols and the psABI's TLS entry points, nothing else (inline functions of the C++
+ * standard headers would otherwise leak out with default visibility). CMake fills in the architecture's extra
+ * names (i386: ___tls_get_addr). */
+{
+  global:
+    microlinker_rtld_interface;
+    microlinker_tls_get_addr;
+    __tls_get_addr;
+@JPLCZ_MICROLINKER_LDSO_ARCH_EXPORTS@    _r_debug_extended;
+    _dl_debug_state;
+  local:
+    *;
+};

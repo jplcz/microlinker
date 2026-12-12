@@ -32,6 +32,7 @@
 
 #include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <new>
 
 // The entry stubs: the initial stack pointer and a slot for the program's stack pointer to
@@ -180,6 +181,31 @@ reloco::string_view c_string(const char *text) noexcept {
   return reloco::string_view(reloco::span<const char>(text, length));
 }
 
+/// The program's `PT_INTERP` string (the path the kernel found the loader by), from the program headers at
+/// `phdr` (`AT_PHDR`, `phnum` of them); empty if there is none.
+reloco::string_view interpreter_path(unsigned long phdr, unsigned long phnum) noexcept {
+  constexpr bool elf64 = sizeof(unsigned long) == 8U;
+  constexpr unsigned long entry_size = elf64 ? 56U : 32U;
+  constexpr unsigned long vaddr_at = elf64 ? 16U : 8U;
+  constexpr std::uint32_t pt_interp = 3;
+  constexpr std::uint32_t pt_phdr = 6;
+  unsigned long bias = 0;
+  unsigned long interp = 0;
+  bool has_bias = false;
+  for (unsigned long index = 0; index < phnum; ++index) {
+    const unsigned long entry = phdr + (index * entry_size);
+    const std::uint32_t type = *std::bit_cast<const std::uint32_t *>(entry);
+    const unsigned long vaddr = *std::bit_cast<const unsigned long *>(entry + vaddr_at);
+    if (type == pt_phdr) {
+      bias = phdr - vaddr;
+      has_bias = true;
+    } else if (type == pt_interp) {
+      interp = vaddr;
+    }
+  }
+  return has_bias && interp != 0U ? c_string(std::bit_cast<const char *>(bias + interp)) : reloco::string_view();
+}
+
 /// The value of environment variable `name` in `envp`, empty if unset.
 reloco::string_view environment(char **envp, reloco::string_view name) noexcept {
   for (char **entry = envp; *entry != nullptr; ++entry) {
@@ -203,6 +229,7 @@ reloco::string_view environment(char **envp, reloco::string_view name) noexcept 
 struct process_state {
   traits::context_type context;
   heap_type *heap = nullptr;
+  reloco::allocator_ref heap_ref{}; ///< reloco's default allocator (`install_default_allocator`)
   loader_type *loader = nullptr;
   reloco::array<rtld::builtin_symbol, 3> builtins{};
 };
@@ -244,7 +271,8 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   auto &context = state->context;
   const unsigned long heap_at = (memory->base + sizeof(process_state) + 15U) & ~15UL;
   state->heap = new (std::bit_cast<void *>(heap_at)) heap_type(reloco::value_ref(context));
-  rtld::install_default_allocator(state->heap->ref()); // the heap lives as long as the process
+  state->heap_ref = state->heap->ref();
+  rtld::install_default_allocator(state->heap_ref); // both live as long as the process
 
   // Run directly: the program is argv[1], and the program must see the arguments after it.
   bool direct = false;
@@ -255,6 +283,16 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   }
   reloco::string_view program_path;
   reloco::string_view loader_path = loader_name;
+  if (!direct) {
+    unsigned long phdr = 0;
+    unsigned long phnum = 0;
+    for (std::size_t index = 0; index + 1U < auxv_words; index += 2U) {
+      phdr = auxv[index] == at_phdr ? auxv[index + 1U] : phdr;
+      phnum = auxv[index] == at_phnum ? auxv[index + 1U] : phnum;
+    }
+    const reloco::string_view interpreter = interpreter_path(phdr, phnum);
+    loader_path = interpreter.empty() ? loader_name : interpreter;
+  }
   if (direct) {
     loader_path = c_string(argv[0]);
     if (argc < 2) {

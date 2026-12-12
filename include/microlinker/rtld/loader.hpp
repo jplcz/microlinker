@@ -185,6 +185,8 @@ public:
   std::size_t lazy_slots = 0;       ///< `JUMP_SLOT`s left for lazy binding.
   bool ifuncs_ready = false;        ///< `ifuncs` holds every exported IFUNC: no resolver runs after loading.
   bool prerelocated = false;        ///< Relocated before the loader knew it (the loader's own image).
+  /// The file it was loaded from (`os::can_identify_files`), so that another name for that file finds it.
+  reloco::optional<os::file_identity> file_id{};
   bool committed = false; ///< Its open succeeded: it is in the load order and may be unloaded.
   bool nodelete = false;  ///< Never unloaded: `DF_1_NODELETE` or `open_mode::nodelete`.
   bool global = false;    ///< In the global scope.
@@ -240,6 +242,7 @@ public:
 
   /** @brief Longest message `last_error()` keeps. */
   static constexpr std::size_t error_capacity = 256;
+  static_assert(error_capacity + 1U == MICROLINKER_RTLD_ERROR_SIZE, "rtld_abi.h promises buffers that fit");
 
   loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
          loader_options options) noexcept
@@ -476,6 +479,21 @@ private:
       return try_reopen(*existing, mode);
     }
     if (mode.noload) {
+      // RTLD_NOLOAD under another name of a loaded file (a path: bare names match by soname above).
+      if constexpr (os::can_identify_files<Tag>) {
+        if (name.find('/') != reloco::string_view::npos) {
+          auto file = traits::try_open(ctx_, name);
+          if (file.has_value()) {
+            auto identity = traits::try_file_identity(ctx_, *file);
+            traits::close(ctx_, *file);
+            auto loaded = identity.has_value() ? find_by_identity(*identity, ns)
+                                               : reloco::result<object_id>(reloco::unexpected(identity.error()));
+            if (loaded.has_value()) {
+              return try_reopen(*loaded, mode);
+            }
+          }
+        }
+      }
       return reloco::unexpected(reloco::error::not_found);
     }
     const std::size_t tls_modules_before = tls_modules_.size();
@@ -484,6 +502,10 @@ private:
     reloco::sso_vector<object_id, 8> added(alloc_);
     reloco::sso_vector<object_id, 8> init_order(alloc_);
     auto loaded = try_load_new(name, added, ns);
+    if (loaded.has_value() && (added.empty() || added[0] != *loaded)) {
+      // The name led to a file that is loaded already under another name: open that object again.
+      return try_reopen(*loaded, mode);
+    }
     if (loaded.has_value()) {
       auto linked = try_link(*loaded, added, mode, init_order);
       if (!linked.has_value()) {
@@ -883,12 +905,17 @@ private:
     if constexpr (os::can_provide_libraries<Tag>) {
       RELOCO_RETURN_IF_ERROR(provided_.try_reserve(provided_.size() + 1U)); // so recording the handle cannot fail
       const auto provided = RELOCO_TRY(traits::try_provide_library(ctx_, name));
+      const std::size_t added_before = added.size();
       auto mapped = try_map_opened(provided.file, name, added);
       if (!mapped.has_value()) {
         traits::release_library(ctx_, provided.handle);
         // The service had it, so the search must not go on as if it did not.
         return reloco::unexpected(mapped.error() == reloco::error::not_found ? reloco::error::io_error
                                                                               : mapped.error());
+      }
+      if (added.size() == added_before) {
+        traits::release_library(ctx_, provided.handle); // a file already loaded: that object keeps its own handle
+        return *mapped;
       }
       RELOCO_RETURN_IF_ERROR(provided_.try_push_back(provided_record{.object = *mapped, .handle = provided.handle}));
       return *mapped;
@@ -921,15 +948,46 @@ private:
     objects_[id].reset();
   }
 
-  /// Maps `file` (opened as `path`, closed here) like `try_map_path`.
+  /// Maps `file` (opened as `path`, closed here) like `try_map_path`. When the backend identifies files and this
+  /// one is loaded already in the namespace being loaded into (under another name: a symlink, a hard link, another
+  /// directory), that object is the result and nothing is mapped or added.
   [[nodiscard]] reloco::result<object_id> try_map_opened(typename traits::file_type file, reloco::string_view path,
                                                          reloco::sso_vector<object_id, 8> &added) noexcept {
+    reloco::optional<os::file_identity> identity{};
+    if constexpr (os::can_identify_files<Tag>) {
+      auto queried = traits::try_file_identity(ctx_, file);
+      if (queried.has_value()) { // without an identity the file is simply not matched
+        auto loaded = find_by_identity(*queried, loading_ns_);
+        if (loaded.has_value()) {
+          traits::close(ctx_, file);
+          return *loaded;
+        }
+        identity = *queried;
+      }
+    }
     auto mapped = try_map_file(file, file_name_of(path));
     traits::close(ctx_, file); // the mapping keeps the pages
     if (!mapped.has_value()) {
       return reloco::unexpected(mapped.error());
     }
-    return try_store_mapped(std::move(*mapped), path, added);
+    auto stored = try_store_mapped(std::move(*mapped), path, added);
+    if (stored.has_value()) {
+      at(*stored).file_id = identity;
+    }
+    return stored;
+  }
+
+  /// The object of namespace `ns` loaded from the file `identity` names, unless it is being unloaded.
+  [[nodiscard]] reloco::result<object_id> find_by_identity(const os::file_identity &identity,
+                                                           namespace_id ns) const noexcept {
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      const auto &object = objects_[index];
+      if (object && object->ns == ns && !object->closing && object->file_id.has_value() &&
+          *object->file_id == identity) {
+        return id_of(index);
+      }
+    }
+    return reloco::unexpected(reloco::error::not_found);
   }
 
   /// Stores the image `mapped` (unmapped here on failure, unless adopted) as a new object named `path`.
@@ -1152,6 +1210,18 @@ private:
                                                           header - first_vaddr, alloc_));
     const object_id id = RELOCO_TRY(try_store_mapped(std::move(mapped), name, added));
     at(id).prerelocated = adopting_loader_ || image.relocated;
+    if constexpr (os::can_identify_files<Tag>) {
+      // Never opened by the loader: open its path once for the identity, so another name for the file finds it.
+      // Best effort: a name that is not a path (or a file gone since) just leaves it unidentified.
+      auto file = traits::try_open(ctx_, name);
+      if (file.has_value()) {
+        auto identity = traits::try_file_identity(ctx_, *file);
+        traits::close(ctx_, *file);
+        if (identity.has_value()) {
+          at(id).file_id = *identity;
+        }
+      }
+    }
     return id;
   }
 
@@ -1209,7 +1279,7 @@ private:
   [[nodiscard]] reloco::result<void> try_load_preloads(object_id program, reloco::sso_vector<object_id, 8> &added,
                                                        namespace_id ns) noexcept {
     reloco::result<void> failure{};
-    for_each_preload(start_.preload, [&](reloco::string_view name) noexcept {
+    for_each_preload(start_.preload, [this, &failure, program, &added, ns](reloco::string_view name) noexcept {
       if (!failure.has_value()) {
         return;
       }
@@ -1276,6 +1346,7 @@ private:
   /// gives them TLS modules. Nothing is relocated or in a scope yet.
   [[nodiscard]] reloco::result<object_id> try_load_new(reloco::string_view name, reloco::sso_vector<object_id, 8> &added,
                                                        namespace_id ns) noexcept {
+    loading_ns_ = ns; // where try_map_opened looks for a file loaded under another name
     reloco::result<object_id> root = reloco::unexpected(reloco::error::not_found);
     if (adopting_.has_value()) {
       root = try_adopt_root(*adopting_, name, added);
@@ -2562,6 +2633,17 @@ private:
                                  reloco::span<char> error) noexcept {
     loader &ld = self_of(self);
     const loader_lock_guard<Tag> guard(ld.lock_);
+    if (name.empty()) {
+      // dlopen(NULL): the program, kept loaded anyway; the open is counted so that its close balances.
+      ld.error_.clear();
+      if (ld.program_ == no_object) {
+        ld.note("no program: the loader did not start this process");
+        ld.copy_error(error);
+        return 0;
+      }
+      ++ld.at(ld.program_).open_count;
+      return std::bit_cast<unsigned long>(&ld.at(ld.program_).debug);
+    }
     // LM_ID_NEWLM is -1; any other negative or oversized id names no namespace.
     namespace_id ns = new_namespace;
     if (lmid != -1L) {
@@ -2608,7 +2690,9 @@ private:
       found = ld.try_lookup_next(caller, name, version);
     } else {
       auto id = ld.find_handle(handle);
-      if (id.has_value()) {
+      if (id.has_value() && *id == ld.program_) {
+        found = ld.try_lookup(name, version, base_namespace); // dlopen(NULL)'s handle: the global scope
+      } else if (id.has_value()) {
         found = ld.try_lookup_in(*id, name, version);
       }
     }
@@ -2956,6 +3040,7 @@ private:
   reloco::optional<os::preloaded_image> adopting_{}; ///< The kernel-mapped image the open in progress adopts.
   program_start start_{};          ///< How the program being loaded starts.
   bool adopting_loader_ = false;   ///< The image being adopted is the loader's own.
+  namespace_id loading_ns_ = base_namespace; ///< The namespace `try_load_new` is loading into.
   /// The open program file `try_load_program_file` maps as the root, until it is consumed (or closed).
   reloco::optional<typename traits::file_type> program_file_{};
   bool loading_program_ = false;  ///< `try_load_program` is opening the program.

@@ -327,6 +327,58 @@ endif()
 
 gtest_discover_tests(jplcz_microlinker_tests)
 
+# microlinker-ld.so end to end: ldso_program, a PIE without libc whose PT_INTERP is the built loader, needs
+# ldso_dep and the loader itself (for microlinker_rtld_interface). It exits 0, or with the number of the check that
+# failed (see the fixture). Run as the interpreter, run through the loader directly, with a preload, bind-now.
+if(TARGET jplcz_microlinker_ldso)
+    set(_ldso_dir "${CMAKE_CURRENT_BINARY_DIR}/ldso")
+    set(_ldso_arm_flags "")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^arm")
+        set(_ldso_arm_flags -marm) # the exit system call needs r7, Thumb's frame pointer
+    endif()
+    foreach(lib ldso_dep ldso_preload)
+        add_library(jplcz_microlinker_fixture_${lib} SHARED fixtures/${lib}.cpp)
+        set_target_properties(jplcz_microlinker_fixture_${lib} PROPERTIES
+            OUTPUT_NAME "microlinker_${lib}" LIBRARY_OUTPUT_DIRECTORY "${_ldso_dir}" SKIP_BUILD_RPATH ON)
+        target_compile_options(jplcz_microlinker_fixture_${lib} PRIVATE
+            -O1 -fPIC -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin)
+        target_link_options(jplcz_microlinker_fixture_${lib} PRIVATE -nostdlib
+            "LINKER:-soname,libmicrolinker_${lib}.so")
+    endforeach()
+    add_executable(jplcz_microlinker_fixture_ldso_program fixtures/ldso_program.cpp)
+    set_target_properties(jplcz_microlinker_fixture_ldso_program PROPERTIES
+        OUTPUT_NAME "microlinker_ldso_program" RUNTIME_OUTPUT_DIRECTORY "${_ldso_dir}"
+        POSITION_INDEPENDENT_CODE ON SKIP_BUILD_RPATH ON)
+    target_include_directories(jplcz_microlinker_fixture_ldso_program PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    target_compile_options(jplcz_microlinker_fixture_ldso_program PRIVATE
+        -O1 -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin ${_ldso_arm_flags})
+    target_link_options(jplcz_microlinker_fixture_ldso_program PRIVATE
+        -pie -nostdlib "LINKER:-e,_start" "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN"
+        "LINKER:--dynamic-linker=$<TARGET_FILE:jplcz_microlinker_ldso>")
+    target_link_libraries(jplcz_microlinker_fixture_ldso_program PRIVATE
+        jplcz_microlinker_fixture_ldso_dep jplcz_microlinker_ldso)
+    add_dependencies(jplcz_microlinker_tests jplcz_microlinker_fixture_ldso_program
+        jplcz_microlinker_fixture_ldso_preload)
+
+    set(_ldso_program "$<TARGET_FILE:jplcz_microlinker_fixture_ldso_program>")
+    set(_ldso_preload "$<TARGET_FILE:jplcz_microlinker_fixture_ldso_preload>")
+    # The loader is a shared library to CMake, so the emulator (cross builds) is not added to it by itself.
+    add_test(NAME Ldso.AsTheInterpreter COMMAND ${_ldso_program} one two)
+    add_test(NAME Ldso.RunDirectly
+        COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:jplcz_microlinker_ldso> ${_ldso_program} one two)
+    add_test(NAME Ldso.WithAPreload COMMAND ${_ldso_program} one two)
+    add_test(NAME Ldso.BindNow COMMAND ${_ldso_program} one two)
+    # Variables for the program, not for qemu-user's own host loader: qemu passes QEMU_SET_ENV on.
+    if(CMAKE_CROSSCOMPILING_EMULATOR)
+        set_tests_properties(Ldso.WithAPreload PROPERTIES ENVIRONMENT
+            "QEMU_SET_ENV=LD_PRELOAD=${_ldso_preload},LDSO_EXPECT=99")
+        set_tests_properties(Ldso.BindNow PROPERTIES ENVIRONMENT "QEMU_SET_ENV=LD_BIND_NOW=1")
+    else()
+        set_tests_properties(Ldso.WithAPreload PROPERTIES ENVIRONMENT "LD_PRELOAD=${_ldso_preload};LDSO_EXPECT=99")
+        set_tests_properties(Ldso.BindNow PROPERTIES ENVIRONMENT "LD_BIND_NOW=1")
+    endif()
+endif()
+
 # README design point 2, enforced: the core, the Linux backend (raw system calls) and the loader runtime link with
 # no libc, libstdc++ or libgcc.
 add_library(jplcz_microlinker_freestanding_check SHARED freestanding_check.cpp)

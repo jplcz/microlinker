@@ -16,8 +16,11 @@
 
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <bit>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -181,6 +184,67 @@ TEST_F(Loader, FailedLoadsAreNeverPublished) {
   auto ld = make();
   ASSERT_FALSE(ld->try_load(MICROLINKER_FIXTURE_NEEDS_MISSING).has_value());
   EXPECT_TRUE(debugger_names().empty());
+}
+
+// One file under several names (symlink, hard link): loaded once per namespace, by file identity. The links sit
+// next to the fixture, so that the hard link is on the same file system.
+class FileIdentity : public Loader {
+protected:
+  void SetUp() override {
+    Loader::SetUp();
+    const std::filesystem::path original(MICROLINKER_FIXTURE_GNU);
+    dir_ = original.parent_path() / ("identity_links_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir_);
+    std::filesystem::create_directory(dir_);
+    std::filesystem::create_symlink(original, dir_ / "alias.so");
+    std::filesystem::create_hard_link(original, dir_ / "hard.so");
+  }
+  void TearDown() override { std::filesystem::remove_all(dir_); }
+
+  std::string link(const char *name) const { return (dir_ / name).string(); }
+
+  std::filesystem::path dir_;
+};
+
+TEST_F(FileIdentity, OneFileUnderOtherNamesIsLoadedOnce) {
+  auto ld = make();
+  auto original = ld->try_open(MICROLINKER_FIXTURE_GNU, {});
+  ASSERT_TRUE(original.has_value()) << std::string(ld->last_error().begin(), ld->last_error().end());
+  const std::string alias = link("alias.so");
+  const std::string hard = link("hard.so");
+  auto via_symlink = ld->try_open(reloco::string_view(alias.c_str()), {});
+  auto via_hard_link = ld->try_open(reloco::string_view(hard.c_str()), {});
+  ASSERT_TRUE(via_symlink.has_value());
+  ASSERT_TRUE(via_hard_link.has_value());
+  EXPECT_EQ(*via_symlink, *original);
+  EXPECT_EQ(*via_hard_link, *original);
+  EXPECT_EQ(ld->object(*original).open_count, 3U); // every open counted, so every close balances one
+  EXPECT_TRUE(ld->try_close(*original).has_value());
+  EXPECT_TRUE(ld->try_close(*original).has_value());
+  EXPECT_TRUE(ld->try_close(*original).has_value());
+  EXPECT_FALSE(ld->try_close(*original).has_value()); // unloaded with the last close
+}
+
+TEST_F(FileIdentity, NoLoadFindsALoadedFileUnderAnotherPath) {
+  auto ld = make();
+  const std::string alias = link("alias.so");
+  EXPECT_FALSE(ld->try_open(reloco::string_view(alias.c_str()), {.noload = true}).has_value());
+  auto original = ld->try_open(MICROLINKER_FIXTURE_GNU, {});
+  ASSERT_TRUE(original.has_value());
+  auto found = ld->try_open(reloco::string_view(alias.c_str()), {.noload = true});
+  ASSERT_TRUE(found.has_value());
+  EXPECT_EQ(*found, *original);
+}
+
+TEST_F(FileIdentity, EachNamespaceStillLoadsItsOwnCopy) {
+  auto ld = make();
+  auto base = ld->try_open(MICROLINKER_FIXTURE_GNU, {});
+  ASSERT_TRUE(base.has_value());
+  const std::string alias = link("alias.so");
+  auto other = ld->try_open(reloco::string_view(alias.c_str()), {}, rtld::new_namespace);
+  ASSERT_TRUE(other.has_value()) << std::string(ld->last_error().begin(), ld->last_error().end());
+  EXPECT_NE(*other, *base);
+  EXPECT_NE(ld->object(*other).image.load_bias, ld->object(*base).image.load_bias);
 }
 
 } // namespace

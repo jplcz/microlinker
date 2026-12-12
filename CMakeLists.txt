@@ -190,9 +190,19 @@ if(JPLCZ_MICROLINKER_OS STREQUAL "linux")
     target_link_options(jplcz_microlinker_ldso PRIVATE
         -nostdlib "LINKER:-Bsymbolic" "LINKER:-z,now" "LINKER:--no-undefined" "LINKER:-e,_start"
         "LINKER:-soname,microlinker-ld.so" "LINKER:--exclude-libs,libjplcz_microlinker_runtime.a" "LINKER:--hash-style=both"
-        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/os/linux/ldso/exports.map")
+        "LINKER:--version-script=${CMAKE_CURRENT_BINARY_DIR}/microlinker-ld.map")
+    # The psABI names of the TLS entry point, which every dynamic loader exports: aliases of the loader's own.
+    target_link_options(jplcz_microlinker_ldso PRIVATE "LINKER:--defsym=__tls_get_addr=microlinker_tls_get_addr")
+    set(JPLCZ_MICROLINKER_LDSO_ARCH_EXPORTS "")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i.86|x86)$")
+        target_link_options(jplcz_microlinker_ldso PRIVATE
+            "LINKER:--defsym=___tls_get_addr=microlinker_i386_tls_get_addr")
+        set(JPLCZ_MICROLINKER_LDSO_ARCH_EXPORTS "    ___tls_get_addr;\n")
+    endif()
+    # lld refuses to export a name that is not defined, so the list is made for the architecture.
+    configure_file(src/os/linux/ldso/exports.map.in "${CMAKE_CURRENT_BINARY_DIR}/microlinker-ld.map" @ONLY)
     set_property(TARGET jplcz_microlinker_ldso APPEND PROPERTY LINK_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/os/linux/ldso/exports.map")
+        "${CMAKE_CURRENT_BINARY_DIR}/microlinker-ld.map")
 endif()
 
 # --- header check ---------------------------------------------------------------------------------------------

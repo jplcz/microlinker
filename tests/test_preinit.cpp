@@ -8,6 +8,7 @@
 #include <microlinker/rtld/allocator.hpp>
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/loader.hpp>
+#include <microlinker/rtld_abi.h>
 
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
@@ -16,6 +17,7 @@
 
 #include <fcntl.h>
 
+#include <array>
 #include <bit>
 #include <memory>
 #include <string>
@@ -98,3 +100,37 @@ TEST_F(Preinit, AnOpenedExecutableRunsNoPreinitArray) {
 }
 
 } // namespace
+
+// dlopen(NULL) through the libc interface: the program, whose handle searches the global scope; messages fit
+// MICROLINKER_RTLD_ERROR_SIZE, and a success leaves an empty message.
+TEST_F(Preinit, LibcOpensTheProgramItself) {
+  ASSERT_TRUE(ld_->try_activate().has_value());
+  const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
+  ASSERT_NE(ops, nullptr);
+  std::array<char, MICROLINKER_RTLD_ERROR_SIZE> error{};
+
+  EXPECT_EQ(ops->open(MICROLINKER_NAMESPACE_BASE, nullptr, 0, error.data(), error.size()), nullptr);
+  EXPECT_STREQ(error.data(), "no program: the loader did not start this process");
+
+  auto program = ld_->try_load_program(MICROLINKER_FIXTURE_PREINIT_EXE);
+  ASSERT_TRUE(program.has_value()) << str(ld_->last_error());
+  void *const self = ops->open(MICROLINKER_NAMESPACE_BASE, nullptr, 0, error.data(), error.size());
+  ASSERT_NE(self, nullptr) << error.data();
+  EXPECT_STREQ(error.data(), "");
+  EXPECT_EQ(self, static_cast<const void *>(&ld_->object(*program).debug));
+  EXPECT_EQ(ops->open(MICROLINKER_NAMESPACE_BASE, "", 0, error.data(), error.size()), self); // "" too
+
+  // A library opened RTLD_GLOBAL later is not among the program's dependencies, yet its handle finds it.
+  void *const global = ops->open(MICROLINKER_NAMESPACE_BASE, MICROLINKER_FIXTURE_FILTER_AUX,
+                                 MICROLINKER_OPEN_GLOBAL, error.data(), error.size());
+  ASSERT_NE(global, nullptr) << error.data();
+  EXPECT_NE(ops->symbol(self, "filter_own", nullptr, nullptr, error.data(), error.size()), nullptr) << error.data();
+  EXPECT_NE(ops->symbol(self, "preinit_log", nullptr, nullptr, error.data(), error.size()), nullptr);
+  EXPECT_EQ(ops->symbol(self, "no_such_symbol", nullptr, nullptr, error.data(), error.size()), nullptr);
+  EXPECT_STREQ(error.data(), "undefined symbol no_such_symbol");
+
+  EXPECT_EQ(ops->close(global, error.data(), error.size()), 0);
+  EXPECT_EQ(ops->close(self, error.data(), error.size()), 0);
+  EXPECT_EQ(ops->close(self, error.data(), error.size()), 0);
+  EXPECT_EQ(ld_->program(), *program); // still loaded: the program is never unloaded
+}
