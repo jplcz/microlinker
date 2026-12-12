@@ -28,6 +28,7 @@
 #include <microlinker/rtld/memory.hpp>
 #include <microlinker/rtld/relocate.hpp>
 #include <microlinker/rtld/search.hpp>
+#include <microlinker/rtld/tls.hpp>
 #include <microlinker/rtld_abi.h>
 #include <microlinker/tls/static_tls.hpp>
 
@@ -79,7 +80,9 @@ reloco::result<std::size_t> instantiate_loader(
   const elf::image_view view = rtld::unsafe_image_view(image);
   RELOCO_END_UNSAFE_BUFFER_USAGE
   const elf::dynamic_info dynamic = RELOCO_TRY(elf::dynamic_info::try_parse(view, image.dynamic.vaddr, image.dynamic.size));
-  auto resolve = [](std::uint32_t, const elf::symbol &) noexcept -> reloco::result<std::uint64_t> { return 0; };
+  auto resolve = [](std::uint32_t, const elf::symbol &) noexcept -> reloco::result<rtld::symbol_binding> {
+    return rtld::symbol_binding{};
+  };
   const rtld::relocation_stats stats =
       RELOCO_TRY(rtld::try_relocate<arch::host_arch>(view, dynamic, image.load_bias, resolve));
   rtld::unmap_image<os::archetype_backend_tag>(ctx, image);

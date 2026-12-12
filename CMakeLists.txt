@@ -77,6 +77,7 @@ add_library(jplcz_microlinker STATIC
     src/rtld/debug.cpp
     src/rtld/panic.cpp
     src/rtld/search.cpp
+    src/rtld/tls.cpp
 )
 add_library(jplcz_microlinker::microlinker ALIAS jplcz_microlinker)
 set_target_properties(jplcz_microlinker PROPERTIES

@@ -26,10 +26,11 @@ versioning, TLS, init/fini ordering, link-map namespaces, and the `_r_debug` deb
 >   symbols, rollback on failure and `_r_debug` publication;
 > - `RELATIVE`/`RELR`/symbolic relocation with immediate binding;
 > - RELRO protection, the `PT_GNU_STACK` policy, and initializers / finalizers in dependency order;
+> - thread-local storage: static and dynamic TLS blocks, `__tls_get_addr`, and TLS descriptors for static TLS;
 > - the loader lock (threads, signals, fork), the backend-fed allocator, and the freestanding runtime;
 > - the debugger rendezvous, static TLS layout, logging and fatal-error handling.
 >
-> Lazy binding, TLS, namespaces and the `dl*` API are not implemented yet; see [Roadmap](#roadmap).
+> Lazy binding, namespaces and the `dl*` API are not implemented yet; see [Roadmap](#roadmap).
 
 ## Design
 
@@ -417,8 +418,12 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   every required version exists.)*
 - Lazy binding: per-architecture PLT resolver trampolines, with `DT_BIND_NOW` / `DF_1_NOW` and a policy to force
   immediate binding.
-- TLS: static TLS for initial modules, DTV, `__tls_get_addr`, TLS descriptors, dynamic TLS for `dlopen`ed
-  modules.
+- TLS: TLS descriptors for dynamically allocated blocks; surplus static TLS for objects loaded after threads
+  exist (initializing their blocks in every thread needs libc's thread list); `TLS_TPOFF32` on i386; releasing
+  modules on unload. *(Done: module ids, a static TLS area frozen at the first thread, per-thread TCB / DTV /
+  blocks from the initialization images, `DTPMOD` / `DTPOFF` / `TPOFF`, `__tls_get_addr` with lazily allocated
+  blocks for later objects, and static-TLS descriptors on x86-64, AArch64 and RISC-V. Tested by running the
+  fixtures' TLS code on a `clone(CLONE_SETTLS)` thread.)*
 - Initialization: `DT_PREINIT_ARRAY` for the main executable. *(Done: `DT_INIT` / `DT_INIT_ARRAY` with
   glibc's `(argc, argv, envp)`, dependencies first; `DT_FINI_ARRAY` / `DT_FINI` in reverse initialization
   order.)*
@@ -437,7 +442,8 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   example picolibc headers) is still to do.
 - The cross presets are run by hand; there is no hosted CI workflow yet.
 - The Linux backend does not implement the thread pointer on 32-bit x86 yet (`set_thread_area` plus a `%gs`
-  reload); it reports `error::unsupported_operation`.
+  reload); it reports `error::unsupported_operation`. The TLS tests therefore load and relocate TLS objects on
+  i386 but do not run their code there.
 
 ## License
 

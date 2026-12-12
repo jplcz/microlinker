@@ -42,8 +42,11 @@
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/map.hpp>
+#include <microlinker/rtld/memory.hpp>
 #include <microlinker/rtld/relocate.hpp>
 #include <microlinker/rtld/search.hpp>
+#include <microlinker/rtld/tls.hpp>
+#include <microlinker/tls/static_tls.hpp>
 
 #include <reloco/allocator.hpp>
 #include <reloco/array.hpp>
@@ -76,6 +79,12 @@ struct RELOCO_POINTER init_arguments {
   char **envp = nullptr;
 };
 
+/** @brief A symbol the loader itself provides, found after every loaded object (as `ld.so`'s own exports are). */
+struct RELOCO_POINTER builtin_symbol {
+  reloco::string_view name{};
+  std::uintptr_t address = 0;
+};
+
 /** @brief Run-time policy of a `loader`. The strings are borrowed for the loader's lifetime. */
 struct RELOCO_POINTER loader_options {
   reloco::string_view library_path{}; ///< Colon-separated; the `LD_LIBRARY_PATH` role (the caller reads the environment).
@@ -83,6 +92,7 @@ struct RELOCO_POINTER loader_options {
   bool publish_to_debugger = true;    ///< Chain loaded objects into `_r_debug`.
   relro_mode relro = relro_mode::MICROLINKER_DEFAULT_RELRO_MODE; ///< `share` is applied as `protect` for now.
   init_arguments arguments{};         ///< Passed to every initializer.
+  reloco::span<const builtin_symbol> builtins{}; ///< Searched after the global scope (`__tls_get_addr`, ...).
 };
 
 /** @brief One loaded object. Its address is stable while it is loaded: debuggers hold pointers to `debug`. */
@@ -116,6 +126,18 @@ public:
   reloco::sso_vector<object_id, 4> needed; ///< Resolved `DT_NEEDED`, in order.
   bool published = false;
   bool initialized = false;      ///< Its initializers have run; its finalizers will.
+  bool tls_static = false;       ///< Its TLS block is in the static TLS area, at `tls_offset`.
+  std::uint64_t tls_module = 0;  ///< TLS module id, 0 if the object has no `PT_TLS`.
+  std::uint64_t tls_offset = 0;  ///< Static TLS offset (see `static_tls_layout`), valid when `tls_static`.
+
+  /** @brief What a reference to `sym`, defined here, binds to. */
+  [[nodiscard]] symbol_binding binding_of(const elf::symbol &sym) const noexcept {
+    return symbol_binding{.address = sym.type() == elf::stt_tls ? 0U : image.runtime(sym.value),
+                          .value = sym.value,
+                          .tls_module = tls_module,
+                          .tls_offset = tls_offset,
+                          .tls_static = tls_static};
+  }
   std::uint32_t init_sequence = 0; ///< Order in which initializers ran; finalizers run in the reverse order.
 };
 
@@ -132,17 +154,22 @@ public:
 
   loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
          loader_options options) noexcept
-      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), objects_(alloc), scope_(alloc) {}
+      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), objects_(alloc), scope_(alloc),
+        tls_modules_(alloc) {}
   loader(const loader &) = delete;
   loader(loader &&) = delete;
   loader &operator=(const loader &) = delete;
   loader &operator=(loader &&) = delete;
 
-  /** @brief Runs every finalizer (reverse initialization order), then unmaps everything. */
+  /** @brief Runs every finalizer (reverse initialization order), then unmaps everything. Free thread TLS first. */
   ~loader() {
     const loader_lock_guard<Tag> guard(lock_);
     run_finalizers();
     unload_from(0);
+    void *expected = this;
+    if (tls_slow_path_context().compare_exchange_strong(expected, nullptr)) {
+      tls_slow_path_hook().store(nullptr, std::memory_order_release);
+    }
   }
 
   /**
@@ -162,6 +189,9 @@ public:
     }
     const std::size_t first_new = objects_.size();
     const std::size_t scope_before = scope_.size();
+    const std::size_t tls_modules_before = tls_modules_.size();
+    const tls::static_tls_layout<arch::host_arch> tls_layout_before(tls_layout_);
+    const std::size_t tls_align_before = tls_max_align_;
     reloco::sso_vector<object_id, 8> init_order(alloc_);
     auto loaded = try_load_new(name);
     if (loaded.has_value()) {
@@ -174,7 +204,13 @@ public:
     if (!loaded.has_value()) {
       unload_from(first_new);
       scope_.truncate(scope_before);
+      tls_modules_.truncate(tls_modules_before);
+      tls_layout_ = tls::static_tls_layout<arch::host_arch>(tls_layout_before);
+      tls_max_align_ = tls_align_before;
       return reloco::unexpected(loaded.error());
+    }
+    if (tls_modules_.size() != tls_modules_before) {
+      tls_generation().fetch_add(1, std::memory_order_acq_rel);
     }
     publish(first_new);
     for (const object_id id : reloco::span<const object_id>(init_order)) {
@@ -186,14 +222,36 @@ public:
   /** @brief Run-time address of the first default-version definition of `symbol` in the global scope (`dlsym`). */
   [[nodiscard]] reloco::result<std::uint64_t> try_lookup(reloco::string_view symbol RELOCO_COPIES) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
-    return try_lookup_scope(symbol, elf::version_request{});
+    return address_of(try_lookup_scope(symbol, elf::version_request{}));
   }
 
   /** @brief Run-time address of the first definition of `symbol` in version `version` (`dlvsym`). */
   [[nodiscard]] reloco::result<std::uint64_t> try_lookup(reloco::string_view symbol RELOCO_COPIES,
                                                          reloco::string_view version RELOCO_COPIES) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
-    return try_lookup_scope(symbol, elf::version_request{.name = version, .hash = elf::sysv_hash(version)});
+    return address_of(
+        try_lookup_scope(symbol, elf::version_request{.name = version, .hash = elf::sysv_hash(version)}));
+  }
+
+  /**
+   * @brief Allocates and initializes one thread's TLS: the static blocks, a TCB of `tcb_size` bytes for libc
+   *        (aligned to `tcb_align`) and the DTV. Returns the thread pointer to install.
+   *
+   * Variant II (x86): the TCB starts at the thread pointer, with the self pointer in its first word and the DTV
+   * pointer in the second, and `tcb_size` is at least two words. Variant I (Arm, AArch64, RISC-V): the TCB sits
+   * just below the thread pointer (below the DTV word on RISC-V). The first allocation freezes the static TLS
+   * area: objects loaded later get dynamically allocated blocks, and one that requires static TLS is refused.
+   */
+  [[nodiscard]] reloco::result<std::uintptr_t> try_allocate_thread_tls(std::size_t tcb_size,
+                                                                       std::size_t tcb_align) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    return try_allocate_thread_tls_locked(tcb_size, tcb_align);
+  }
+
+  /** @brief Frees TLS from `try_allocate_thread_tls`; `thread_pointer` must no longer be in use. */
+  void free_thread_tls(std::uintptr_t thread_pointer) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    free_thread_tls_locked(thread_pointer);
   }
 
   [[nodiscard]] std::size_t object_count() noexcept {
@@ -437,6 +495,9 @@ private:
       RELOCO_RETURN_IF_ERROR(try_check_versions(at(id_of(index))));
     }
     for (std::size_t index = first_new; index < objects_.size(); ++index) {
+      RELOCO_RETURN_IF_ERROR(try_assign_tls(id_of(index)));
+    }
+    for (std::size_t index = first_new; index < objects_.size(); ++index) {
       RELOCO_RETURN_IF_ERROR(scope_.try_push_back(id_of(index)));
     }
     // Dependencies first: they come later in breadth-first order.
@@ -488,10 +549,16 @@ private:
 
   [[nodiscard]] reloco::result<void> try_relocate_object(object_id id) noexcept {
     const loaded_object &object = at(id);
-    auto resolve = [this, id](std::uint32_t index, const elf::symbol &sym) noexcept -> reloco::result<std::uint64_t> {
+    auto resolve = [this, id](std::uint32_t index, const elf::symbol &sym) noexcept -> reloco::result<symbol_binding> {
       return try_resolve(id, index, sym);
     };
-    auto applied = try_relocate<arch::host_arch>(object.view(), object.dynamic, object.image.load_bias, resolve);
+    tls_relocation_context tls{};
+    tls.self = object.binding_of(elf::symbol{.info = elf::stt_tls});
+    if constexpr (has_tlsdesc_static) {
+      tls.tlsdesc_static = std::bit_cast<std::uintptr_t>(&microlinker_tlsdesc_static);
+    }
+    auto applied =
+        try_relocate<arch::host_arch>(object.view(), object.dynamic, object.image.load_bias, resolve, tls);
     if (!applied.has_value()) {
       if (error_.empty()) {
         note("cannot relocate ");
@@ -502,9 +569,20 @@ private:
     return {};
   }
 
-  /// Run-time address of the first definition of `name` in `version` in the global scope.
-  [[nodiscard]] reloco::result<std::uint64_t> try_lookup_scope(reloco::string_view name,
-                                                               const elf::version_request &version) noexcept {
+  /// The address a public lookup returns: TLS variables have none without a thread (that is `__tls_get_addr`).
+  [[nodiscard]] static reloco::result<std::uint64_t> address_of(reloco::result<symbol_binding> binding) noexcept {
+    if (!binding.has_value()) {
+      return reloco::unexpected(binding.error());
+    }
+    if (binding->tls_module != 0U && binding->address == 0U) {
+      return reloco::unexpected(reloco::error::unsupported_operation);
+    }
+    return binding->address;
+  }
+
+  /// The first definition of `name` in `version` in the global scope, then among the builtins.
+  [[nodiscard]] reloco::result<symbol_binding> try_lookup_scope(reloco::string_view name,
+                                                                const elf::version_request &version) noexcept {
     for (const object_id id : reloco::span<const object_id>(scope_)) {
       const loaded_object &object = at(id);
       auto match = elf::try_find_symbol(object.view(), object.dynamic, name, version);
@@ -514,11 +592,15 @@ private:
         }
         return reloco::unexpected(match.error());
       }
-      const std::uint8_t type = match->sym.type();
-      if (type == elf::stt_tls || type == elf::stt_gnu_ifunc) {
-        return reloco::unexpected(reloco::error::unsupported_operation); // TLS and IFUNC come later
+      if (match->sym.type() == elf::stt_gnu_ifunc) {
+        return reloco::unexpected(reloco::error::unsupported_operation); // IFUNC comes later
       }
-      return object.image.runtime(match->sym.value);
+      return object.binding_of(match->sym);
+    }
+    for (const builtin_symbol &builtin : options_.builtins) {
+      if (builtin.name == name) {
+        return symbol_binding{.address = builtin.address, .value = builtin.address};
+      }
     }
     return reloco::unexpected(reloco::error::not_found);
   }
@@ -559,13 +641,13 @@ private:
   }
 
   /// Binds reference `index` of `requester`, to `sym` (README: global scope with interposition).
-  [[nodiscard]] reloco::result<std::uint64_t> try_resolve(object_id requester, std::uint32_t index,
-                                                          const elf::symbol &sym) noexcept {
+  [[nodiscard]] reloco::result<symbol_binding> try_resolve(object_id requester, std::uint32_t index,
+                                                           const elf::symbol &sym) noexcept {
     const loaded_object &from = at(requester);
     const std::uint8_t visibility = sym.other & 3U; // STV_DEFAULT = 0
     const bool symbolic = (from.dynamic.flags & elf::df_symbolic) != 0U;
     if (sym.defined() && (sym.binding() == elf::stb_local || visibility != 0U || symbolic)) {
-      return from.image.runtime(sym.value);
+      return from.binding_of(sym);
     }
     const reloco::string_view name = RELOCO_TRY(elf::try_symbol_name(from.view(), from.dynamic, sym));
     const elf::version_request version = RELOCO_TRY(try_requested_version(from, index));
@@ -574,7 +656,7 @@ private:
       return found;
     }
     if (sym.binding() == elf::stb_weak) {
-      return std::uint64_t{0};
+      return symbol_binding{};
     }
     note("undefined symbol ");
     note(name);
@@ -734,6 +816,235 @@ private:
     }
   }
 
+  /**
+   * Gives object `id` a TLS module id if it has `PT_TLS`, and a static TLS block while the static area is not
+   * frozen yet (no thread TLS allocated). After that, objects get dynamic blocks, allocated per thread on first
+   * use; one that requires static TLS (`DF_STATIC_TLS`) is refused, as existing threads have no room for it.
+   */
+  [[nodiscard]] reloco::result<void> try_assign_tls(object_id id) noexcept {
+    loaded_object &object = at(id);
+    const elf::program_header &tls = object.image.tls;
+    if (tls.type != elf::pt_tls) {
+      return {};
+    }
+    const std::uint64_t align = tls.align == 0U ? 1U : tls.align;
+    if ((align & (align - 1U)) != 0U || (tls.vaddr & (align - 1U)) != 0U || tls.filesz > tls.memsz) {
+      note(object.path_view());
+      note(": malformed PT_TLS");
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    const std::size_t size = RELOCO_TRY(reloco::try_from<std::size_t>(tls.memsz));
+    const std::size_t alignment = RELOCO_TRY(reloco::try_from<std::size_t>(align));
+    if (tls_frozen_) {
+      if ((object.dynamic.flags & elf::df_static_tls) != 0U) {
+        note(object.path_view());
+        note(": needs static TLS, but threads already exist");
+        return reloco::unexpected(reloco::error::resource_exhausted);
+      }
+    } else {
+      object.tls_offset = RELOCO_TRY(tls_layout_.try_add(size, alignment));
+      object.tls_static = true;
+      tls_max_align_ = alignment > tls_max_align_ ? alignment : tls_max_align_;
+    }
+    RELOCO_RETURN_IF_ERROR(tls_modules_.try_push_back(id));
+    object.tls_module = tls_modules_.size();
+    return {};
+  }
+
+  /// Rounds `value` up to `align` (a power of two).
+  RELOCO_SAFE_MATH [[nodiscard]] static reloco::result<std::uintptr_t> try_align_up(std::uintptr_t value,
+                                                                                   std::size_t align) noexcept {
+    const std::uintptr_t mask = RELOCO_TRY(reloco::checked_sub(std::uintptr_t{align}, std::uintptr_t{1}));
+    const std::uintptr_t bumped = RELOCO_TRY(reloco::checked_add(value, mask));
+    return bumped & ~mask;
+  }
+
+  /// Fills `bytes` bytes at `address` with zero, then copies object `id`'s TLS initialization image there.
+  void initialize_block(const loaded_object &object, std::uintptr_t address) noexcept {
+    const elf::program_header &tls = object.image.tls;
+    // The block was allocated for this module's memsz bytes; the image is validated by try_bytes.
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const reloco::span<std::byte> block =
+        unsafe_bytes(os::address_range{.base = address, .size = static_cast<std::size_t>(tls.memsz)});
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    for (std::byte &b : block) {
+      b = std::byte{0};
+    }
+    auto image = object.view().try_bytes(tls.vaddr, tls.filesz);
+    if (!image.has_value()) {
+      return; // try_assign_tls checked filesz <= memsz; the image lies in a loaded segment
+    }
+    const reloco::span<const std::byte> source = *image;
+    for (std::size_t index = 0; index < source.size(); ++index) {
+      block[index] = source[index];
+    }
+  }
+
+  using word_type = std::uintptr_t;
+  static constexpr std::size_t word_size = sizeof(word_type);
+  using host_traits = arch::arch_traits<arch::host_arch>;
+  static_assert(host_traits::tls_dtv_slot >= 0 || host_traits::tls_dtv_slot == -std::ptrdiff_t{sizeof(word_type)},
+                "a DTV slot below the thread pointer is the word just below it");
+  /// Bytes the DTV word takes below the thread pointer (RISC-V), 0 where it is inside the TCB.
+  static constexpr std::size_t dtv_bytes_below = host_traits::tls_dtv_slot < 0 ? sizeof(word_type) : 0U;
+
+  /// Allocates a zeroed DTV with room for `slots` modules; returns `dtv` (pointing at the generation word).
+  [[nodiscard]] reloco::result<word_type *> try_allocate_dtv(std::size_t slots) noexcept {
+    const std::size_t words = RELOCO_TRY(reloco::checked_add(slots, dtv_header_words + 1U));
+    const std::size_t bytes = RELOCO_TRY(reloco::checked_mul(words, word_size));
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const reloco::mem_block block = RELOCO_TRY(alloc_.allocate(bytes, alignof(word_type)));
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    // A fresh allocation of `words` words, used only through the DTV layout tls.hpp documents.
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    auto *const base = static_cast<word_type *>(block.ptr);
+    for (std::size_t index = 0; index < words; ++index) {
+      base[index] = 0;
+    }
+    word_type *const dtv = base + dtv_header_words;
+    dtv[-1] = slots;
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+    return dtv;
+  }
+
+  void free_dtv(word_type *dtv) noexcept {
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const std::size_t words = dtv[-1] + dtv_header_words + 1U;
+    alloc_.deallocate(dtv - dtv_header_words, words * word_size);
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+  }
+
+  /// The DTV pointer of the thread whose thread pointer is `tp`.
+  [[nodiscard]] static word_type *&dtv_of(std::uintptr_t tp) noexcept {
+    RELOCO_BEGIN_UNSAFE_CODE
+    return *std::bit_cast<word_type **>(tp + static_cast<std::uintptr_t>(host_traits::tls_dtv_slot));
+    RELOCO_END_UNSAFE_CODE
+  }
+
+  [[nodiscard]] reloco::result<std::uintptr_t> try_allocate_thread_tls_locked(std::size_t tcb_size,
+                                                                              std::size_t tcb_align) noexcept {
+    if (tcb_align == 0U || (tcb_align & (tcb_align - 1U)) != 0U) {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    if (!tls_frozen_) {
+      tls_frozen_ = true;
+      tls_slow_path_context().store(this, std::memory_order_release);
+      tls_slow_path_hook().store(&tls_slow_path_entry, std::memory_order_release);
+    }
+    const std::size_t capacity = tls_layout_.extent();
+    std::size_t align = tls_max_align_ > tcb_align ? tls_max_align_ : tcb_align;
+    align = align > word_size ? align : word_size;
+    constexpr bool variant_2 = host_traits::tls == arch::tls_variant::variant_2;
+    // Variant II: [static blocks][TCB at tp]. Variant I: [TCB][DTV word on RISC-V][tp: arch TCB, static blocks].
+    const std::size_t tcb = variant_2 && tcb_size < 2U * word_size ? 2U * word_size : tcb_size;
+    const std::size_t below = variant_2 ? capacity : RELOCO_TRY(reloco::checked_add(tcb, dtv_bytes_below));
+    const std::size_t above = variant_2 ? tcb : capacity;
+    const std::size_t total = RELOCO_TRY(reloco::checked_add(RELOCO_TRY(reloco::checked_add(below, above)), align));
+
+    word_type *const dtv = RELOCO_TRY(try_allocate_dtv(tls_modules_.size() + 8U));
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    auto block = alloc_.allocate(total, alignof(word_type));
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    if (!block.has_value()) {
+      free_dtv(dtv);
+      return reloco::unexpected(block.error());
+    }
+    const std::uintptr_t base = std::bit_cast<std::uintptr_t>(block->ptr);
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    for (std::byte &b : unsafe_bytes(os::address_range{.base = base, .size = total})) {
+      b = std::byte{0};
+    }
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    const std::uintptr_t tp = RELOCO_TRY(try_align_up(base + below, align));
+
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    dtv[-3] = base;
+    dtv[-2] = total;
+    dtv[0] = tls_generation().load(std::memory_order_acquire);
+    if constexpr (variant_2) {
+      *std::bit_cast<std::uintptr_t *>(tp) = tp; // the TCB's self pointer
+    }
+    dtv_of(tp) = dtv;
+    for (std::size_t module = 1; module <= tls_modules_.size(); ++module) {
+      const loaded_object &object = at(tls_modules_[module - 1U]);
+      if (!object.tls_static) {
+        continue;
+      }
+      const std::uintptr_t offset = static_cast<std::uintptr_t>(object.tls_offset);
+      const std::uintptr_t address = variant_2 ? tp - offset : tp + offset;
+      initialize_block(object, address);
+      dtv[module] = address;
+    }
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+    return tp;
+  }
+
+  void free_thread_tls_locked(std::uintptr_t tp) noexcept {
+    word_type *const dtv = dtv_of(tp);
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const std::size_t slots = dtv[-1];
+    for (std::size_t module = 1; module <= slots && module <= tls_modules_.size(); ++module) {
+      const loaded_object &object = at(tls_modules_[module - 1U]);
+      if (!object.tls_static && dtv[module] != 0U) {
+        alloc_.deallocate(std::bit_cast<void *>(dtv[module]), static_cast<std::size_t>(object.image.tls.memsz));
+      }
+    }
+    alloc_.deallocate(std::bit_cast<void *>(dtv[-3]), dtv[-2]);
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+    free_dtv(dtv);
+  }
+
+  /// `__tls_get_addr`'s slow path: grow the DTV, allocate a dynamic block, bring the generation up to date.
+  void *tls_slow(std::uintptr_t tp, std::uintptr_t module, std::uintptr_t offset) & noexcept RELOCO_LIFETIMEBOUND {
+    const loader_lock_guard<Tag> guard(lock_);
+    RELOCO_ASSERT(module != 0U && module <= tls_modules_.size(), "__tls_get_addr: unknown TLS module");
+    word_type *dtv = dtv_of(tp);
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    if (module > dtv[-1]) {
+      auto grown = try_allocate_dtv(tls_modules_.size() + 8U);
+      RELOCO_ASSERT(grown.has_value(), "__tls_get_addr: out of memory for the DTV");
+      word_type *const next = *grown;
+      for (std::size_t index = 0; index <= dtv[-1]; ++index) {
+        next[index] = dtv[index];
+      }
+      next[-3] = dtv[-3];
+      next[-2] = dtv[-2];
+      free_dtv(dtv);
+      dtv = next;
+      dtv_of(tp) = dtv;
+    }
+    if (dtv[module] == 0U) {
+      const loaded_object &object = at(tls_modules_[module - 1U]);
+      const std::size_t size = static_cast<std::size_t>(object.image.tls.memsz);
+      const std::size_t align = object.image.tls.align == 0U ? 1U : static_cast<std::size_t>(object.image.tls.align);
+      auto block = alloc_.allocate(size == 0U ? 1U : size, align);
+      RELOCO_ASSERT(block.has_value(), "__tls_get_addr: out of memory for a TLS block");
+      dtv[module] = std::bit_cast<std::uintptr_t>(block->ptr);
+      initialize_block(object, dtv[module]);
+    }
+    dtv[0] = tls_generation().load(std::memory_order_acquire);
+    return std::bit_cast<void *>(dtv[module] + offset);
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+  }
+
+  static void *tls_slow_path_entry(void *context, std::uintptr_t tp, std::uintptr_t module,
+                                   std::uintptr_t offset) noexcept {
+    // Installed with `this` as the context by try_allocate_thread_tls_locked, removed by the destructor.
+    RELOCO_BEGIN_UNSAFE_CODE
+    return static_cast<loader *>(context)->tls_slow(tp, module, offset);
+    RELOCO_END_UNSAFE_CODE
+  }
+
   /// Unpublishes, unmaps and forgets objects `first` onwards, last loaded first.
   void unload_from(std::size_t first) noexcept {
     bool any_published = false;
@@ -765,6 +1076,10 @@ private:
   reloco::sso_vector<object_id, 8> scope_;
   reloco::inline_string<error_capacity> error_{};
   std::uint32_t init_counter_ = 0;
+  reloco::sso_vector<object_id, 4> tls_modules_; ///< Module id m is tls_modules_[m - 1].
+  tls::static_tls_layout<arch::host_arch> tls_layout_{};
+  std::size_t tls_max_align_ = 1;
+  bool tls_frozen_ = false; ///< Thread TLS exists: the static area can no longer grow.
 };
 
 } // namespace microlinker::rtld

@@ -141,6 +141,21 @@ if(TARGET jplcz_microlinker_os_linux)
         MICROLINKER_FIXTURE_INIT_BASE="$<TARGET_FILE:jplcz_microlinker_fixture_init_base>"
         MICROLINKER_FIXTURE_EXECSTACK="$<TARGET_FILE:jplcz_microlinker_fixture_execstack>")
     target_sources(jplcz_microlinker_tests PRIVATE test_lifecycle.cpp)
+
+    # Thread-local storage: tls_user -> tls_lib (every access model); tls_dyn (general dynamic only).
+    _microlinker_fixture(tls_lib tls_lib.cpp .)
+    _microlinker_fixture(tls_user tls_user.cpp .)
+    _microlinker_fixture(tls_dyn tls_dyn.cpp .)
+    target_link_libraries(jplcz_microlinker_fixture_tls_user PRIVATE jplcz_microlinker_fixture_tls_lib)
+    target_link_options(jplcz_microlinker_fixture_tls_user PRIVATE
+        "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_TLS_LIB="$<TARGET_FILE:jplcz_microlinker_fixture_tls_lib>"
+        MICROLINKER_FIXTURE_TLS_USER="$<TARGET_FILE:jplcz_microlinker_fixture_tls_user>"
+        MICROLINKER_FIXTURE_TLS_DYN="$<TARGET_FILE:jplcz_microlinker_fixture_tls_dyn>")
+    target_sources(jplcz_microlinker_tests PRIVATE test_tls.cpp)
+    set_source_files_properties(test_tls.cpp PROPERTIES COMPILE_OPTIONS
+        "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # a raw thread stack for clone()
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
         MICROLINKER_FIXTURE_TOP="$<TARGET_FILE:jplcz_microlinker_fixture_top>"
         MICROLINKER_FIXTURE_DEPS_DIR="$<TARGET_FILE_DIR:jplcz_microlinker_fixture_dep_a>"

@@ -75,7 +75,10 @@ struct RELOCO_COPYABLE dynamic_relocations {
  * - `relocations`: the `dynamic_relocations` numbers;
  * - `tls`: the TLS variant;
  * - `tls_tcb_size`: variant I only, bytes between the thread pointer and the first TLS block (0 for variant II);
- * - `tls_dtv_offset`: bias the psABI adds to DTP-relative offsets (`0x800` on RISC-V, 0 elsewhere).
+ * - `tls_dtv_offset`: bias the psABI adds to DTP-relative offsets (`0x800` on RISC-V, 0 elsewhere);
+ * - `tls_dtv_slot`: where the thread's DTV pointer lives, in bytes from the thread pointer. Fixed by the ABI
+ *   microlinker shares with libc (`rtld_abi.h`): the word after the self pointer on x86, the first TCB word on
+ *   Arm and AArch64, the word just below the thread pointer on RISC-V.
  */
 template <arch_id Arch> struct arch_traits;
 
@@ -100,6 +103,7 @@ template <> struct arch_traits<arch_id::x86> {
   static constexpr tls_variant tls = tls_variant::variant_2;
   static constexpr std::size_t tls_tcb_size = 0;
   static constexpr std::uint64_t tls_dtv_offset = 0;
+  static constexpr std::ptrdiff_t tls_dtv_slot = 4;
 };
 
 template <> struct arch_traits<arch_id::x86_64> {
@@ -123,6 +127,7 @@ template <> struct arch_traits<arch_id::x86_64> {
   static constexpr tls_variant tls = tls_variant::variant_2;
   static constexpr std::size_t tls_tcb_size = 0;
   static constexpr std::uint64_t tls_dtv_offset = 0;
+  static constexpr std::ptrdiff_t tls_dtv_slot = 8;
 };
 
 template <> struct arch_traits<arch_id::arm> {
@@ -146,6 +151,7 @@ template <> struct arch_traits<arch_id::arm> {
   static constexpr tls_variant tls = tls_variant::variant_1;
   static constexpr std::size_t tls_tcb_size = 8;
   static constexpr std::uint64_t tls_dtv_offset = 0;
+  static constexpr std::ptrdiff_t tls_dtv_slot = 0;
 };
 
 template <> struct arch_traits<arch_id::aarch64> {
@@ -169,6 +175,7 @@ template <> struct arch_traits<arch_id::aarch64> {
   static constexpr tls_variant tls = tls_variant::variant_1;
   static constexpr std::size_t tls_tcb_size = 16;
   static constexpr std::uint64_t tls_dtv_offset = 0;
+  static constexpr std::ptrdiff_t tls_dtv_slot = 0;
 };
 
 template <> struct arch_traits<arch_id::riscv32> {
@@ -192,6 +199,7 @@ template <> struct arch_traits<arch_id::riscv32> {
   static constexpr tls_variant tls = tls_variant::variant_1;
   static constexpr std::size_t tls_tcb_size = 0;
   static constexpr std::uint64_t tls_dtv_offset = 0x800;
+  static constexpr std::ptrdiff_t tls_dtv_slot = -4;
 };
 
 template <> struct arch_traits<arch_id::riscv64> {
@@ -215,6 +223,7 @@ template <> struct arch_traits<arch_id::riscv64> {
   static constexpr tls_variant tls = tls_variant::variant_1;
   static constexpr std::size_t tls_tcb_size = 0;
   static constexpr std::uint64_t tls_dtv_offset = 0x800;
+  static constexpr std::ptrdiff_t tls_dtv_slot = -8;
 };
 
 /** @brief True when `file` was built for `Arch` (machine and class). */

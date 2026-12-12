@@ -92,10 +92,11 @@ protected:
     }
     result.dynamic = *dynamic;
     // Scope: the image itself (the fixtures have no dependencies).
-    auto resolve = [&view, &result](std::uint32_t, const elf::symbol &sym) noexcept -> reloco::result<std::uint64_t> {
+    auto resolve = [&view, &result](std::uint32_t, const elf::symbol &sym) noexcept
+        -> reloco::result<rtld::symbol_binding> {
       const reloco::string_view name = RELOCO_TRY(elf::try_symbol_name(view, result.dynamic, sym));
       const elf::symbol_match match = RELOCO_TRY(elf::try_find_symbol(view, result.dynamic, name));
-      return result.image.runtime(match.sym.value);
+      return rtld::symbol_binding{.address = result.image.runtime(match.sym.value), .value = match.sym.value};
     };
     auto stats = rtld::try_relocate<microlinker::arch::host_arch>(view, result.dynamic, result.image.load_bias, resolve);
     if (!stats.has_value()) {
