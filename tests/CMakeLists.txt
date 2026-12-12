@@ -20,6 +20,7 @@ add_executable(jplcz_microlinker_tests
     test_loader_config.cpp
     test_log.cpp
     test_rtld_debug.cpp
+    test_search.cpp
     test_static_tls.cpp
 )
 target_link_libraries(jplcz_microlinker_tests PRIVATE
@@ -56,6 +57,41 @@ if(TARGET jplcz_microlinker_os_linux)
         target_compile_definitions(jplcz_microlinker_tests PRIVATE MICROLINKER_FIXTURE_HAS_RELR=1)
     endif()
     target_link_options(jplcz_microlinker_fixture_sysv PRIVATE -Wl,--hash-style=sysv)
+    # Dependency-tree fixtures for test_loader.cpp (all freestanding):
+    #   top -> dep_b, dep_a (dep_b -> dep_a): a diamond, found through DT_RUNPATH $ORIGIN/deps
+    #   undefined_strong: references a symbol nobody defines
+    #   needs_missing -> dep_a, missing_stub, where missing_stub sits in a directory no search path names
+    function(_microlinker_fixture name source output_dir)
+        set(target jplcz_microlinker_fixture_${name})
+        add_library(${target} SHARED fixtures/${source})
+        set_target_properties(${target} PROPERTIES
+            OUTPUT_NAME "microlinker_${name}" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${output_dir}"
+            SKIP_BUILD_RPATH ON)
+        target_compile_options(${target} PRIVATE
+            -O1 -fPIC -fsemantic-interposition -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin)
+        target_link_options(${target} PRIVATE -nostdlib "LINKER:-soname,libmicrolinker_${name}.so")
+        add_dependencies(jplcz_microlinker_tests ${target})
+    endfunction()
+    _microlinker_fixture(dep_a dep_a.cpp deps)
+    _microlinker_fixture(dep_b dep_b.cpp deps)
+    _microlinker_fixture(top top.cpp .)
+    _microlinker_fixture(undefined_strong undefined_strong.cpp .)
+    _microlinker_fixture(missing_stub missing_stub.cpp stubs)
+    _microlinker_fixture(needs_missing needs_missing.cpp .)
+    target_link_libraries(jplcz_microlinker_fixture_dep_b PRIVATE jplcz_microlinker_fixture_dep_a)
+    target_link_libraries(jplcz_microlinker_fixture_top PRIVATE
+        jplcz_microlinker_fixture_dep_a jplcz_microlinker_fixture_dep_b)
+    target_link_options(jplcz_microlinker_fixture_top PRIVATE "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN/deps")
+    target_link_libraries(jplcz_microlinker_fixture_needs_missing PRIVATE
+        jplcz_microlinker_fixture_dep_a jplcz_microlinker_fixture_missing_stub)
+    target_link_options(jplcz_microlinker_fixture_needs_missing PRIVATE
+        "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN/deps")
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_TOP="$<TARGET_FILE:jplcz_microlinker_fixture_top>"
+        MICROLINKER_FIXTURE_DEPS_DIR="$<TARGET_FILE_DIR:jplcz_microlinker_fixture_dep_a>"
+        MICROLINKER_FIXTURE_UNDEFINED_STRONG="$<TARGET_FILE:jplcz_microlinker_fixture_undefined_strong>"
+        MICROLINKER_FIXTURE_NEEDS_MISSING="$<TARGET_FILE:jplcz_microlinker_fixture_needs_missing>")
+    target_sources(jplcz_microlinker_tests PRIVATE test_loader.cpp)
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
         MICROLINKER_FIXTURE_GNU="$<TARGET_FILE:jplcz_microlinker_fixture_gnu>"
         MICROLINKER_FIXTURE_SYSV="$<TARGET_FILE:jplcz_microlinker_fixture_sysv>")
@@ -108,3 +144,17 @@ target_include_directories(jplcz_microlinker_rtld_abi_c_check PRIVATE "${PROJECT
 set_target_properties(jplcz_microlinker_rtld_abi_c_check PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
 target_compile_options(jplcz_microlinker_rtld_abi_c_check PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_sources(jplcz_microlinker_tests PRIVATE $<TARGET_OBJECTS:jplcz_microlinker_rtld_abi_c_check>)
+
+# README design point 12, enforced on the generated code for every target.
+find_program(JPLCZ_MICROLINKER_OBJDUMP NAMES llvm-objdump-24 llvm-objdump ${CMAKE_OBJDUMP})
+if(JPLCZ_MICROLINKER_OBJDUMP)
+    set(_no_simd_archives "$<TARGET_FILE:jplcz_microlinker>" "$<TARGET_FILE:jplcz_microlinker_runtime>")
+    if(TARGET jplcz_microlinker_os_linux)
+        list(APPEND _no_simd_archives "$<TARGET_FILE:jplcz_microlinker_os_linux>")
+    endif()
+    add_test(NAME jplcz_microlinker_no_simd
+             COMMAND "${CMAKE_COMMAND}" "-DOBJDUMP=${JPLCZ_MICROLINKER_OBJDUMP}" "-DARCH=${JPLCZ_MICROLINKER_ARCH}"
+                     "-DARCHIVES=${_no_simd_archives}" -P "${CMAKE_CURRENT_SOURCE_DIR}/check_no_simd.cmake")
+else()
+    message(WARNING "microlinker: no objdump found; the no-SIMD check is skipped")
+endif()

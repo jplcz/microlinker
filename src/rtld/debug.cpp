@@ -47,4 +47,37 @@ void debug_end() noexcept {
   _dl_debug_state();
 }
 
+// The image list is the debugger ABI: an intrusive doubly linked list of raw pointers that debuggers walk.
+RELOCO_BEGIN_UNSAFE_CODE
+
+void debug_append(link_map &map) noexcept {
+  map.l_next = nullptr;
+  map.l_prev = nullptr;
+  if (_r_debug.r_map == nullptr) {
+    _r_debug.r_map = &map;
+    return;
+  }
+  link_map *tail = _r_debug.r_map;
+  while (tail->l_next != nullptr) {
+    tail = tail->l_next;
+  }
+  tail->l_next = &map;
+  map.l_prev = tail;
+}
+
+void debug_remove(link_map &map) noexcept {
+  if (map.l_prev != nullptr) {
+    map.l_prev->l_next = map.l_next;
+  } else if (_r_debug.r_map == &map) {
+    _r_debug.r_map = map.l_next;
+  }
+  if (map.l_next != nullptr) {
+    map.l_next->l_prev = map.l_prev;
+  }
+  map.l_next = nullptr;
+  map.l_prev = nullptr;
+}
+
+RELOCO_END_UNSAFE_CODE
+
 } // namespace microlinker::rtld

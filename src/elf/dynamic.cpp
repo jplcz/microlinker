@@ -113,10 +113,8 @@ struct entry_sizes {
     info.has_soname = true;
     break;
   case dt_rpath:
-    if (!info.has_runpath) { // DT_RUNPATH wins over DT_RPATH
-      info.runpath = v;
-      info.has_runpath = true;
-    }
+    info.rpath = v;
+    info.has_rpath = true;
     break;
   case dt_runpath:
     info.runpath = v;
@@ -218,7 +216,8 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate(const image_vie
       return reloco::unexpected(reloco::error::invalid_argument);
     }
   }
-  const bool needs_strings = info.symtab != 0U || info.needed_count != 0U || info.has_soname || info.has_runpath;
+  const bool needs_strings = info.symtab != 0U || info.needed_count != 0U || info.has_soname || info.has_runpath ||
+                             info.has_rpath;
   if (needs_strings && !info.strtab.present()) {
     return reloco::unexpected(reloco::error::out_of_bounds);
   }
@@ -288,6 +287,20 @@ reloco::result<reloco::string_view> dynamic_info::try_soname(const image_view &i
     return reloco::unexpected(reloco::error::not_found);
   }
   return image.try_string(strtab.vaddr, strtab.size, soname);
+}
+
+reloco::result<reloco::string_view> dynamic_info::try_rpath(const image_view &image) const noexcept {
+  if (!has_rpath) {
+    return reloco::unexpected(reloco::error::not_found);
+  }
+  return image.try_string(strtab.vaddr, strtab.size, rpath);
+}
+
+reloco::result<reloco::string_view> dynamic_info::try_runpath(const image_view &image) const noexcept {
+  if (!has_runpath) {
+    return reloco::unexpected(reloco::error::not_found);
+  }
+  return image.try_string(strtab.vaddr, strtab.size, runpath);
 }
 
 } // namespace microlinker::elf

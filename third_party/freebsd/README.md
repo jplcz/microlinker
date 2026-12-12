@@ -32,7 +32,7 @@ Functions: `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`, `strlen`, `strnlen
 |---|---|
 | x86-64 | `amd64/string/memcpy.S`, `memmove.S` (`rep movsq`), `memset.S` |
 | x86 | `i386/string/memcpy.S`, `memmove.S` (via `bcopy.S`, `rep movsl`) |
-| riscv64 | `riscv/string/memcpy.S`, `memset.S`, `memchr.S`, `strlen.S`, `strnlen.S`, `strchrnul.S`, `strrchr.S` (RV64I only) |
+| riscv64 | `riscv/string/memcpy.S`, `memset.S`, `memchr.S`, `strlen.S`, `strchrnul.S`, `strrchr.S` (RV64 with the M extension) |
 | arm, aarch64, riscv32 | none |
 
 ## What is deliberately left out
@@ -42,6 +42,11 @@ Functions: `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`, `strlen`, `strnlen
   them, and loader code is safe to run where the FPU is off.
 - **ifunc resolvers** (aarch64 `*_resolver.c`, amd64 `ARCHFUNCS`): the routines must work before the loader has
   relocated itself, when no IRELATIVE relocation can have run yet.
+- **riscv `strnlen.S`** (upstream commit `5a52f0704435`): its unrolled loop loads the next word before checking the
+  current one for the terminator. When the NUL ends in the last word of a page, the extra load touches the next
+  page, which may be unmapped, so `strnlen(s, SIZE_MAX)` on a valid string can fault. The generic C version is used
+  instead. `tests/test_runtime.cpp` (`StringLengthNeverReadsPastTheTerminatorsPage`) catches this under
+  qemu-riscv64. This is worth reporting upstream.
 - **Files under the four-clause (advertising) BSD licence**: arm `memcpy.S`, `memmove.S`, `memset.S`, `memcmp.S`
   (Wasabi Systems / NetBSD Foundation), and i386 `memset.S`, `memcmp.S`, `strcmp.S`, `strncmp.S`, `strchr.S`,
   `strrchr.S`. Their advertising

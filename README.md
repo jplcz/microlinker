@@ -16,7 +16,8 @@ SPDX-License-Identifier: BSD-2-Clause
 It aims to implement the standard `ld.so` feature set: relocation processing, lazy binding, symbol lookup with
 versioning, TLS, init/fini ordering, link-map namespaces, and the `_r_debug` debugger interface.
 
-> **Status: early.** The pieces below are in place and tested on Linux (x86-64) with GCC and Clang:
+> **Status: early.** The pieces below are in place and tested on Linux with GCC and Clang on x86-64, and with
+> Clang under qemu-user on i686, aarch64, armv7 and riscv64:
 >
 > - the ELF and dynamic-section parsers;
 > - GNU and SysV hash lookup;
@@ -298,14 +299,37 @@ contract is optional.
 
 ## Building
 
-Requirements: CMake 3.25+, Ninja (recommended), and GCC or Clang with C++20 support (tested with GCC 15 and
-Clang 24).
+Requirements: CMake 3.25+, Ninja (recommended), GCC or Clang with C++20 support (tested with GCC 15 and
+Clang 24), and the target's C and C++ standard headers (design point 2).
 
 ```sh
 cmake --preset gcc            # or: clang
 cmake --build --preset gcc
 ctest --preset gcc
 ```
+
+### Other architectures
+
+The `cross-*` presets build with Clang and lld for another architecture and run the whole suite under qemu-user
+(`CMAKE_CROSSCOMPILING_EMULATOR`). The suite covers the fixture loads, relocations, the lock and fork tests, and
+the vendored runtime. The toolchain files in `cmake/toolchains/` expect a Debian-style cross root
+`/usr/<triple>` with the target's libc and libstdc++ headers. On Debian or Ubuntu that is `libc6-dev-<arch>-cross`
+and `libstdc++-<n>-dev-<arch>-cross`, plus `qemu-user`.
+
+| Preset | Target | Relocation format |
+|---|---|---|
+| `cross-i686` | `i686-linux-gnu` | REL |
+| `cross-aarch64` | `aarch64-linux-gnu` | RELA |
+| `cross-arm` | `arm-linux-gnueabihf` (armv7, hard float) | REL |
+| `cross-riscv64` | `riscv64-linux-gnu` | RELA |
+
+```sh
+cmake --preset cross-aarch64 && cmake --build --preset cross-aarch64 && ctest --preset cross-aarch64
+```
+
+Every configuration also runs `jplcz_microlinker_no_simd`. It disassembles the loader's archives and fails on any
+vector or FP register (design point 12), because compiler flags alone cannot guarantee that on arm hard-float or
+riscv. It also runs the freestanding link check.
 
 reloco, microfmt and structo are taken from, in order:
 
@@ -370,7 +394,7 @@ third_party/freebsd/       vendored FreeBSD libc string functions (loader runtim
 third_party/llvm-project/  vendored compiler-rt integer builtins (loader runtime)
 tests/                     GoogleTest suite (host only), fixture shared objects, freestanding link check
 tools/header_check.cpp     header and template coverage for the compiler and reloco-tidy
-cmake/                     dependencies, warnings, tidy and install helpers
+cmake/                     dependencies, warnings, runtime, tidy and install helpers; toolchains/ for cross builds
 ```
 
 ## Roadmap
@@ -399,8 +423,9 @@ cmake/                     dependencies, warnings, tidy and install helpers
 - The Linux backend still calls libc wrappers (`mmap`, `open`, `pread`, `getauxval`, ...). Before it can serve an
   `ld.so` it has to switch to raw per-architecture system calls and take the auxiliary vector from the loader's
   entry point.
-- Only the x86-64 host build is exercised by the tests; the other architectures compile through the traits but
-  have no CI or emulator runs yet.
+- riscv32 is not built or tested: there is no glibc cross root for it. A freestanding riscv32 test setup (for
+  example picolibc headers) is still to do.
+- The cross presets are run by hand; there is no hosted CI workflow yet.
 - The Linux backend does not implement the thread pointer on 32-bit x86 yet (`set_thread_area` plus a `%gs`
   reload); it reports `error::unsupported_operation`.
 

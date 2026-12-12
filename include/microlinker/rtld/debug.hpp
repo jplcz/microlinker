@@ -94,4 +94,14 @@ void debug_begin(r_debug_state state) noexcept;
 /** @brief Announces that the image list is consistent again. */
 void debug_end() noexcept;
 
+/**
+ * @brief Appends `map` to the end of `_r_debug`'s image list. Call between `debug_begin(RT_ADD)` and `debug_end()`.
+ *
+ * `map` must stay at the same address until `debug_remove` takes it out again: debuggers follow the raw pointers.
+ */
+void debug_append(link_map &map RELOCO_LT(static)) noexcept;
+
+/** @brief Unlinks `map` from `_r_debug`'s image list. Call between `debug_begin(RT_DELETE)` and `debug_end()`. */
+void debug_remove(link_map &map) noexcept;
+
 } // namespace microlinker::rtld

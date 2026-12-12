@@ -21,10 +21,12 @@
 #include <microlinker/panic.hpp>
 #include <microlinker/rtld/allocator.hpp>
 #include <microlinker/rtld/debug.hpp>
+#include <microlinker/rtld/loader.hpp>
 #include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/map.hpp>
 #include <microlinker/rtld/memory.hpp>
 #include <microlinker/rtld/relocate.hpp>
+#include <microlinker/rtld/search.hpp>
 #include <microlinker/rtld_abi.h>
 #include <microlinker/tls/static_tls.hpp>
 
@@ -49,6 +51,7 @@ template class microlinker::tls::static_tls_layout<microlinker::arch::arch_id::r
 template class microlinker::log::logger<microlinker::os::archetype_backend_tag>;
 template class microlinker::rtld::loader_lock<microlinker::os::archetype_backend_tag>;
 template class microlinker::rtld::loader_heap<microlinker::os::archetype_backend_tag>;
+template class microlinker::rtld::loader<microlinker::os::archetype_backend_tag>;
 
 namespace microlinker::header_check {
 

@@ -68,9 +68,11 @@ struct RELOCO_COPYABLE dynamic_info {
   std::uint64_t flags_1 = 0; ///< `DT_FLAGS_1`.
 
   std::uint64_t soname = 0;   ///< String table offset; valid when `has_soname`.
-  std::uint64_t runpath = 0;  ///< String table offset; valid when `has_runpath` (`DT_RUNPATH`, else `DT_RPATH`).
+  std::uint64_t rpath = 0;    ///< `DT_RPATH` string table offset; valid when `has_rpath`.
+  std::uint64_t runpath = 0;  ///< `DT_RUNPATH` string table offset; valid when `has_runpath`.
   std::size_t needed_count = 0;
   bool has_soname = false;
+  bool has_rpath = false;
   bool has_runpath = false;
   bool textrel = false;
 
@@ -96,6 +98,12 @@ struct RELOCO_COPYABLE dynamic_info {
 
   /** @brief `DT_SONAME`, or `error::not_found`. */
   [[nodiscard]] reloco::result<reloco::string_view> try_soname(const image_view &image RELOCO_COPIES) const noexcept;
+
+  /** @brief `DT_RPATH`, or `error::not_found`. */
+  [[nodiscard]] reloco::result<reloco::string_view> try_rpath(const image_view &image RELOCO_COPIES) const noexcept;
+
+  /** @brief `DT_RUNPATH`, or `error::not_found`. */
+  [[nodiscard]] reloco::result<reloco::string_view> try_runpath(const image_view &image RELOCO_COPIES) const noexcept;
 };
 
 } // namespace microlinker::elf

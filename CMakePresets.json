@@ -1,6 +1,10 @@
 {
   "version": 6,
-  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
   "configurePresets": [
     {
       "name": "base",
@@ -15,13 +19,21 @@
       "name": "gcc",
       "displayName": "GCC, debug",
       "inherits": "base",
-      "cacheVariables": { "CMAKE_CXX_COMPILER": "g++", "CMAKE_BUILD_TYPE": "Debug" }
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "g++",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "gcc"
+      }
     },
     {
       "name": "clang",
       "displayName": "Clang 24, debug",
       "inherits": "base",
-      "cacheVariables": { "CMAKE_CXX_COMPILER": "clang++-24", "CMAKE_BUILD_TYPE": "Debug" }
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++-24",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "clang-24"
+      }
     },
     {
       "name": "tidy",
@@ -31,15 +43,129 @@
         "JPLCZ_MICROLINKER_BUILD_TIDY": "ON",
         "RELOCO_TIDY_PLUGIN": "$env{RELOCO_TIDY_PLUGIN}"
       }
+    },
+    {
+      "name": "cross-base",
+      "hidden": true,
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "JPLCZ_MICROLINKER_OS": "linux"
+      }
+    },
+    {
+      "name": "cross-i686",
+      "displayName": "Clang 24 cross to x86 (i686) Linux, tests under qemu-user",
+      "inherits": "cross-base",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/i686-linux-gnu.cmake"
+    },
+    {
+      "name": "cross-aarch64",
+      "displayName": "Clang 24 cross to AArch64 Linux, tests under qemu-user",
+      "inherits": "cross-base",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/aarch64-linux-gnu.cmake"
+    },
+    {
+      "name": "cross-arm",
+      "displayName": "Clang 24 cross to Arm (armv7 hard-float) Linux, tests under qemu-user",
+      "inherits": "cross-base",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/arm-linux-gnueabihf.cmake"
+    },
+    {
+      "name": "cross-riscv64",
+      "displayName": "Clang 24 cross to RISC-V 64 Linux, tests under qemu-user",
+      "inherits": "cross-base",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/riscv64-linux-gnu.cmake"
     }
   ],
   "buildPresets": [
-    { "name": "gcc", "configurePreset": "gcc" },
-    { "name": "clang", "configurePreset": "clang" },
-    { "name": "tidy", "configurePreset": "tidy", "targets": ["all", "jplcz_microlinker_tidy"] }
+    {
+      "name": "gcc",
+      "configurePreset": "gcc"
+    },
+    {
+      "name": "clang",
+      "configurePreset": "clang"
+    },
+    {
+      "name": "tidy",
+      "configurePreset": "tidy",
+      "targets": [
+        "all",
+        "jplcz_microlinker_tidy"
+      ]
+    },
+    {
+      "name": "cross-i686",
+      "configurePreset": "cross-i686"
+    },
+    {
+      "name": "cross-aarch64",
+      "configurePreset": "cross-aarch64"
+    },
+    {
+      "name": "cross-arm",
+      "configurePreset": "cross-arm"
+    },
+    {
+      "name": "cross-riscv64",
+      "configurePreset": "cross-riscv64"
+    }
   ],
   "testPresets": [
-    { "name": "gcc", "configurePreset": "gcc", "output": { "outputOnFailure": true } },
-    { "name": "clang", "configurePreset": "clang", "output": { "outputOnFailure": true } }
+    {
+      "name": "gcc",
+      "configurePreset": "gcc",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clang",
+      "configurePreset": "clang",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cross-i686",
+      "configurePreset": "cross-i686",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "timeout": 900
+      }
+    },
+    {
+      "name": "cross-aarch64",
+      "configurePreset": "cross-aarch64",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "timeout": 900
+      }
+    },
+    {
+      "name": "cross-arm",
+      "configurePreset": "cross-arm",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "timeout": 900
+      }
+    },
+    {
+      "name": "cross-riscv64",
+      "configurePreset": "cross-riscv64",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "timeout": 900
+      }
+    }
   ]
 }

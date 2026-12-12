@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+# Shared part of the Linux cross toolchain files: Clang with lld, the target's Debian-style cross root
+# (/usr/<triple>, with the target's libc and libstdc++ headers, which microlinker needs to compile), and
+# qemu-user as CMAKE_CROSSCOMPILING_EMULATOR so that ctest and gtest_discover_tests run target binaries.
+#
+# The including file sets MICROLINKER_CROSS_TRIPLE, MICROLINKER_CROSS_PROCESSOR and MICROLINKER_CROSS_QEMU.
+
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR ${MICROLINKER_CROSS_PROCESSOR})
+
+set(MICROLINKER_CROSS_CLANG_SUFFIX "-24" CACHE STRING "Version suffix of clang/clang++ (empty for unversioned)")
+set(CMAKE_C_COMPILER clang${MICROLINKER_CROSS_CLANG_SUFFIX})
+set(CMAKE_CXX_COMPILER clang++${MICROLINKER_CROSS_CLANG_SUFFIX})
+set(CMAKE_ASM_COMPILER clang${MICROLINKER_CROSS_CLANG_SUFFIX})
+set(CMAKE_C_COMPILER_TARGET ${MICROLINKER_CROSS_TRIPLE})
+set(CMAKE_CXX_COMPILER_TARGET ${MICROLINKER_CROSS_TRIPLE})
+set(CMAKE_ASM_COMPILER_TARGET ${MICROLINKER_CROSS_TRIPLE})
+set(CMAKE_LINKER_TYPE LLD)
+
+set(MICROLINKER_CROSS_ROOT "/usr/${MICROLINKER_CROSS_TRIPLE}" CACHE PATH "Target root with libc headers and libraries")
+set(CMAKE_FIND_ROOT_PATH ${MICROLINKER_CROSS_ROOT})
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+find_program(MICROLINKER_CROSS_QEMU_PROGRAM ${MICROLINKER_CROSS_QEMU})
+if(MICROLINKER_CROSS_QEMU_PROGRAM)
+    set(CMAKE_CROSSCOMPILING_EMULATOR ${MICROLINKER_CROSS_QEMU_PROGRAM} -L ${MICROLINKER_CROSS_ROOT})
+endif()

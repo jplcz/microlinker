@@ -147,6 +147,12 @@ TEST(Runtime, StringLengthNeverReadsPastTheTerminatorsPage) {
     EXPECT_EQ(microlinker_rt_strchr(text, '\0'), text + length);
     EXPECT_EQ(microlinker_rt_strrchr(text, 'x'), length == 0 ? nullptr : text + length - 1);
     EXPECT_EQ(microlinker_rt_memchr(text, '\0', length + 1), text + length);
+    // Bounds larger than the string are fine as long as the terminator or match comes first: strnlen must stop at
+    // the NUL (`strnlen(s, SIZE_MAX)` is a common idiom) and memchr must behave as if it read sequentially
+    // (C11 7.24.5.1). Neither may touch the protected page after it.
+    EXPECT_EQ(microlinker_rt_strnlen(text, SIZE_MAX), length);
+    EXPECT_EQ(microlinker_rt_strnlen(text, length + 64), length);
+    EXPECT_EQ(microlinker_rt_memchr(text, '\0', SIZE_MAX - reinterpret_cast<std::uintptr_t>(text)), text + length);
   }
   ::munmap(mapping, 2 * page_size);
 }
