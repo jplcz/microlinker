@@ -25,7 +25,7 @@
  * If any step fails, every object this call loaded is unmapped again, and the loader is left exactly as before.
  *
  * Not yet: link-map namespaces (one global scope for now), local scopes for `dlopen(RTLD_LOCAL)`, reference
- * counting and unloading of single objects, symbol versioning, lazy binding, TLS, `IRELATIVE`/IFUNC, initializers.
+ * counting and unloading of single objects, lazy binding.
  * All public operations take the loader lock; lock-free lookup arrives with lazy binding (README design point 13).
  */
 

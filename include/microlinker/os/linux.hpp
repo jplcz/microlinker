@@ -11,8 +11,8 @@
  * Address space comes from `mmap`/`mprotect`/`munmap`, files from `open`/`pread`/`fstat`, and file pages are
  * mapped with `MAP_FIXED` into a reservation. Linux has no image registration. The thread pointer is set with
  * `arch_prctl(ARCH_SET_FS)` on x86-64, the `set_tls` ARM private system call on 32-bit Arm, and a direct
- * register write on AArch64 (`tpidr_el0`) and RISC-V (`tp`). 32-bit x86 (`set_thread_area` plus a `%gs`
- * reload) is not implemented yet and reports `error::unsupported_operation`. Diagnostics go to standard error;
+ * register write on AArch64 (`tpidr_el0`) and RISC-V (`tp`), and on 32-bit x86 with a GDT TLS entry from
+ * `set_thread_area` selected by `%gs`. Diagnostics go to standard error;
  * `terminate` calls `exit_group`.
  *
  * Kernel-mapped images come from the auxiliary vector: the executable (`AT_PHDR`, `AT_PHNUM`, `AT_ENTRY`,

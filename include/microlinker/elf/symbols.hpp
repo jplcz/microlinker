@@ -12,8 +12,7 @@
  * design point 3). Chains are walked through `image_view`, so a malformed table fails with an error instead of
  * reading outside the image, and SysV chains are bounded so a cyclic chain cannot loop forever.
  *
- * Version-aware lookup (`DT_VERSYM`/`DT_VERDEF`/`DT_VERNEED`) is not implemented yet: the first matching
- * definition wins.
+ * Lookup is version-aware (`DT_VERSYM` / `DT_VERDEF`, see `version_request`), with glibc's matching rules.
  */
 
 #include <microlinker/config.hpp>
