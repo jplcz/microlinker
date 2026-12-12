@@ -31,6 +31,8 @@ option(JPLCZ_MICROLINKER_BUILD_TESTS
     "Build the host test suite (GoogleTest)" ${JPLCZ_MICROLINKER_DEVELOPMENT_DEFAULT})
 option(JPLCZ_MICROLINKER_BUILD_TIDY
     "Add the jplcz_microlinker_tidy target that runs reloco-tidy (strict profile) over the sources" OFF)
+option(JPLCZ_MICROLINKER_BUILD_FUZZERS
+    "Build the libFuzzer targets (Clang; instruments jplcz_microlinker with the fuzzer and sanitizers)" OFF)
 option(JPLCZ_MICROLINKER_INSTALL
     "Install headers, libraries and the CMake package" ${JPLCZ_MICROLINKER_IS_TOP_LEVEL})
 
@@ -220,6 +222,24 @@ endif()
 if(JPLCZ_MICROLINKER_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+# --- fuzzers --------------------------------------------------------------------------------------------------
+#
+# libFuzzer targets over the parsers and the relocation engine (fuzz/). The core library is instrumented for
+# coverage, AddressSanitizer and UndefinedBehaviorSanitizer; the ld.so, built from its own copy of the sources,
+# is not. Run, for example: build-fuzz/jplcz_microlinker_fuzz_elf -max_total_time=600 corpus-dir seed-files...
+if(JPLCZ_MICROLINKER_BUILD_FUZZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        message(FATAL_ERROR "microlinker: JPLCZ_MICROLINKER_BUILD_FUZZERS needs Clang (libFuzzer)")
+    endif()
+    set(_fuzz_sanitizers -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+    target_compile_options(jplcz_microlinker PRIVATE -fsanitize=fuzzer-no-link ${_fuzz_sanitizers})
+    add_executable(jplcz_microlinker_fuzz_elf fuzz/fuzz_elf.cpp)
+    set_target_properties(jplcz_microlinker_fuzz_elf PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_libraries(jplcz_microlinker_fuzz_elf PRIVATE jplcz_microlinker)
+    target_compile_options(jplcz_microlinker_fuzz_elf PRIVATE -fsanitize=fuzzer ${_fuzz_sanitizers})
+    target_link_options(jplcz_microlinker_fuzz_elf PRIVATE -fsanitize=fuzzer ${_fuzz_sanitizers})
 endif()
 
 # --- reloco-tidy ----------------------------------------------------------------------------------------------

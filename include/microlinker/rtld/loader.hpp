@@ -80,6 +80,7 @@
 #include <reloco/value_ref.hpp>
 #include <reloco/vector.hpp>
 
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -188,6 +189,13 @@ public:
   /// The file it was loaded from (`os::can_identify_files`), so that another name for that file finds it.
   reloco::optional<os::file_identity> file_id{};
   bool committed = false; ///< Its open succeeded: it is in the load order and may be unloaded.
+  /// Its place among commits (1, 2, ...): `dl_iterate_phdr` resumes after the last object it reported by this.
+  std::uint64_t load_serial = 0;
+  /// Generation at which `tls_module` was assigned (the loader's `tls_assigned_` entry), kept here for readers
+  /// without the loader lock, which must not read the loader's module tables.
+  unsigned long tls_assigned = 0;
+  /// Next in the loader's list of unloaded objects a `dl_iterate_phdr` may still be reporting (`retired_`).
+  reloco::unique_ptr<loaded_object> next_retired{};
   bool nodelete = false;  ///< Never unloaded: `DF_1_NODELETE` or `open_mode::nodelete`.
   bool global = false;    ///< In the global scope.
   bool deepbind = false;  ///< Its references search its local scopes before the global scope.
@@ -290,6 +298,7 @@ public:
       }
     }
     unload_closing();
+    reclaim_retired(true); // no iteration outlives the loader
     const active_loader *expected = &registration_;
     static_cast<void>(active_loader_slot().compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel));
   }
@@ -694,8 +703,13 @@ public:
 
   /**
    * @brief Calls `fn(const phdr_info &)` for each loaded object (`dl_iterate_phdr`), namespace by namespace, each in
-   *        load order, until it returns non-zero, and returns that value (0 if it never does). `fn` runs with the
-   *        loader lock held.
+   *        load order, until it returns non-zero, and returns that value (0 if it never does).
+   *
+   * It does not take the loader lock: an unwinder walking the objects for an exception thrown on a thread that an
+   * initializer waits for does not deadlock. Each object's information is copied through the `lookup_gate`, and
+   * `fn` runs outside it, so `fn` may open or close objects. An object opened meanwhile is reported if it comes
+   * later in load order; one unloaded meanwhile is not reported any more, and what an object already reported
+   * points to (its name, its program headers) stays mapped until every iteration under way has finished.
    */
   template <typename Fn> int for_each_phdr(const Fn &fn) noexcept { return for_each_phdr_with(fn, false); }
 
@@ -703,18 +717,69 @@ private:
   /// `for_each_phdr`; with `thread_blocks`, each object's `tls_data` is the calling thread's block, which only a
   /// thread whose TLS this loader set up has.
   template <typename Fn> int for_each_phdr_with(const Fn &fn, bool thread_blocks) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
-    // By index, re-reading the sizes: `fn` may open or close objects.
-    for (namespace_id ns = 0; ns <= namespaces_.size(); ++ns) {
-      if (!namespace_live(ns)) {
-        continue;
+    // The lock holder (an initializer, say) excludes writers already and must not wait at the gate for itself.
+    const bool holder = lock_.held_by_current_thread();
+    // Announced before the first copy: unloading sees it and keeps what was reported (retire_object).
+    iterating_.fetch_add(1U, std::memory_order_seq_cst);
+    phdr_cursor cursor{};
+    int result = 0;
+    for (;;) {
+      phdr_info info{};
+      if (!holder) {
+        gate_.enter_read();
       }
-      const int result = for_each_phdr_in(ns, fn, thread_blocks);
+      const bool found = next_phdr(cursor, info, thread_blocks);
+      if (!holder) {
+        gate_.exit_read();
+      }
+      if (!found) {
+        break;
+      }
+      result = fn(info); // outside the gate: it may open or close objects
       if (result != 0) {
-        return result;
+        break;
       }
     }
-    return 0;
+    iterating_.fetch_sub(1U, std::memory_order_release); // pairs with reclaim_retired's acquire
+    return result;
+  }
+
+  /// Where `for_each_phdr` is: the namespace, and the load serial of the last object it reported there (with the
+  /// position just after it, which still holds unless the load order changed).
+  struct phdr_cursor {
+    namespace_id ns = 0;
+    std::size_t index = 0;
+    std::uint64_t serial = 0;
+  };
+
+  /// Copies what `dl_iterate_phdr` reports of the object after `cursor` to `info` and moves past it; false when
+  /// there is none. Inside the lookup gate (or with the loader lock).
+  bool next_phdr(phdr_cursor &cursor, phdr_info &info, bool thread_blocks) const noexcept {
+    for (; cursor.ns <= namespaces_.size(); ++cursor.ns) {
+      if (namespace_live(cursor.ns)) {
+        const reloco::span<const object_id> order(space(cursor.ns).load_order);
+        std::size_t index = cursor.index;
+        // Serials grow along the load order: when the order changed, find the first object after the last one.
+        const bool moved = cursor.serial != 0U && (index == 0U || index > order.size() ||
+                                                   at(order[index - 1U]).load_serial != cursor.serial);
+        if (moved) {
+          index = 0;
+          while (index < order.size() && at(order[index]).load_serial <= cursor.serial) {
+            ++index;
+          }
+        }
+        if (index < order.size()) {
+          const loaded_object &object = at(order[index]);
+          info = info_of(object, thread_blocks);
+          cursor.index = index + 1U;
+          cursor.serial = object.load_serial;
+          return true;
+        }
+      }
+      cursor.index = 0;
+      cursor.serial = 0;
+    }
+    return false;
   }
 
 public:
@@ -802,20 +867,9 @@ private:
                      .adds = adds_,
                      .subs = subs_,
                      .tls_module = object.tls_module,
-                     .tls_data = thread_blocks ? calling_thread_block(object.tls_module) : 0UL};
+                     .tls_data = thread_blocks ? thread_block_of(object) : 0UL};
   }
   phdr_info info_of(const loaded_object &object, bool thread_blocks) const && = delete;
-
-  template <typename Fn> int for_each_phdr_in(namespace_id ns, const Fn &fn, bool thread_blocks) noexcept {
-    for (std::size_t index = 0; namespace_live(ns) && index < space(ns).load_order.size(); ++index) {
-      const phdr_info info = info_of(at(space(ns).load_order[index]), thread_blocks);
-      const int result = fn(info);
-      if (result != 0) {
-        return result;
-      }
-    }
-    return 0;
-  }
 
 public:
 
@@ -1095,6 +1149,42 @@ private:
     unmap_image<Tag>(ctx_, at(id).image);
     release_provided(id);
     objects_[id].reset();
+  }
+
+  /// `drop_object` for an object an iteration under way may have reported: frees its slot and its kernel
+  /// registration, but keeps its memory, its mapping and its service handle until `reclaim_retired`.
+  void retire_object(object_id id) noexcept {
+    unregister_image(id);
+    if constexpr (os::can_provide_libraries<Tag>) {
+      for (provided_record &record : provided_) {
+        if (record.object == id) {
+          record.object = no_object; // its slot may be reused: released with the rest of the retired objects
+        }
+      }
+    }
+    reloco::unique_ptr<loaded_object> object = std::move(objects_[id]);
+    object->next_retired = std::move(retired_);
+    retired_ = std::move(object);
+  }
+
+  /// Unmaps and frees the retired objects once no iteration is under way (`force`: none can be). Loader lock held.
+  void reclaim_retired(bool force) noexcept {
+    if (!retired_ || (!force && iterating_.load(std::memory_order_acquire) != 0U)) {
+      return;
+    }
+    while (retired_) {
+      reloco::unique_ptr<loaded_object> object = std::move(retired_);
+      retired_ = std::move(object->next_retired); // one at a time: no recursion through the chain
+      unmap_image<Tag>(ctx_, object->image);
+    }
+    if constexpr (os::can_provide_libraries<Tag>) {
+      for (std::size_t index = provided_.size(); index > 0U; --index) {
+        if (provided_[index - 1U].object == no_object) {
+          traits::release_library(ctx_, provided_[index - 1U].handle);
+          static_cast<void>(provided_.try_erase_at(index - 1U)); // in range: cannot fail
+        }
+      }
+    }
   }
 
   /// Maps `file` (opened as `path`, closed here) like `try_map_path`. When the backend identifies files and this
@@ -1663,6 +1753,7 @@ private:
   /// Makes a linked open visible: load order, global scope, local scopes of existing members, debugger. Everything
   /// it stores was reserved by `try_link`, so it cannot fail.
   void commit(object_id root, reloco::span<const object_id> added, open_mode mode) noexcept {
+    reclaim_retired(false);
     const lookup_write_guard<Tag> writing(gate_);
     loaded_object &top = at(root);
     top.open_count = 1;
@@ -1673,7 +1764,7 @@ private:
       object.nodelete = (object.dynamic.flags_1 & elf::df_1_nodelete) != 0U;
       new_tls = new_tls || object.tls_module != 0U;
       static_cast<void>(space(top.ns).load_order.try_push_back(id)); // reserved
-      ++adds_;
+      object.load_serial = ++adds_;
     }
     top.nodelete = top.nodelete || mode.nodelete;
     // Existing objects of the group also search it from now on (glibc extends their scope the same way).
@@ -1927,6 +2018,23 @@ private:
 
   /// The calling thread's block of TLS module `module`, 0 if it has none yet. The thread's TLS must be this
   /// loader's. A DTV entry counts only if the DTV is at least as new as the module id's current owner.
+  /// `calling_thread_block` for an object in the load order, from its own fields only (lock-free readers).
+  [[nodiscard]] unsigned long thread_block_of(const loaded_object &object) const noexcept {
+    const unsigned long module = object.tls_module;
+    if (module == 0U) {
+      return 0;
+    }
+    const word_type *const dtv = dtv_of(read_thread_pointer()); // the calling thread's: only it changes it
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    if (dtv == nullptr || module > dtv[-1] || dtv[0] < object.tls_assigned) {
+      return 0;
+    }
+    return dtv[module];
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+  }
+
   [[nodiscard]] unsigned long calling_thread_block(unsigned long module) const noexcept {
     if (module == 0U || module > tls_modules_.size() || tls_modules_[module - 1U] == no_object) {
       return 0;
@@ -2360,6 +2468,7 @@ private:
     tls_modules_[slot] = id;
     // The generation the open's commit moves to: DTVs from before it may still hold a previous owner's block.
     tls_assigned_[slot] = tls_generation().load(std::memory_order_acquire) + 1U;
+    object.tls_assigned = tls_assigned_[slot];
     object.tls_module = slot + 1U;
     return {};
   }
@@ -3185,6 +3294,7 @@ private:
 
   /// Unpublishes, unmaps and forgets every `closing` object, after removing it from the scopes of the rest.
   void unload_closing() noexcept {
+    reclaim_retired(false);
     const lookup_write_guard<Tag> writing(gate_);
     const auto survives = [this](object_id id) noexcept { return !at(id).closing; };
     for (std::size_t index = 0; index < objects_.size(); ++index) {
@@ -3212,7 +3322,13 @@ private:
       loaded_object &object = at(id);
       released_tls = released_tls || object.tls_module != 0U;
       release_tls_module(object);
-      drop_object(id);
+      // Out of every load order now: an iteration that starts from here on cannot report it. One under way may
+      // have, and keeps using what it copied (announced before it copied: see for_each_phdr_with).
+      if (iterating_.load(std::memory_order_seq_cst) == 0U) {
+        drop_object(id);
+      } else {
+        retire_object(id);
+      }
       ++subs_;
     }
     trim_slots();
@@ -3253,6 +3369,10 @@ private:
   reloco::vector<reloco::unique_ptr<link_namespace>> namespaces_; ///< Namespace n is namespaces_[n - 1]; null when free.
   std::uint64_t adds_ = 0;
   std::uint64_t subs_ = 0;
+  /// Iterations of `for_each_phdr` under way, which may still use what they copied of unloaded objects.
+  std::atomic<std::uint32_t> iterating_{0};
+  /// Unloaded objects kept for those iterations (chained through `next_retired`); freed by `reclaim_retired`.
+  reloco::unique_ptr<loaded_object> retired_{};
   bool collecting_ = false;    ///< `collect` is running (a finalizer may close objects).
   bool collect_again_ = false; ///< A close inside `collect` asks for another sweep.
   reloco::sso_vector<object_id, 4> tls_modules_; ///< Module id m is tls_modules_[m - 1]; `no_object` when free.

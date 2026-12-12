@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Builds the CI images (ci/Dockerfile) and pushes them to GHCR as ghcr.io/<owner>/<repo>/ci:{base,cross,tidy}.
+# Runs when ci/ changes on master, weekly (Clang 24 comes from apt.llvm.org's nightlies: this pins one for a week),
+# and on demand (to pick up new reloco-tidy checks sooner). Run it once by hand before the first CI
+# run: ci.yml pulls these images. The ISO week and reloco's current commit are build arguments, so the layer
+# cache never serves last week's packages or an old reloco.
+
+name: CI image
+
+on:
+  push:
+    branches: [master]
+    paths: [ci/Dockerfile, ci/setup-ubuntu.sh, .github/workflows/ci-image.yml]
+  schedule:
+    - cron: "17 3 * * 1" # Mondays
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [base, cross, tidy]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inputs that invalidate cached layers
+        id: inputs
+        run: |
+          echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+          echo "reloco=$(git ls-remote https://github.com/jplcz/reloco.git refs/heads/master | cut -f1)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ci
+          target: ${{ matrix.target }}
+          push: true
+          tags: ghcr.io/${{ github.repository }}/ci:${{ matrix.target }}
+          build-args: |
+            PACKAGES_EPOCH=${{ steps.inputs.outputs.week }}
+            RELOCO_COMMIT=${{ steps.inputs.outputs.reloco }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}

@@ -45,6 +45,16 @@
       }
     },
     {
+      "name": "fuzz",
+      "displayName": "Clang 24 + libFuzzer, AddressSanitizer and UndefinedBehaviorSanitizer (fuzz targets only)",
+      "inherits": "clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "JPLCZ_MICROLINKER_BUILD_FUZZERS": "ON",
+        "JPLCZ_MICROLINKER_BUILD_TESTS": "OFF"
+      }
+    },
+    {
       "name": "cross-base",
       "hidden": true,
       "inherits": "base",

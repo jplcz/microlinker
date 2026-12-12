@@ -210,6 +210,10 @@ It parses a header prefix (typically the first page) together with the file's fu
 mapped straight from the file. Size and offset arithmetic uses reloco's checked operations inside
 `RELOCO_SAFE_MATH` code.
 
+Everything read later (the dynamic section, symbol and hash tables, versions, notes, relocations) goes through an
+`image_view` that checks each access against the image's segments. All of it is fuzzed together
+(`fuzz/fuzz_elf.cpp`): see *Fuzzing* under Building.
+
 ### 8. Architectures as compile-time traits
 
 `arch_traits<arch_id>` describes each target: `e_machine`, ELF class, REL or RELA, the dynamic relocation numbers
@@ -294,9 +298,17 @@ taking the loader lock could. A first call made while the thread already holds t
 skips the gate. A binding that must record a new dependency (`reldeps`) binds again under the lock, as glibc does.
 An unresolvable lazy reference prints glibc's `symbol lookup error` line and exits with status 127.
 
+`dl_iterate_phdr` does not take the lock either, so an unwinder walking the objects for an exception thrown on a
+thread that an initializer joins does not deadlock. It copies one object's information at a time through the
+gate and calls its callback outside it, so the callback may `dlopen` and `dlclose`; it resumes after the last
+object it reported by a load serial, so objects opened meanwhile are reported if they come later in load order.
+Unloading does not unmap what an iteration under way may still be using: while one is, the unloaded objects go to
+a retired list (intrusive, so retiring cannot fail for lack of memory), and the next open or close after the last
+iteration has finished unmaps them.
+
 Not yet: a signal handler that makes a first call while its own thread is inside a lazy binding, at the moment a
-writer is waiting, deadlocks. Symbol lookup, `dl_iterate_phdr` and first TLS access still take the lock. The
-loader heap is used only under the lock.
+writer is waiting, deadlocks. Symbol lookup and first TLS access still take the lock. The loader heap is used
+only under the lock.
 
 ### 14. The libc contract
 
@@ -409,6 +421,62 @@ The target checks every library source plus `tools/header_check.cpp`, which incl
 instantiates the templates, using the repository's `.clang-tidy`. That file is the strict profile, with the header
 filter limited to this project.
 
+### Fuzzing
+
+`fuzz/fuzz_elf.cpp` is a libFuzzer target over everything the loader reads from a file:
+- the headers;
+- with the `PT_LOAD` segments laid out in a buffer, `PT_DYNAMIC`, the symbol and hash tables (every name looked
+  up), symbol versions and notes;
+- for images of the host's architecture, the relocation engine itself.
+
+It skips images with `IRELATIVE`, which would call into the file, and refuses `COPY` lookups.
+
+```sh
+cmake --preset fuzz && cmake --build build-fuzz --target jplcz_microlinker_fuzz_elf
+mkdir -p corpus && cp build-clang/tests/*.so corpus/   # seeds: any ELF files
+build-fuzz/jplcz_microlinker_fuzz_elf -max_total_time=600 -max_len=65536 corpus
+```
+
+The preset instruments the core library with libFuzzer's coverage, AddressSanitizer and
+UndefinedBehaviorSanitizer. Every other configuration builds the same target as a replay
+(`fuzz/fuzz_replay.cpp`), and ctest runs it as `Fuzz.ElfReplay` over the fixtures, the `ld.so` and 300
+deterministic mutations of each (60 in cross builds, under the emulator), so the inputs stay covered on every architecture.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `master` and every pull request:
+- the `gcc` and `clang` suites;
+- the four `cross-*` suites under qemu-user;
+- reloco-tidy (strict), with the plugin prebuilt in the image from reloco's `master` as of the image's last build;
+- five minutes of libFuzzer over the image's shared libraries. A crashing input is kept as a workflow artifact.
+
+reloco, microfmt and structo come from their GitHub `master`.
+
+The jobs run in prebuilt Ubuntu 26.04 images, so they install nothing:
+
+| Image | Contents | Jobs |
+|---|---|---|
+| `ci:base` | GCC 15, Clang 24 from apt.llvm.org (lld, the libFuzzer and sanitizer runtimes), CMake, Ninja | `gcc`, `clang`, fuzz |
+| `ci:cross` | `base` plus the Debian-style cross roots and qemu-user | `cross-*` |
+| `ci:tidy` | `base` plus the LLVM and Clang development packages, and the reloco-tidy plugin, prebuilt | tidy |
+
+`ci/Dockerfile` defines them, with `ci/setup-ubuntu.sh` installing the packages. `.github/workflows/ci-image.yml`
+builds them and pushes them to GHCR as `ghcr.io/<owner>/<repo>/ci:<image>`:
+- when `ci/` changes on `master`;
+- weekly, which also pins one Clang nightly for the week (the ISO week and reloco's commit are build arguments,
+  so the layer cache never serves stale packages or an old plugin);
+- on demand.
+
+Run it by hand once before the first CI run. To reproduce a job locally:
+
+```sh
+docker build --target cross -t microlinker-ci:cross ci/
+docker run --rm -it -v "$PWD:/src" -w /src microlinker-ci:cross \
+    sh -c 'cmake --preset cross-aarch64 && cmake --build build-cross-aarch64 && ctest --test-dir build-cross-aarch64'
+```
+
+The container runs as root, so the build directory it leaves in the tree is root's.
+
 ### Integrating into another tree
 
 `add_subdirectory()` or `FetchContent` the repository and link `jplcz_microlinker::microlinker`. Then specialize
@@ -438,6 +506,8 @@ src/os/linux/ldso/         microlinker-ld.so: entry stubs, self-relocation, star
 third_party/freebsd/       vendored FreeBSD libc string functions (loader runtime), with compat glue
 third_party/llvm-project/  vendored compiler-rt integer builtins (loader runtime)
 tests/                     GoogleTest suite (host only), fixture shared objects, freestanding link check
+fuzz/                      libFuzzer target over the parsers and the relocation engine, and its replay driver
+ci/, .github/workflows/    CI: package setup per job, and the GitHub Actions workflow
 tools/header_check.cpp     header and template coverage for the compiler and reloco-tidy
 cmake/                     dependencies, warnings, runtime, tidy and install helpers; toolchains/ for cross builds
 ```
@@ -534,6 +604,9 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   point 12).
 - First calls look symbols up without the loader lock, through `lookup_gate` (design point 13). An unresolvable
   call prints glibc's `symbol lookup error` line and exits with status 127.
+- `dl_iterate_phdr` without the loader lock either: the callback may open and close objects, and what it was
+  given stays mapped until the iteration ends. Tested with a callback that closes its own object and opens
+  another, and with an initializer that waits for a thread that iterates.
 - Tested on every built architecture with all argument registers, from an initializer, from eight threads while
   another object loads, with a binding that records a dependency, and with an undefined function that fails only
   when called.
@@ -594,14 +667,14 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 
 ### Infrastructure
 
-- The ELF and dynamic-section parsers, validating untrusted input once (design point 7).
+- The ELF and dynamic-section parsers, validating untrusted input once (design point 7), fuzzed with the
+  relocation engine (libFuzzer and sanitizers; a deterministic replay in ctest everywhere).
 - The loader lock (threads, signals, fork), the backend-fed allocator, and the freestanding runtime.
 - The debugger rendezvous, static TLS layout, logging and fatal-error handling.
 
 ## Roadmap
 
 - Lazy binding: riscv32; readers that are safe in signal handlers (design point 13).
-- Public API: `dl_iterate_phdr` without the loader lock (through lazy binding's `lookup_gate`).
 
 ### Known gaps
 
@@ -610,7 +683,6 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 - The `ld.so` does not adopt the vDSO yet; libc finds it through `AT_SYSINFO_EHDR` itself.
 - riscv32 is not built or tested: there is no glibc cross root for it. A freestanding riscv32 test setup (for
   example picolibc headers) is still to do.
-- The cross presets are run by hand; there is no hosted CI workflow yet.
 - glibc's i386 system call stubs call through the TCB's `sysinfo` word (`%gs:0x10`). The loader's own calls do
   not (raw `int $0x80`), but glibc code running on a thread whose TCB the loader allocated needs that word filled
   in by libc (the TLS tests copy it).

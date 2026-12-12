@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+#
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Every configuration the README lists, in the prebuilt Ubuntu 26.04 CI images (ci/Dockerfile, pushed by
+# ci-image.yml: GCC 15, Clang 24 from apt.llvm.org, Debian-style cross roots and qemu-user): the native suites,
+# the four cross suites under emulation, reloco-tidy (strict), and a short libFuzzer run.
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read # the CI images on GHCR
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.preset }}
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/${{ github.repository }}/ci:${{ matrix.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { preset: gcc, image: base }
+          - { preset: clang, image: base }
+          - { preset: cross-i686, image: cross }
+          - { preset: cross-arm, image: cross }
+          - { preset: cross-aarch64, image: cross }
+          - { preset: cross-riscv64, image: cross }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+      - name: Build
+        run: cmake --build build-${{ matrix.preset }}
+      - name: Test
+        run: ctest --test-dir build-${{ matrix.preset }} --output-on-failure -j "$(nproc)" --timeout 600
+
+  tidy:
+    name: reloco-tidy
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/${{ github.repository }}/ci:tidy
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run reloco-tidy
+        # The image's prebuilt plugin (RELOCO_TIDY_PLUGIN); reloco itself comes from master as in every job.
+        run: |
+          cmake --preset tidy
+          cmake --build build-tidy --target jplcz_microlinker_tidy
+
+  fuzz:
+    name: fuzz (libFuzzer, 5 minutes)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/${{ github.repository }}/ci:base
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake --preset fuzz
+          cmake --build build-fuzz --target jplcz_microlinker_fuzz_elf
+      - name: Fuzz
+        run: |
+          mkdir -p corpus artifacts
+          find /usr/lib/x86_64-linux-gnu -maxdepth 1 -name '*.so*' -type f -size -2M | head -200 \
+            | xargs -r cp -t corpus
+          build-fuzz/jplcz_microlinker_fuzz_elf -max_total_time=300 -max_len=65536 -timeout=10 \
+            -artifact_prefix=artifacts/ corpus
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: artifacts/

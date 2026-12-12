@@ -185,7 +185,9 @@ struct microlinker_rtld_ops {
 
   /**
    * Calls `callback(info, sizeof *info, data)` for each loaded object in load order until it returns non-zero, and
-   * returns that value (0 if it never does). The callback runs with the loader lock held.
+   * returns that value (0 if it never does). It does not take the loader lock, and the callback may open and
+   * close objects: one opened meanwhile is reported if it comes later in load order, one unloaded meanwhile is
+   * not reported any more, and what `info` points to stays valid until the call returns.
    */
   int (*iterate_phdr)(int (*callback)(struct microlinker_phdr_info *info, size_t size, void *data), void *data);
 

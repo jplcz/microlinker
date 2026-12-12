@@ -83,6 +83,7 @@ if(TARGET jplcz_microlinker_os_linux)
     _microlinker_fixture(undefined_strong undefined_strong.cpp .)
     _microlinker_fixture(missing_stub missing_stub.cpp stubs)
     _microlinker_fixture(needs_missing needs_missing.cpp .)
+    _microlinker_fixture(init_hook init_hook.cpp .)
     target_link_libraries(jplcz_microlinker_fixture_dep_b PRIVATE jplcz_microlinker_fixture_dep_a)
     target_link_libraries(jplcz_microlinker_fixture_top PRIVATE
         jplcz_microlinker_fixture_dep_a jplcz_microlinker_fixture_dep_b)
@@ -193,7 +194,7 @@ if(TARGET jplcz_microlinker_os_linux)
         "LINKER:-z,lazy" "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
         MICROLINKER_FIXTURE_LAZY_USER="$<TARGET_FILE:jplcz_microlinker_fixture_lazy_user>")
-    target_sources(jplcz_microlinker_tests PRIVATE test_lazy.cpp test_library_service.cpp test_image_registration.cpp test_dlinfo.cpp test_secure.cpp test_filters.cpp test_preload.cpp)
+    target_sources(jplcz_microlinker_tests PRIVATE test_lazy.cpp test_library_service.cpp test_image_registration.cpp test_dlinfo.cpp test_phdr_readers.cpp test_secure.cpp test_filters.cpp test_preload.cpp)
 
     # Filters (test_filters.cpp): filter.cpp as a standard and an auxiliary filter of filtee, and of a filtee that
     # does not exist; filter_user -> filter_std.
@@ -316,6 +317,7 @@ if(TARGET jplcz_microlinker_os_linux)
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # a raw thread stack for clone()
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
         MICROLINKER_FIXTURE_TOP="$<TARGET_FILE:jplcz_microlinker_fixture_top>"
+        MICROLINKER_FIXTURE_INIT_HOOK="$<TARGET_FILE:jplcz_microlinker_fixture_init_hook>"
         MICROLINKER_FIXTURE_DEPS_DIR="$<TARGET_FILE_DIR:jplcz_microlinker_fixture_dep_a>"
         MICROLINKER_FIXTURE_UNDEFINED_STRONG="$<TARGET_FILE:jplcz_microlinker_fixture_undefined_strong>"
         MICROLINKER_FIXTURE_NEEDS_MISSING="$<TARGET_FILE:jplcz_microlinker_fixture_needs_missing>")
@@ -453,4 +455,29 @@ if(JPLCZ_MICROLINKER_READELF)
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/check_no_exports.cmake")
 else()
     message(WARNING "microlinker: no readelf found; the export check is skipped")
+endif()
+
+# The ELF fuzz target (fuzz/fuzz_elf.cpp) replayed over the fixtures and deterministic mutations of them: a
+# regression test in every configuration. Fuzzing proper is the `fuzz` preset (JPLCZ_MICROLINKER_BUILD_FUZZERS).
+if(TARGET jplcz_microlinker_fixture_gnu)
+    add_executable(jplcz_microlinker_fuzz_elf_replay
+        "${PROJECT_SOURCE_DIR}/fuzz/fuzz_elf.cpp" "${PROJECT_SOURCE_DIR}/fuzz/fuzz_replay.cpp")
+    set_target_properties(jplcz_microlinker_fuzz_elf_replay PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_libraries(jplcz_microlinker_fuzz_elf_replay PRIVATE jplcz_microlinker jplcz_microlinker_warnings)
+    set_source_files_properties("${PROJECT_SOURCE_DIR}/fuzz/fuzz_elf.cpp" "${PROJECT_SOURCE_DIR}/fuzz/fuzz_replay.cpp"
+        PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # libFuzzer's raw input
+    set(_fuzz_seeds)
+    foreach(_seed gnu sysv top tls_lib next_top filter_std textrel init_hook)
+        list(APPEND _fuzz_seeds "$<TARGET_FILE:jplcz_microlinker_fixture_${_seed}>")
+    endforeach()
+    if(TARGET jplcz_microlinker_ldso)
+        list(APPEND _fuzz_seeds "$<TARGET_FILE:jplcz_microlinker_ldso>"
+                                "$<TARGET_FILE:jplcz_microlinker_fixture_ldso_program>")
+    endif()
+    set(_fuzz_mutations 300)
+    if(CMAKE_CROSSCOMPILING)
+        set(_fuzz_mutations 60) # under the emulator; the native configurations run the full set
+    endif()
+    add_test(NAME Fuzz.ElfReplay
+             COMMAND jplcz_microlinker_fuzz_elf_replay --mutations ${_fuzz_mutations} ${_fuzz_seeds})
 endif()
