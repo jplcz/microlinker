@@ -25,10 +25,11 @@ versioning, TLS, init/fini ordering, link-map namespaces, and the `_r_debug` deb
 > - loading a `DT_NEEDED` tree through the search paths into one global scope, with interposition, weak
 >   symbols, rollback on failure and `_r_debug` publication;
 > - `RELATIVE`/`RELR`/symbolic relocation with immediate binding;
+> - RELRO protection, the `PT_GNU_STACK` policy, and initializers / finalizers in dependency order;
 > - the loader lock (threads, signals, fork), the backend-fed allocator, and the freestanding runtime;
 > - the debugger rendezvous, static TLS layout, logging and fatal-error handling.
 >
-> Lazy binding, TLS, init/fini, namespaces and the `dl*` API are not implemented yet; see [Roadmap](#roadmap).
+> Lazy binding, TLS, namespaces and the `dl*` API are not implemented yet; see [Roadmap](#roadmap).
 
 ## Design
 
@@ -402,11 +403,12 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 
 ## Roadmap
 
-- Loader core: adopt kernel-mapped images, honour `PT_GNU_STACK`, self-relocate the loader at startup, reference
-  counting and unloading of single objects. *(Done: mapping a shared object through the backend; loading a
+- Loader core: adopt kernel-mapped images, self-relocate the loader at startup, reference counting and
+  unloading of single objects. *(Done: refusing objects whose `PT_GNU_STACK` asks for an executable stack, as
+  glibc 2.41 does by default; mapping a shared object through the backend; loading a
   `DT_NEEDED` tree breadth first through `DT_RPATH` / library path / `DT_RUNPATH` / system path with `$ORIGIN`.)*
-- RELRO: apply `protect` after relocation; implement `share` (build-ID based key, attach-or-publish after
-  relocation) for backends that offer it.
+- RELRO: implement `share` (build-ID based key, attach-or-publish after relocation) for backends that offer it;
+  until then it is applied as `protect`. *(Done: `protect`, in memory and in the loader's own image views.)*
 - Relocations: `COPY`, `IRELATIVE`, `TEXTREL`, TLS relocations, per-architecture processing beyond the common
   set. *(Done: `RELATIVE`, `RELR`, word / `GLOB_DAT` / `JUMP_SLOT` with immediate binding.)*
 - Symbol lookup: local scopes (`RTLD_LOCAL`) and namespaces (`dlmopen` model). *(Done: GNU and SysV hash tables;
@@ -417,7 +419,9 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   immediate binding.
 - TLS: static TLS for initial modules, DTV, `__tls_get_addr`, TLS descriptors, dynamic TLS for `dlopen`ed
   modules.
-- Initialization: `DT_PREINIT_ARRAY`, `DT_INIT`/`DT_INIT_ARRAY` and fini in dependency order.
+- Initialization: `DT_PREINIT_ARRAY` for the main executable. *(Done: `DT_INIT` / `DT_INIT_ARRAY` with
+  glibc's `(argc, argv, envp)`, dependencies first; `DT_FINI_ARRAY` / `DT_FINI` in reverse initialization
+  order.)*
 - Public API: `dlopen`, `dlsym`, `dlclose`, `dladdr`, `dl_iterate_phdr`, `dlmopen`.
 - libc contract: finalize `<microlinker/rtld_abi.h>`, implement `allocate_tls`/`free_tls`/`thread_exit`, and wire
   the fork hooks.

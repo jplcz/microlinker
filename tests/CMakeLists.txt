@@ -121,6 +121,26 @@ if(TARGET jplcz_microlinker_os_linux)
         MICROLINKER_FIXTURE_VER_USER="$<TARGET_FILE:jplcz_microlinker_fixture_ver_user>"
         MICROLINKER_FIXTURE_VER_NEEDS_NEW="$<TARGET_FILE:jplcz_microlinker_fixture_ver_needs_new>")
     target_sources(jplcz_microlinker_tests PRIVATE test_versions.cpp)
+
+    # Initializer order: init_top -> init_mid, init_base; init_mid -> init_base. execstack asks for an executable
+    # stack.
+    _microlinker_fixture(init_base init_base.cpp .)
+    _microlinker_fixture(init_mid init_mid.cpp .)
+    _microlinker_fixture(init_top init_top.cpp .)
+    target_link_libraries(jplcz_microlinker_fixture_init_mid PRIVATE jplcz_microlinker_fixture_init_base)
+    target_link_libraries(jplcz_microlinker_fixture_init_top PRIVATE
+        jplcz_microlinker_fixture_init_mid jplcz_microlinker_fixture_init_base)
+    foreach(initialized init_mid init_top)
+        target_link_options(jplcz_microlinker_fixture_${initialized} PRIVATE
+            "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    endforeach()
+    _microlinker_fixture(execstack execstack.cpp .)
+    target_link_options(jplcz_microlinker_fixture_execstack PRIVATE "LINKER:-z,execstack")
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_INIT_TOP="$<TARGET_FILE:jplcz_microlinker_fixture_init_top>"
+        MICROLINKER_FIXTURE_INIT_BASE="$<TARGET_FILE:jplcz_microlinker_fixture_init_base>"
+        MICROLINKER_FIXTURE_EXECSTACK="$<TARGET_FILE:jplcz_microlinker_fixture_execstack>")
+    target_sources(jplcz_microlinker_tests PRIVATE test_lifecycle.cpp)
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
         MICROLINKER_FIXTURE_TOP="$<TARGET_FILE:jplcz_microlinker_fixture_top>"
         MICROLINKER_FIXTURE_DEPS_DIR="$<TARGET_FILE_DIR:jplcz_microlinker_fixture_dep_a>"

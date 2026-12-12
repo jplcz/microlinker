@@ -37,6 +37,7 @@
 #include <microlinker/elf/image_view.hpp>
 #include <microlinker/elf/symbols.hpp>
 #include <microlinker/elf/versions.hpp>
+#include <microlinker/loader_config.hpp>
 #include <microlinker/os/backend.hpp>
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/lock.hpp>
@@ -68,11 +69,20 @@ namespace microlinker::rtld {
 /** @brief Index of a loaded object in its loader. */
 using object_id = std::uint32_t;
 
+/** @brief What initializers receive, as with glibc: `void init(int argc, char **argv, char **envp)`. Borrowed. */
+struct RELOCO_POINTER init_arguments {
+  int argc = 0;
+  char **argv = nullptr;
+  char **envp = nullptr;
+};
+
 /** @brief Run-time policy of a `loader`. The strings are borrowed for the loader's lifetime. */
 struct RELOCO_POINTER loader_options {
   reloco::string_view library_path{}; ///< Colon-separated; the `LD_LIBRARY_PATH` role (the caller reads the environment).
   reloco::string_view system_path{};  ///< Colon-separated; searched last.
   bool publish_to_debugger = true;    ///< Chain loaded objects into `_r_debug`.
+  relro_mode relro = relro_mode::MICROLINKER_DEFAULT_RELRO_MODE; ///< `share` is applied as `protect` for now.
+  init_arguments arguments{};         ///< Passed to every initializer.
 };
 
 /** @brief One loaded object. Its address is stable while it is loaded: debuggers hold pointers to `debug`. */
@@ -105,6 +115,8 @@ public:
   reloco::string path;         ///< Kept NUL-terminated by `reloco::string`, so `debug.l_name` can point into it.
   reloco::sso_vector<object_id, 4> needed; ///< Resolved `DT_NEEDED`, in order.
   bool published = false;
+  bool initialized = false;      ///< Its initializers have run; its finalizers will.
+  std::uint32_t init_sequence = 0; ///< Order in which initializers ran; finalizers run in the reverse order.
 };
 
 /** @brief Loads objects and their dependencies into one global scope. */
@@ -126,13 +138,18 @@ public:
   loader &operator=(const loader &) = delete;
   loader &operator=(loader &&) = delete;
 
+  /** @brief Runs every finalizer (reverse initialization order), then unmaps everything. */
   ~loader() {
     const loader_lock_guard<Tag> guard(lock_);
+    run_finalizers();
     unload_from(0);
   }
 
   /**
-   * @brief Loads `name` (a path, or a file name to search for) with its dependencies, and relocates them.
+   * @brief Loads `name` (a path, or a file name to search for) with its dependencies, relocates them, publishes
+   *        them to the debugger and runs their initializers, dependencies first.
+   *
+   * Initializers run with the loader lock held, which is recursive: an initializer may load further objects.
    * @return The object's id. If it was already loaded, its existing id. On failure the loader is unchanged and
    *         `last_error()` says why.
    */
@@ -145,13 +162,24 @@ public:
     }
     const std::size_t first_new = objects_.size();
     const std::size_t scope_before = scope_.size();
+    reloco::sso_vector<object_id, 8> init_order(alloc_);
     auto loaded = try_load_new(name);
+    if (loaded.has_value()) {
+      // Ordered before anything is published, so a failure here still rolls back cleanly.
+      auto ordered = try_init_order(*loaded, first_new, init_order);
+      if (!ordered.has_value()) {
+        loaded = reloco::unexpected(ordered.error());
+      }
+    }
     if (!loaded.has_value()) {
       unload_from(first_new);
       scope_.truncate(scope_before);
       return reloco::unexpected(loaded.error());
     }
     publish(first_new);
+    for (const object_id id : reloco::span<const object_id>(init_order)) {
+      run_initializers(at(id));
+    }
     return *loaded;
   }
 
@@ -252,7 +280,10 @@ private:
     reloco::result<void> stored{};
     if (ready.has_value()) {
       object->dynamic = *ready;
-      stored = try_store_path(*object, path);
+      stored = try_check_object(*object, path);
+      if (stored.has_value()) {
+        stored = try_store_path(*object, path);
+      }
     } else {
       stored = reloco::unexpected(ready.error());
     }
@@ -281,6 +312,27 @@ private:
       return reloco::unexpected(reloco::error::invalid_argument); // not a dynamic object
     }
     return elf::dynamic_info::try_parse(object.view(), object.image.dynamic.vaddr, object.image.dynamic.size);
+  }
+
+  /// Policy checks on a freshly mapped object, before it joins the loader.
+  [[nodiscard]] reloco::result<void> try_check_object(const loaded_object &object, reloco::string_view path) noexcept {
+    if ((object.image.stack_flags & elf::pf_x) != 0U) {
+      // Refused outright, as glibc 2.41 does by default: making every thread's stack executable for one library
+      // is not worth it. security_violation also stops the search from trying the next directory.
+      note(path);
+      note(": requires an executable stack");
+      return reloco::unexpected(reloco::error::security_violation);
+    }
+    const elf::image_view view = object.view();
+    // Validated now, so running them later (when failure can no longer be reported) cannot hit a bad table.
+    for (const elf::table_range &table : {object.dynamic.init_array, object.dynamic.fini_array}) {
+      if (table.size != 0U && !view.try_bytes(table.vaddr, table.size).has_value()) {
+        note(path);
+        note(": initializer or finalizer table outside the image");
+        return reloco::unexpected(reloco::error::invalid_argument);
+      }
+    }
+    return {};
   }
 
   [[nodiscard]] static reloco::result<void> try_store_path(loaded_object &object, reloco::string_view path) noexcept {
@@ -389,7 +441,16 @@ private:
     }
     // Dependencies first: they come later in breadth-first order.
     for (std::size_t index = objects_.size(); index > first_new; --index) {
-      RELOCO_RETURN_IF_ERROR(try_relocate_object(id_of(index - 1U)));
+      const object_id id = id_of(index - 1U);
+      RELOCO_RETURN_IF_ERROR(try_relocate_object(id));
+      if (options_.relro != relro_mode::off) {
+        auto protected_relro = try_protect_relro<Tag>(ctx_, at(id).image);
+        if (!protected_relro.has_value()) {
+          note("cannot protect RELRO of ");
+          note(at(id).path_view());
+          return reloco::unexpected(protected_relro.error());
+        }
+      }
     }
     return *root;
   }
@@ -546,6 +607,133 @@ private:
     debug_end();
   }
 
+  /// Whether `id` is already in `ids`.
+  [[nodiscard]] static bool contains(reloco::span<const object_id> ids, object_id id) noexcept {
+    for (const object_id candidate : ids) {
+      if (candidate == id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Initialization order of the objects this load added (ids from `first_new` on): a depth-first post-order from
+   * `root` along `DT_NEEDED`, so every object comes after its dependencies, siblings in `DT_NEEDED` order. A
+   * dependency cycle is broken where the walk first meets it, as in glibc.
+   */
+  [[nodiscard]] reloco::result<void> try_init_order(object_id root, std::size_t first_new,
+                                                    reloco::sso_vector<object_id, 8> &order) noexcept {
+    struct RELOCO_COPYABLE frame {
+      object_id id = 0;
+      std::size_t next = 0;
+    };
+    if (root < first_new) {
+      return {};
+    }
+    reloco::sso_vector<frame, 8> stack(alloc_);
+    RELOCO_RETURN_IF_ERROR(stack.try_push_back(frame{.id = root, .next = 0}));
+    while (!stack.empty()) {
+      const std::size_t top = stack.size() - 1U;
+      const frame current = stack[top];
+      const loaded_object &object = at(current.id);
+      if (current.next < object.needed.size()) {
+        stack[top].next = current.next + 1U;
+        const object_id child = object.needed[current.next];
+        bool on_stack = false;
+        for (const frame &entry : reloco::span<const frame>(stack)) {
+          on_stack = on_stack || entry.id == child;
+        }
+        if (child >= first_new && !on_stack && !contains(reloco::span<const object_id>(order), child)) {
+          RELOCO_RETURN_IF_ERROR(stack.try_push_back(frame{.id = child, .next = 0}));
+        }
+        continue;
+      }
+      RELOCO_RETURN_IF_ERROR(order.try_push_back(current.id));
+      stack.pop_back();
+    }
+    return {};
+  }
+
+  /// Address `value` read from an image as a code pointer, or 0 for the 0 / all-ones placeholders.
+  [[nodiscard]] static std::uintptr_t code_address(std::uint64_t value, std::uint64_t word_mask) noexcept {
+    if (value == 0U || value == word_mask) {
+      return 0;
+    }
+    return static_cast<std::uintptr_t>(value & UINTPTR_MAX);
+  }
+
+  /// Runs `DT_INIT`, then `DT_INIT_ARRAY` in order.
+  void run_initializers(loaded_object &object) noexcept {
+    if (object.initialized) {
+      return;
+    }
+    object.initialized = true; // before running: an initializer that loads more objects must not re-enter this one
+    object.init_sequence = ++init_counter_;
+    using init_function = void (*)(int, char **, char **);
+    const init_arguments arguments = options_.arguments;
+    const auto call = [&arguments](std::uintptr_t address) noexcept {
+      // The address comes from the relocated image: running it is what loading the object means.
+      RELOCO_BEGIN_UNSAFE_CODE
+      std::bit_cast<init_function>(address)(arguments.argc, arguments.argv, arguments.envp);
+      RELOCO_END_UNSAFE_CODE
+    };
+    if (object.dynamic.init != 0U) {
+      call(static_cast<std::uintptr_t>(object.image.runtime(object.dynamic.init) & UINTPTR_MAX));
+    }
+    for_each_table_entry(object, object.dynamic.init_array, false, call);
+  }
+
+  /// Runs every initialized object's `DT_FINI_ARRAY` (in reverse), then `DT_FINI`, latest initialized first.
+  void run_finalizers() noexcept {
+    using fini_function = void (*)();
+    const auto call = [](std::uintptr_t address) noexcept {
+      RELOCO_BEGIN_UNSAFE_CODE
+      std::bit_cast<fini_function>(address)();
+      RELOCO_END_UNSAFE_CODE
+    };
+    for (;;) {
+      // Finalizers may load objects; pick the latest initialized one each round rather than a precomputed list.
+      loaded_object *latest = nullptr;
+      for (std::size_t index = 0; index < objects_.size(); ++index) {
+        loaded_object &candidate = at(id_of(index));
+        if (candidate.initialized && (latest == nullptr || candidate.init_sequence > latest->init_sequence)) {
+          latest = &candidate;
+        }
+      }
+      if (latest == nullptr) {
+        return;
+      }
+      latest->initialized = false;
+      for_each_table_entry(*latest, latest->dynamic.fini_array, true, call);
+      if (latest->dynamic.fini != 0U) {
+        call(static_cast<std::uintptr_t>(latest->image.runtime(latest->dynamic.fini) & UINTPTR_MAX));
+      }
+    }
+  }
+
+  /// Calls `fn(address)` for each code address in the word table `table`, forwards or in reverse.
+  template <typename Fn>
+  static void for_each_table_entry(const loaded_object &object, elf::table_range table, bool reverse,
+                                   const Fn &fn) noexcept {
+    const elf::image_view view = object.view();
+    const std::uint64_t word = view.word_size();
+    const std::uint64_t word_mask = word == 8U ? ~std::uint64_t{0} : std::uint64_t{0xffffffffU};
+    const std::uint64_t count = table.size / word;
+    for (std::uint64_t step = 0; step < count; ++step) {
+      const std::uint64_t slot = reverse ? count - 1U - step : step;
+      // try_check_object validated the table, so these reads succeed; a failure just skips the entry.
+      auto value = view.try_read_word(table.vaddr + slot * word);
+      if (!value.has_value()) {
+        continue;
+      }
+      const std::uintptr_t address = code_address(*value, word_mask);
+      if (address != 0U) {
+        fn(address);
+      }
+    }
+  }
+
   /// Unpublishes, unmaps and forgets objects `first` onwards, last loaded first.
   void unload_from(std::size_t first) noexcept {
     bool any_published = false;
@@ -576,6 +764,7 @@ private:
   reloco::vector<reloco::unique_ptr<loaded_object>> objects_;
   reloco::sso_vector<object_id, 8> scope_;
   reloco::inline_string<error_capacity> error_{};
+  std::uint32_t init_counter_ = 0;
 };
 
 } // namespace microlinker::rtld

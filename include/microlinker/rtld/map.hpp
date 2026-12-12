@@ -64,6 +64,8 @@ struct mapped_image {
   elf::table_range dynamic{};   ///< `PT_DYNAMIC`.
   elf::table_range relro{};     ///< `PT_GNU_RELRO`.
   elf::program_header tls{};    ///< `PT_TLS`, `type == pt_null` if absent.
+  /// `PT_GNU_STACK` flags. Without the header the stack is taken as non-executable: every supported linker emits it.
+  std::uint32_t stack_flags = elf::pf_r | elf::pf_w;
   reloco::sso_vector<elf::segment_access, inline_load_segments> segments;
 
   /** @brief Run-time address of link-time address `vaddr`. */
@@ -229,6 +231,9 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
     case elf::pt_tls:
       image.tls = phdr;
       continue;
+    case elf::pt_gnu_stack:
+      image.stack_flags = phdr.flags;
+      continue;
     case elf::pt_phdr:
       image.phdr = phdr.vaddr;
       image.phnum = elf.program_header_count();
@@ -300,6 +305,69 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
 
   guard.commit();
   return reloco::result<mapped_image>(std::move(image));
+}
+
+/**
+ * @brief Makes `image`'s `PT_GNU_RELRO` pages read-only, in memory and in its segment list (so `image_view` refuses
+ *        writes there too). Call once the image is relocated.
+ *
+ * As in glibc, the start is rounded down and the end rounded down to whole pages: the partial page at the end is
+ * shared with ordinary data and stays writable. `try_layout` guarantees no other segment shares those pages.
+ * Nothing changes if any step fails.
+ */
+template <typename Tag>
+  requires os::os_backend<Tag>
+[[nodiscard]] reloco::result<void> try_protect_relro(
+    reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image) noexcept {
+  using traits = os::os_backend_traits<Tag>;
+  if (image.relro.size == 0U) {
+    return {};
+  }
+  const std::uint64_t page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
+  const std::uint64_t relro_end = RELOCO_TRY(reloco::checked_add(image.relro.vaddr, image.relro.size));
+  const std::uint64_t start = detail::page_down(image.relro.vaddr, page);
+  const std::uint64_t end = detail::page_down(relro_end, page);
+  if (end <= start) {
+    return {}; // less than a page: nothing can be protected without also protecting ordinary data
+  }
+
+  // The writable segment holding the region; it is split into up to three entries below.
+  std::size_t holder = image.segments.size();
+  for (std::size_t index = 0; index < image.segments.size(); ++index) {
+    const elf::segment_access &segment = image.segments[index];
+    const std::uint64_t segment_end = RELOCO_TRY(reloco::checked_add(segment.vaddr, segment.size));
+    if (segment.writable && image.relro.vaddr >= segment.vaddr && image.relro.vaddr < segment_end) {
+      holder = index;
+      break;
+    }
+  }
+  if (holder == image.segments.size()) {
+    return reloco::unexpected(reloco::error::invalid_argument); // PT_GNU_RELRO outside every writable segment
+  }
+  RELOCO_RETURN_IF_ERROR(image.segments.try_reserve(image.segments.size() + 2U));
+
+  const std::uint64_t runtime_start = image.runtime(start);
+  const std::uintptr_t base = RELOCO_TRY(reloco::try_from<std::uintptr_t>(runtime_start));
+  const std::size_t length = RELOCO_TRY(reloco::try_from<std::size_t>(end - start));
+  RELOCO_RETURN_IF_ERROR(traits::try_protect(ctx, os::address_range{.base = base, .size = length},
+                                             os::memory_protection{.read = true}));
+
+  // Capacity is reserved, so nothing below can fail.
+  const elf::segment_access segment = image.segments[holder];
+  const std::uint64_t segment_end = segment.vaddr + segment.size;
+  const std::uint64_t window_start = start > segment.vaddr ? start : segment.vaddr;
+  const std::uint64_t window_end = end < segment_end ? end : segment_end;
+  image.segments[holder] =
+      elf::segment_access{.vaddr = window_start, .size = window_end - window_start, .writable = false};
+  if (window_start > segment.vaddr) {
+    static_cast<void>(image.segments.try_push_back(
+        elf::segment_access{.vaddr = segment.vaddr, .size = window_start - segment.vaddr, .writable = true}));
+  }
+  if (window_end < segment_end) {
+    static_cast<void>(image.segments.try_push_back(
+        elf::segment_access{.vaddr = window_end, .size = segment_end - window_end, .writable = true}));
+  }
+  return {};
 }
 
 /** @brief Unmaps an image mapped by `try_map_image`. */
