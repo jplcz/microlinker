@@ -301,15 +301,17 @@ loader heap is used only under the lock.
 ### 14. The libc contract
 
 Loader and libc each own state the other needs, so they talk through a small, versioned C ABI declared in
-`<microlinker/rtld_abi.h>` (draft). libc asks for one table at startup instead of binding to many loose symbols,
-so a libc built against an older version of the table keeps working with a newer loader.
+`<microlinker/rtld_abi.h>`. libc asks for one table at startup instead of binding to many loose symbols, so a
+libc built against an older version of the table keeps working with a newer loader. Version 1 of the table is
+frozen (members are only appended), and the `ld.so`'s exports carry the symbol version `MICROLINKER_1.0`.
 
 | Direction | What | Why |
 |---|---|---|
 | libc → loader | `allocate_tls` / `free_tls` | Only the loader knows the static TLS layout, the TCB shape and the DTV; `pthread_create` cannot build a thread without it |
 | libc → loader | `thread_exit` | Free the exiting thread's dynamic TLS blocks |
 | libc → loader | `fork_prepare` / `fork_parent` / `fork_child` | Called around the `fork` system call (design point 13) |
-| libc → loader | `open` / `close` / `symbol` / `address` / `iterate_phdr` / `handle_namespace` | Behind libc's `dlopen` / `dlmopen`, `dlclose`, `dlsym` / `dlvsym`, `dladdr`, `dl_iterate_phdr` and `dlinfo(RTLD_DI_LMID)` |
+| libc → loader | `open` / `close` / `symbol` / `address` / `iterate_phdr` | Behind libc's `dlopen` / `dlmopen`, `dlclose`, `dlsym` / `dlvsym`, `dladdr` and `dl_iterate_phdr` |
+| libc → loader | `handle_namespace` / `handle_phdr` / `origin` / `search_path` | Behind `dlinfo` (`RTLD_DI_LINKMAP` needs nothing: handles are `link_map`s) |
 | libc → loader | `is_initial_namespace` | With namespaces there can be several libc instances; only the initial one owns process-wide state (`brk`, `environ`, the main thread, `atexit` at exit) |
 | libc → loader | `getauxval` / `program_name` | Startup facts the loader already parsed (the auxiliary vector, `AT_RANDOM` included) |
 | loader → libc | `rtld_fini` in the ABI register at entry | libc's `exit` calls it to run finalizers in order |
@@ -456,10 +458,13 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   kernel's `AT_SECURE` turns on secure mode.
 - The main thread's TLS (with a libc TCB area) is in place before the preinit array runs, then every
   initializer runs, and the program starts with the stack the kernel built.
-- Exports only the ABI names (version script); the core is compiled into it with `MICROLINKER_BUILDING_RTLD`.
+- Exports only the ABI names, versioned `MICROLINKER_1.0`; the core is compiled into it with
+  `MICROLINKER_BUILDING_RTLD`.
+- Passes `rtld_fini` to the entry point: libc's `exit` runs every loaded object's finalizers through it (the
+  program's included, latest initialized first, once).
 - Tested end to end with a program without libc: as the interpreter, run directly, with a preload and with
   `LD_BIND_NOW` (arguments, init order, PLT calls, static and dynamic TLS, `getauxval`, `program_name`,
-  `dlopen(NULL)`).
+  `dlopen(NULL)`, the loader found by file identity, `rtld_fini`, the `MICROLINKER_1.0` version requirement).
 
 ### Loading and unloading
 
@@ -477,6 +482,11 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   objects remember the file they came from (`can_identify_files`, Linux device and inode), and opening another
   name for it reopens the loaded object. Kernel-mapped images get their identity from their path (the `ld.so`
   takes its own from the program's `PT_INTERP`).
+- Image registration (`can_register_images`), as Haiku's runtime_loader does: every image the loader maps is
+  registered right after mapping (path, soname, reservation, bias, dynamic section, entry, machine), before
+  relocation, so faults in relocation, IFUNC resolvers or initializers are attributed to it. It is unregistered
+  before it is unmapped (unloading, a failed open's rollback, the loader's end); a refusal fails the load. Images
+  the kernel mapped are not registered again.
 - Secure mode for programs more privileged than their invoker (`loader_options::secure`, or the backend's
   `os::can_query_security`, Linux `AT_SECURE`): the library path is ignored, and only absolute `DT_RPATH` /
   `DT_RUNPATH` entries without `$` count. The system path and library services still apply.
@@ -576,7 +586,11 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   - the fork hooks, tested with a real `fork`;
   - `is_initial_namespace`, answered per object;
   - `open(NULL)` (`dlopen(NULL)`): the program, whose handle searches the global scope;
-  - `getauxval` and `program_name`, from what the `ld.so` received at startup.
+  - `getauxval` and `program_name`, from what the `ld.so` received at startup;
+  - the rest of `dlinfo`: `handle_phdr` (`RTLD_DI_PHDR`, `RTLD_DI_TLS_MODID`, `RTLD_DI_TLS_DATA`), `origin`
+    (`RTLD_DI_ORIGIN`) and `search_path` (`RTLD_DI_SERINFO` / `RTLD_DI_SERINFOSIZE`, the directories in search
+    order with glibc's `LA_SER_*` flags, as secure mode and `$ORIGIN` leave them). In C++: `describe`, `origin`,
+    `for_each_search_directory`.
 
 ### Infrastructure
 
@@ -587,10 +601,7 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 ## Roadmap
 
 - Lazy binding: riscv32; readers that are safe in signal handlers (design point 13).
-- Public API: `dlinfo` beyond `RTLD_DI_LMID` / `RTLD_DI_LINKMAP`; `dl_iterate_phdr` without the loader lock
-  (through lazy binding's `lookup_gate`).
-- libc contract: finalize `<microlinker/rtld_abi.h>` and version the `ld.so`'s exports.
-- Kernel-mapped images: register them with a backend that tracks images (`can_register_images`).
+- Public API: `dl_iterate_phdr` without the loader lock (through lazy binding's `lookup_gate`).
 
 ### Known gaps
 

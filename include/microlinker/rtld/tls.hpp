@@ -87,6 +87,15 @@ struct RELOCO_COPYABLE loader_hooks {
   unsigned long (*plt_fixup)(void *loader, unsigned long cookie, unsigned long index) noexcept = nullptr;
   /// `rtld_abi.h` `handle_namespace`: the namespace of handle `handle`, -1 if it is not one.
   long (*handle_namespace)(void *loader, unsigned long handle) noexcept = nullptr;
+  /// `rtld_abi.h` `handle_phdr`: `visit(info, data)` for handle `handle`; -1 if it is not one.
+  int (*handle_phdr)(void *loader, unsigned long handle, int (*visit)(const phdr_info &info, void *data) noexcept,
+                     void *data) noexcept = nullptr;
+  /// `rtld_abi.h` `origin`: writes the directory to `out` (truncated, NUL-terminated); its length, -1 if no handle.
+  long (*origin)(void *loader, unsigned long handle, reloco::span<char> out) noexcept = nullptr;
+  /// `rtld_abi.h` `search_path`: `visit(directory, source, data)` per directory; -1 if `handle` is not one.
+  int (*search_path)(void *loader, unsigned long handle,
+                     int (*visit)(reloco::string_view directory, unsigned source, void *data) noexcept,
+                     void *data) noexcept = nullptr;
 };
 
 /** @brief A loader's registration as the active loader: its hooks and itself, published as one pointer so a

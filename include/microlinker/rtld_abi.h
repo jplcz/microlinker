@@ -6,7 +6,7 @@
 
 /**
  * @file rtld_abi.h
- * @brief DRAFT: the C ABI between microlinker and a C library (README design point 14).
+ * @brief The C ABI between microlinker and a C library (README design point 14).
  *
  * A libc ported to microlinker calls `microlinker_rtld_interface()` once at startup and keeps the returned table.
  * Everything else it needs from the loader goes through that table, or through the names the psABI requires the
@@ -25,9 +25,15 @@
  *
  * This header is plain C so that any libc can include it; it depends only on <stddef.h> and <stdint.h>.
  *
- * Status: draft. The layout may still change until the first release. The loader implements every member;
- * `getauxval` and `program_name` answer once a loader started the process (the `ld.so` entry point), and report
- * nothing (0, "") when the loader is a library inside an already running program.
+ * Stability: version 1 is frozen. Its members, their order and their meaning do not change; later members are
+ * appended, and `MICROLINKER_RTLD_HAS` tells a libc whether the loader it runs on has them. The exported names
+ * carry the symbol version `MICROLINKER_1.0` (microlinker-ld.so); a later export gets a new version node.
+ *
+ * The loader implements every member. `getauxval` and `program_name` answer once a loader started the process
+ * (the `ld.so` entry point), and report nothing (0, "") when the loader is a library inside an already running
+ * program. At the program's entry the loader passes `rtld_fini` (in the psABI's register: `%rdx`, `%edx`, `x0`,
+ * `r0`, `a0`); libc's `exit` calls it after its own `atexit` handlers to run the loaded objects' finalizers,
+ * latest initialized first, each at most once.
  */
 
 #ifndef MICROLINKER_RTLD_ABI_H
@@ -48,6 +54,11 @@ extern "C" {
 /** Size of an error buffer that never truncates: the loader's messages are at most
  *  `MICROLINKER_RTLD_ERROR_SIZE - 1` bytes. A libc keeps one per thread for `dlerror`. */
 #define MICROLINKER_RTLD_ERROR_SIZE 257u
+
+/** `search_path` sources, with the values of glibc's `LA_SER_*` flags (`Dl_serpath::dls_flags`). */
+#define MICROLINKER_SEARCH_LIBPATH 0x02u /* LA_SER_LIBPATH: LD_LIBRARY_PATH */
+#define MICROLINKER_SEARCH_RUNPATH 0x04u /* LA_SER_RUNPATH: the object's DT_RPATH or DT_RUNPATH */
+#define MICROLINKER_SEARCH_DEFAULT 0x40u /* LA_SER_DEFAULT: the system directories */
 
 /** True when the loader's table `ops` is long enough to contain `member`. */
 #define MICROLINKER_RTLD_HAS(ops, member)                                                                              \
@@ -178,7 +189,8 @@ struct microlinker_rtld_ops {
    */
   int (*iterate_phdr)(int (*callback)(struct microlinker_phdr_info *info, size_t size, void *data), void *data);
 
-  /** The namespace of `handle` (`dlinfo(RTLD_DI_LMID)`), or -1 if it is not a handle. */
+  /** The namespace of `handle` (`dlinfo(RTLD_DI_LMID)`), or -1 if it is not a handle. The other `dlinfo`
+   *  requests are at the end of the table. */
   long (*handle_namespace)(void *handle);
 
   /* --- Process facts ------------------------------------------------------------------------------------- */
@@ -199,6 +211,32 @@ struct microlinker_rtld_ops {
 
   /** The program's name as the loader resolved it (`AT_EXECFN` or `argv[0]`), NUL-terminated. AS-safe. */
   const char *(*program_name)(void);
+
+  /* --- dlinfo -------------------------------------------------------------------------------------------- */
+
+  /**
+   * Calls `callback(info, sizeof *info, data)` once for `handle`, filled as `iterate_phdr` fills it, and returns its
+   * value; -1 if `handle` is not a handle. Behind `dlinfo` `RTLD_DI_PHDR`, `RTLD_DI_TLS_MODID` and
+   * `RTLD_DI_TLS_DATA` (`tls_data` is the calling thread's block, NULL until the thread first touches it).
+   */
+  int (*handle_phdr)(void *handle, int (*callback)(struct microlinker_phdr_info *info, size_t size, void *data),
+                     void *data);
+
+  /**
+   * Writes the directory `$ORIGIN` stands for in `handle`'s search paths (`dlinfo` `RTLD_DI_ORIGIN`) to `buffer`,
+   * NUL-terminated and truncated to `size` bytes, and returns its length without the terminator; -1 if `handle`
+   * is not a handle. It is the directory of the path the object was loaded by, relative if that path was.
+   */
+  long (*origin)(void *handle, char *buffer, size_t size);
+
+  /**
+   * Calls `callback(directory, source, data)` for each directory searched, in order, for a dependency of `handle`
+   * named without a `/` (`dlinfo` `RTLD_DI_SERINFO` / `RTLD_DI_SERINFOSIZE`, which libc builds with two walks):
+   * `$ORIGIN` expanded, entries secure mode rules out left out. `source` is a `MICROLINKER_SEARCH_*` value;
+   * `directory` is NUL-terminated and lives for the call. Returns 0, the first non-zero (positive) value of
+   * `callback`, or -1 if `handle` is not a handle. The callback runs with the loader lock held.
+   */
+  int (*search_path)(void *handle, int (*callback)(const char *directory, unsigned source, void *data), void *data);
 };
 
 /**

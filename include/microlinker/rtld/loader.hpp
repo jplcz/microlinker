@@ -237,6 +237,22 @@ private:
     library_handle handle{};
   };
 
+  /// Placeholder handle when the kernel does not track images.
+  struct RELOCO_COPYABLE no_image_handle {};
+  template <typename T, bool = os::can_register_images<T>> struct image_handle_of {
+    using type = no_image_handle;
+  };
+  template <typename T> struct image_handle_of<T, true> {
+    using type = typename os::os_backend_traits<T>::image_handle_type;
+  };
+  using image_handle = typename image_handle_of<Tag>::type;
+
+  /// An object registered with the kernel (`can_register_images`), and the kernel's handle on it.
+  struct RELOCO_COPYABLE registered_record {
+    object_id object = no_object;
+    image_handle handle{};
+  };
+
 public:
   using context_type = typename traits::context_type;
 
@@ -246,7 +262,7 @@ public:
 
   loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
          loader_options options) noexcept
-      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), gate_(ctx), objects_(alloc), provided_(alloc),
+      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), gate_(ctx), objects_(alloc), provided_(alloc), registered_(alloc),
         base_space_(alloc), namespaces_(alloc), tls_modules_(alloc), tls_assigned_(alloc) {
     if constexpr (os::can_query_cpu_features<Tag>) {
       cpu_ = traits::query_cpu_features(reloco::value_ref<const context_type>(*ctx_));
@@ -354,6 +370,16 @@ public:
       ++loaded;
     });
     return loaded;
+  }
+
+  /**
+   * @brief Runs the finalizers of every initialized object, latest initialized first, the program's included: the
+   *        program's exit (the `rtld_fini` the `ld.so` hands to the entry point, as glibc's `_dl_fini`). Objects
+   *        stay loaded; each object's finalizers run at most once, so a second call does nothing.
+   */
+  void run_exit_finalizers() noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    run_finalizers(false);
   }
 
   /** @brief How the program starts (`try_load_program`, `try_adopt_program`). Its strings are borrowed for the call. */
@@ -693,6 +719,69 @@ private:
 
 public:
 
+  /** @brief What `dl_iterate_phdr` reports of object `id` (`dlinfo` `RTLD_DI_PHDR`, `RTLD_DI_TLS_MODID`). */
+  [[nodiscard]] phdr_info describe(object_id id) const & noexcept RELOCO_LIFETIMEBOUND {
+    return info_of(at(id), false);
+  }
+  phdr_info describe(object_id id) const && = delete;
+
+  /** @brief The directory `$ORIGIN` stands for in object `id`'s search paths (`dlinfo` `RTLD_DI_ORIGIN`). */
+  [[nodiscard]] reloco::string_view origin(object_id id) const & noexcept RELOCO_LIFETIMEBOUND {
+    return directory_of(at(id).path_view());
+  }
+  reloco::string_view origin(object_id id) const && = delete;
+
+  /** @brief Where a directory of `for_each_search_directory` comes from. */
+  enum class search_source : std::uint8_t {
+    rpath,        ///< The object's `DT_RPATH` (only without `DT_RUNPATH`).
+    library_path, ///< `loader_options::library_path` (`LD_LIBRARY_PATH`; not in secure mode).
+    runpath,      ///< The object's `DT_RUNPATH`.
+    system,       ///< `loader_options::system_path`.
+  };
+
+  /**
+   * @brief Calls `fn(directory, source)` for each directory searched, in order, for a dependency of object `id`
+   *        named without a `/` (`dlinfo` `RTLD_DI_SERINFO`): `$ORIGIN` expanded, entries secure mode or an
+   *        unsupported token rule out left out, an empty entry as `.`. `directory` is NUL-terminated and lives
+   *        for the call. Stops at the first non-zero result of `fn` and returns it, else 0.
+   */
+  template <typename Fn> int for_each_search_directory(object_id id, const Fn &fn) const noexcept {
+    const loaded_object &from = at(id);
+    const elf::image_view view = from.view();
+    const reloco::string_view origin_dir = directory_of(from.path_view());
+    const auto rpath = from.dynamic.try_rpath(view);
+    const auto runpath = from.dynamic.try_runpath(view);
+    const reloco::array<reloco::string_view, 4> lists = {
+        rpath.has_value() && !runpath.has_value() ? *rpath : reloco::string_view(),
+        secure_ ? reloco::string_view() : options_.library_path,
+        runpath.has_value() ? *runpath : reloco::string_view(),
+        options_.system_path,
+    };
+    constexpr reloco::array<search_source, 4> sources = {search_source::rpath, search_source::library_path,
+                                                         search_source::runpath, search_source::system};
+    path_buffer directory{};
+    for (std::size_t index = 0; index < lists.size(); ++index) {
+      const bool own_paths = index == 0U || index == 2U; // as try_search: the object's DT_RPATH / DT_RUNPATH
+      reloco::string_view list = lists[index];
+      reloco::string_view entry{};
+      bool more = !list.empty();
+      while (next_path_entry(list, entry, more)) {
+        if ((secure_ && own_paths && !trusted_entry(entry)) ||
+            !try_build_candidate(entry, origin_dir, "", directory).has_value()) {
+          continue;
+        }
+        if (directory.size() > 1U) {
+          directory.truncate(directory.size() - 1U); // the '/' try_build_candidate puts before a name
+        }
+        const int result = fn(directory.view(), sources[index]);
+        if (result != 0) {
+          return result;
+        }
+      }
+    }
+    return 0;
+  }
+
   /** @brief Ids of namespace `ns`'s global scope, in lookup order. Valid until the next open or close. */
   [[nodiscard]] reloco::span<const object_id> scope(namespace_id ns = base_namespace) const & noexcept
       RELOCO_LIFETIMEBOUND {
@@ -701,18 +790,25 @@ public:
   reloco::span<const object_id> scope(namespace_id ns = base_namespace) const && = delete;
 
 private:
+  /// What `dl_iterate_phdr` reports of `object`; `thread_blocks` adds the calling thread's TLS block (only for
+  /// threads whose TLS this loader set up).
+  [[nodiscard]] phdr_info info_of(const loaded_object &object RELOCO_LIFETIMEBOUND,
+                                  bool thread_blocks) const & noexcept RELOCO_LIFETIMEBOUND {
+    const bool mapped = object.image.phdr != 0U;
+    return phdr_info{.load_bias = object.image.load_bias,
+                     .name = object.path_view(),
+                     .phdr = mapped ? object.image.runtime(object.image.phdr) : 0UL,
+                     .phnum = mapped ? object.image.phnum : 0U,
+                     .adds = adds_,
+                     .subs = subs_,
+                     .tls_module = object.tls_module,
+                     .tls_data = thread_blocks ? calling_thread_block(object.tls_module) : 0UL};
+  }
+  phdr_info info_of(const loaded_object &object, bool thread_blocks) const && = delete;
+
   template <typename Fn> int for_each_phdr_in(namespace_id ns, const Fn &fn, bool thread_blocks) noexcept {
     for (std::size_t index = 0; namespace_live(ns) && index < space(ns).load_order.size(); ++index) {
-      const loaded_object &object = at(space(ns).load_order[index]);
-      const bool mapped = object.image.phdr != 0U;
-      const phdr_info info{.load_bias = object.image.load_bias,
-                           .name = object.path_view(),
-                           .phdr = mapped ? object.image.runtime(object.image.phdr) : 0UL,
-                           .phnum = mapped ? object.image.phnum : 0U,
-                           .adds = adds_,
-                           .subs = subs_,
-                           .tls_module = object.tls_module,
-                           .tls_data = thread_blocks ? calling_thread_block(object.tls_module) : 0UL};
+      const phdr_info info = info_of(at(space(ns).load_order[index]), thread_blocks);
       const int result = fn(info);
       if (result != 0) {
         return result;
@@ -926,6 +1022,58 @@ private:
     }
   }
 
+  /**
+   * Registers the image of `object` (about to become object `id`) with the kernel (`can_register_images`), as
+   * Haiku's runtime_loader does: right after mapping, before relocation, so that a fault in relocation, an IFUNC
+   * resolver or an initializer is already attributed to the image. Images the kernel mapped are its own already.
+   * A refusal fails the load.
+   */
+  [[nodiscard]] reloco::result<void> try_register_image(const loaded_object &object, object_id id) noexcept {
+    if constexpr (os::can_register_images<Tag>) {
+      if (object.image.adopted) {
+        return {};
+      }
+      RELOCO_RETURN_IF_ERROR(registered_.try_reserve(registered_.size() + 1U)); // so recording cannot fail
+      const mapped_image &image = object.image;
+      auto soname = object.dynamic.try_soname(object.view());
+      const os::image_info info{
+          .path = object.path_view(),
+          .soname = soname.has_value() ? *soname : reloco::string_view(),
+          .mapping = image.reservation,
+          .load_bias = image.load_bias,
+          .dynamic = image.dynamic.size != 0U ? image.runtime(image.dynamic.vaddr) : 0UL,
+          .entry = image.entry != 0U ? image.runtime(image.entry) : 0UL,
+          .machine = arch::arch_traits<arch::host_arch>::machine,
+      };
+      auto handle = traits::try_register_image(ctx_, info);
+      if (!handle.has_value()) {
+        note(object.path_view());
+        note(": the kernel refused to register the image");
+        return reloco::unexpected(handle.error());
+      }
+      RELOCO_RETURN_IF_ERROR(registered_.try_push_back(registered_record{.object = id, .handle = *handle}));
+    } else {
+      static_cast<void>(object);
+      static_cast<void>(id);
+    }
+    return {};
+  }
+
+  /// Unregisters the image of `id` from the kernel, if it was registered. Call before `id` is unmapped.
+  void unregister_image(object_id id) noexcept {
+    if constexpr (os::can_register_images<Tag>) {
+      for (std::size_t index = 0; index < registered_.size(); ++index) {
+        if (registered_[index].object == id) {
+          traits::unregister_image(ctx_, registered_[index].handle);
+          static_cast<void>(registered_.try_erase_at(index)); // in range: cannot fail
+          return;
+        }
+      }
+    } else {
+      static_cast<void>(id);
+    }
+  }
+
   /// Gives the library service back its handle on `id`, if `id` came from it. Call when `id` is unmapped.
   void release_provided(object_id id) noexcept {
     if constexpr (os::can_provide_libraries<Tag>) {
@@ -943,6 +1091,7 @@ private:
 
   /// Unmaps `id`, gives back its service handle and frees its slot (`trim_slots` afterwards).
   void drop_object(object_id id) noexcept {
+    unregister_image(id); // while the image is still mapped, as the kernel last saw it
     unmap_image<Tag>(ctx_, at(id).image);
     release_provided(id);
     objects_[id].reset();
@@ -1031,6 +1180,9 @@ private:
       }
     } else {
       stored = reloco::unexpected(ready.error());
+    }
+    if (stored.has_value()) {
+      stored = try_register_image(*object, id_of(slot)); // the last step that can fail
     }
     if (!stored.has_value()) {
       unmap_image<Tag>(ctx_, object->image);
@@ -2792,6 +2944,47 @@ private:
     auto id = ld.find_handle(handle);
     return id.has_value() ? static_cast<long>(ld.at(*id).ns) : -1L;
   }
+  static int hook_handle_phdr(void *self, unsigned long handle, int (*visit)(const phdr_info &, void *) noexcept,
+                              void *data) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    auto id = ld.find_handle(handle);
+    if (!id.has_value()) {
+      return -1;
+    }
+    return visit(ld.info_of(ld.at(*id), true), data);
+  }
+  static long hook_origin(void *self, unsigned long handle, reloco::span<char> out) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    auto id = ld.find_handle(handle);
+    if (!id.has_value()) {
+      return -1L;
+    }
+    const reloco::string_view text = ld.origin(*id);
+    if (!out.empty()) {
+      const std::size_t length = text.size() < out.size() - 1U ? text.size() : out.size() - 1U;
+      for (std::size_t index = 0; index < length; ++index) {
+        out[index] = text[index];
+      }
+      out[length] = '\0';
+    }
+    const auto length = reloco::try_from<long>(text.size()); // a path never comes near LONG_MAX
+    return length.has_value() ? *length : -1L;
+  }
+  static int hook_search_path(void *self, unsigned long handle,
+                              int (*visit)(reloco::string_view directory, unsigned source, void *data) noexcept,
+                              void *data) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    auto id = ld.find_handle(handle);
+    if (!id.has_value()) {
+      return -1;
+    }
+    return ld.for_each_search_directory(*id, [visit, data](reloco::string_view directory, search_source source) noexcept {
+      return visit(directory, static_cast<unsigned>(source), data);
+    });
+  }
   static int hook_iterate_phdr(void *self, int (*visit)(const phdr_info &, void *) noexcept, void *data) noexcept {
     return self_of(self).for_each_phdr_with(
         [visit, data](const phdr_info &info) noexcept { return visit(info, data); }, true);
@@ -2813,6 +3006,9 @@ private:
       .address_namespace = &hook_address_namespace,
       .plt_fixup = &hook_plt_fixup,
       .handle_namespace = &hook_handle_namespace,
+      .handle_phdr = &hook_handle_phdr,
+      .origin = &hook_origin,
+      .search_path = &hook_search_path,
   };
 
   /// Takes namespace `ns`'s closing objects out of its debugger list, as one change.
@@ -3050,6 +3246,7 @@ private:
   reloco::vector<reloco::unique_ptr<loaded_object>> objects_;
   /// The objects the library service provided, with its handles on them (`os::can_provide_libraries`).
   reloco::vector<provided_record> provided_;
+  reloco::vector<registered_record> registered_; ///< Images registered with the kernel, by object.
   reloco::inline_string<error_capacity> error_{};
   std::uint32_t init_counter_ = 0;
   link_namespace base_space_;                                 ///< The base namespace.

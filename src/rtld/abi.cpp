@@ -182,6 +182,58 @@ int iterate_phdr(phdr_callback callback, void *data) noexcept {
   return loader->hooks->iterate_phdr(loader->loader, &visit_object, &state);
 }
 
+int handle_phdr(void *handle, phdr_callback callback, void *data) noexcept {
+  const active_loader *const loader = active();
+  if (loader == nullptr || callback == nullptr) {
+    return -1;
+  }
+  visit_state state{.callback = callback, .data = data};
+  return loader->hooks->handle_phdr(loader->loader, std::bit_cast<unsigned long>(handle), &visit_object, &state);
+}
+
+long object_origin(void *handle, char *buffer, std::size_t size) noexcept {
+  const active_loader *const loader = active();
+  if (loader == nullptr) {
+    return -1L;
+  }
+  const reloco::span<char> out = buffer == nullptr ? reloco::span<char>() : reloco::span<char>(buffer, size);
+  return loader->hooks->origin(loader->loader, std::bit_cast<unsigned long>(handle), out);
+}
+
+using search_callback = int (*)(const char *, unsigned, void *);
+
+struct search_state {
+  search_callback callback;
+  void *data;
+};
+
+int visit_directory(reloco::string_view directory, unsigned source, void *state) noexcept {
+  const auto *const visit = static_cast<const search_state *>(state);
+  // The loader's sources (loader::search_source): DT_RPATH, the library path, DT_RUNPATH, the system path.
+  unsigned flag = MICROLINKER_SEARCH_DEFAULT;
+  switch (source) {
+  case 0U:
+  case 2U:
+    flag = MICROLINKER_SEARCH_RUNPATH; // glibc reports DT_RPATH and DT_RUNPATH alike
+    break;
+  case 1U:
+    flag = MICROLINKER_SEARCH_LIBPATH;
+    break;
+  default:
+    break;
+  }
+  return visit->callback(directory.data(), flag, visit->data); // NUL-terminated (the loader's path buffer)
+}
+
+int search_path(void *handle, search_callback callback, void *data) noexcept {
+  const active_loader *const loader = active();
+  if (loader == nullptr || callback == nullptr) {
+    return -1;
+  }
+  search_state state{.callback = callback, .data = data};
+  return loader->hooks->search_path(loader->loader, std::bit_cast<unsigned long>(handle), &visit_directory, &state);
+}
+
 long handle_namespace(void *handle) noexcept {
   const active_loader *const loader = active();
   return loader == nullptr ? -1L : loader->hooks->handle_namespace(loader->loader, std::bit_cast<unsigned long>(handle));
@@ -243,6 +295,9 @@ constexpr microlinker_rtld_ops interface_table{
     .is_initial_namespace = &is_initial_namespace,
     .getauxval = &get_auxval,
     .program_name = &program_name,
+    .handle_phdr = &handle_phdr,
+    .origin = &object_origin,
+    .search_path = &search_path,
 };
 
 } // namespace

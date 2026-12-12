@@ -30,15 +30,16 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <new>
 
-// The entry stubs: the initial stack pointer and a slot for the program's stack pointer to
-// microlinker_ldso_start, then on to the entry point it returns, with the stack pointer it stored (the kernel's,
-// or past the loader's own argv[0] when run directly). The register the psABI names for a termination function
-// gets 0.
+// The entry stubs: the initial stack pointer and a two-word slot to microlinker_ldso_start, which returns the
+// entry point and fills the slot with the program's stack pointer (the kernel's, or past the loader's own argv[0]
+// when run directly) and `rtld_fini`. Then on to the entry point, with that stack pointer and `rtld_fini` in the
+// register the psABI names for it, for libc's `exit` to call.
 #if defined(__x86_64__)
 __asm__(".text\n"
         ".globl _start\n"
@@ -51,8 +52,8 @@ __asm__(".text\n"
         "  subq $16, %rsp\n"
         "  movq %rsp, %rsi\n"
         "  call microlinker_ldso_start\n"
+        "  movq 8(%rsp), %rdx\n"
         "  movq (%rsp), %rsp\n"
-        "  xorl %edx, %edx\n"
         "  jmp *%rax\n"
         ".size _start, . - _start\n");
 #elif defined(__i386__)
@@ -69,8 +70,8 @@ __asm__(".text\n"
         "  movl %eax, 4(%esp)\n"
         "  movl %esi, (%esp)\n"
         "  call microlinker_ldso_start\n"
+        "  movl 12(%esp), %edx\n"
         "  movl 8(%esp), %esp\n"
-        "  xorl %edx, %edx\n"
         "  jmp *%eax\n"
         ".size _start, . - _start\n");
 #elif defined(__aarch64__)
@@ -85,10 +86,10 @@ __asm__(".text\n"
         "  sub sp, sp, #16\n"
         "  mov x1, sp\n"
         "  bl microlinker_ldso_start\n"
-        "  ldr x1, [sp]\n"
+        "  ldp x1, x2, [sp]\n"
         "  mov sp, x1\n"
         "  mov x16, x0\n"
-        "  mov x0, #0\n"
+        "  mov x0, x2\n"
         "  br x16\n"
         ".size _start, . - _start\n");
 #elif defined(__arm__)
@@ -106,16 +107,19 @@ __asm__(".text\n"
         "  mov r1, sp\n"
         "  bl microlinker_ldso_start\n"
         "  ldr r1, [sp]\n"
+        "  ldr r2, [sp, #4]\n"
         "  mov sp, r1\n"
         "  mov ip, r0\n"
-        "  mov r0, #0\n"
+        "  mov r0, r2\n"
         "  bx ip\n"
         ".size _start, . - _start\n");
 #elif defined(__riscv)
 #if __riscv_xlen == 64
 #define MICROLINKER_LOAD_WORD "ld"
+#define MICROLINKER_SECOND_WORD "8"
 #else
 #define MICROLINKER_LOAD_WORD "lw"
+#define MICROLINKER_SECOND_WORD "4"
 #endif
 __asm__(".text\n"
         ".globl _start\n"
@@ -127,13 +131,14 @@ __asm__(".text\n"
         "  addi sp, sp, -16\n"
         "  mv a1, sp\n"
         "  call microlinker_ldso_start\n"
+        "  mv t0, a0\n"
+        "  " MICROLINKER_LOAD_WORD " a0, " MICROLINKER_SECOND_WORD "(sp)\n"
         "  " MICROLINKER_LOAD_WORD " t1, 0(sp)\n"
         "  mv sp, t1\n"
-        "  mv t0, a0\n"
-        "  li a0, 0\n"
         "  jr t0\n"
         ".size _start, . - _start\n");
 #undef MICROLINKER_LOAD_WORD
+#undef MICROLINKER_SECOND_WORD
 #else
 #error "microlinker ld.so: unsupported architecture"
 #endif
@@ -225,18 +230,29 @@ reloco::string_view environment(char **envp, reloco::string_view name) noexcept 
   traits::terminate(reloco::value_ref(context), 127);
 }
 
+/// The loader `rtld_fini` finalizes; set just before the program starts.
+constinit std::atomic<loader_type *> g_exit_loader{nullptr};
+
 /// Everything the loader keeps for the life of the process, in memory from the backend.
 struct process_state {
   traits::context_type context;
   heap_type *heap = nullptr;
   reloco::allocator_ref heap_ref{}; ///< reloco's default allocator (`install_default_allocator`)
   loader_type *loader = nullptr;
-  reloco::array<rtld::builtin_symbol, 3> builtins{};
+  reloco::array<rtld::builtin_symbol, 4> builtins{};
 };
 
 } // namespace
 
-extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_start(unsigned long *sp, unsigned long **program_sp) noexcept {
+// `rtld_fini`: libc's `exit` calls it after its own `atexit` handlers, to run the loaded objects' finalizers.
+extern "C" __attribute__((visibility("hidden"))) void microlinker_ldso_fini() noexcept {
+  loader_type *const ld = g_exit_loader.load(std::memory_order_acquire);
+  if (ld != nullptr) {
+    ld->run_exit_finalizers();
+  }
+}
+
+extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_start(unsigned long *sp, unsigned long *start_out) noexcept {
   const unsigned long base = microlinker::ldso::self_relocate();
 
   // The initial stack.
@@ -313,6 +329,10 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   state->builtins[builtin_count++] =
       rtld::builtin_symbol{"___tls_get_addr", std::bit_cast<unsigned long>(&microlinker_i386_tls_get_addr)};
 #endif
+#if defined(__arm__)
+  state->builtins[builtin_count++] =
+      rtld::builtin_symbol{"__aeabi_read_tp", std::bit_cast<unsigned long>(&microlinker_aeabi_read_tp)};
+#endif
   state->builtins[builtin_count++] =
       rtld::builtin_symbol{"microlinker_rtld_interface", std::bit_cast<unsigned long>(&microlinker_rtld_interface)};
   const rtld::loader_options options{
@@ -374,7 +394,9 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
     }
   }
   rtld::set_startup_state(reloco::span<const unsigned long>(vector), c_string(argv[0]));
-  *program_sp = sp;
+  start_out[0] = std::bit_cast<unsigned long>(sp); // the program's stack pointer
+  start_out[1] = std::bit_cast<unsigned long>(&microlinker_ldso_fini); // its rtld_fini
+  g_exit_loader.store(&ld, std::memory_order_release);
   return entry;
 }
 

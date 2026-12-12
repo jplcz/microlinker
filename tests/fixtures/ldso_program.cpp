@@ -23,28 +23,31 @@ int ldso_dep_bump();
 extern const unsigned char __ehdr_start[] __attribute__((visibility("hidden")));
 void _start();
 
-[[noreturn]] void ldso_program_main(unsigned long *sp);
+[[noreturn]] void ldso_program_main(unsigned long *sp, void (*rtld_fini)());
 
 } // extern "C"
 
-// The entry: the stack pointer as the loader left it (argc, argv, envp, auxv) to ldso_program_main.
+// The entry: the stack pointer as the loader left it (argc, argv, envp, auxv) and rtld_fini (in the psABI's
+// register) to ldso_program_main.
 #if defined(__x86_64__)
 __asm__(".text\n.globl _start\n.type _start,@function\n_start:\n"
-        "  xorl %ebp, %ebp\n  movq %rsp, %rdi\n  andq $-16, %rsp\n  call ldso_program_main\n  hlt\n");
+        "  xorl %ebp, %ebp\n  movq %rdx, %rsi\n  movq %rsp, %rdi\n  andq $-16, %rsp\n  call ldso_program_main\n"
+        "  hlt\n");
 #elif defined(__i386__)
 __asm__(".text\n.globl _start\n.type _start,@function\n_start:\n"
-        "  xorl %ebp, %ebp\n  movl %esp, %eax\n  andl $-16, %esp\n  subl $12, %esp\n  pushl %eax\n"
+        "  xorl %ebp, %ebp\n  movl %esp, %eax\n  andl $-16, %esp\n  subl $8, %esp\n  pushl %edx\n  pushl %eax\n"
         "  call ldso_program_main\n  hlt\n");
 #elif defined(__aarch64__)
 __asm__(".text\n.globl _start\n.type _start,%function\n_start:\n"
-        "  mov x29, #0\n  mov x30, #0\n  mov x0, sp\n  bl ldso_program_main\n  brk #0\n");
+        "  mov x29, #0\n  mov x30, #0\n  mov x1, x0\n  mov x0, sp\n  bl ldso_program_main\n  brk #0\n");
 #elif defined(__arm__)
 __asm__(".text\n.arm\n.globl _start\n.type _start,%function\n_start:\n"
-        "  mov fp, #0\n  mov lr, #0\n  mov r0, sp\n  bic sp, sp, #7\n  bl ldso_program_main\n  udf #0\n");
+        "  mov fp, #0\n  mov lr, #0\n  mov r1, r0\n  mov r0, sp\n  bic sp, sp, #7\n  bl ldso_program_main\n"
+        "  udf #0\n");
 #elif defined(__riscv)
 __asm__(".text\n.globl _start\n.type _start,@function\n_start:\n"
         "  .option push\n  .option norelax\n  lla gp, __global_pointer$\n  .option pop\n"
-        "  mv a0, sp\n  andi sp, sp, -16\n  call ldso_program_main\n  ebreak\n");
+        "  mv a1, a0\n  mv a0, sp\n  andi sp, sp, -16\n  call ldso_program_main\n  ebreak\n");
 #else
 #error "ldso_program: unsupported architecture"
 #endif
@@ -129,6 +132,7 @@ void program_preinit() { ldso_note('p'); }
 __attribute__((section(".preinit_array"), used)) void (*const preinit_entry)() = &program_preinit;
 
 __attribute__((constructor)) void program_init() { ldso_note('i'); }
+__attribute__((destructor)) void program_fini() { ldso_note('P'); }
 
 __thread int program_tls = 7;
 
@@ -138,7 +142,7 @@ constexpr unsigned long at_entry = 9;
 
 } // namespace
 
-extern "C" [[noreturn]] void ldso_program_main(unsigned long *sp) {
+extern "C" [[noreturn]] void ldso_program_main(unsigned long *sp, void (*rtld_fini)()) {
   const auto argc = static_cast<long>(sp[0]);
   char **const argv = reinterpret_cast<char **>(sp + 1);
   char **const envp = argv + argc + 1;
@@ -213,6 +217,15 @@ extern "C" [[noreturn]] void ldso_program_main(unsigned long *sp) {
           reinterpret_cast<void *>(&microlinker_rtld_interface) ||
       ops->close(loader, error, sizeof error) != 0) {
     exit_with(11);
+  }
+  // 12: rtld_fini runs the finalizers, latest initialized first (the program's, then the dependency's), once.
+  if (rtld_fini == nullptr) {
+    exit_with(12);
+  }
+  rtld_fini();
+  rtld_fini();
+  if (!same(ldso_order(), "pdiPD")) {
+    exit_with(12);
   }
   exit_with(0);
 }

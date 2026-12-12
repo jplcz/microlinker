@@ -2,10 +2,14 @@
  *
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * What microlinker-ld.so exports: the MICROLINKER_RTLD_ABI symbols and the psABI's TLS entry points, nothing else (inline functions of the C++
- * standard headers would otherwise leak out with default visibility). CMake fills in the architecture's extra
- * names (i386: ___tls_get_addr). */
-{
+ * What microlinker-ld.so exports: the MICROLINKER_RTLD_ABI symbols and the psABI's TLS entry points, nothing
+ * else (inline functions of the C++ standard headers would otherwise leak out with default visibility). CMake
+ * fills in the architecture's extra names (i386: ___tls_get_addr).
+ *
+ * Versioned: programs and libc linked against the loader record MICROLINKER_1.0, and the loader checks it like
+ * any other version requirement. Version 1.0 is frozen: a new export goes into a new node (MICROLINKER_1.1, which
+ * inherits MICROLINKER_1.0); nothing is removed or changed in an existing one. */
+MICROLINKER_1.0 {
   global:
     microlinker_rtld_interface;
     microlinker_tls_get_addr;

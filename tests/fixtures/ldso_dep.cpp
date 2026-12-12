@@ -25,6 +25,7 @@ void ldso_note(char what) {
 const char *ldso_order() { return order_log; }
 
 __attribute__((constructor)) static void dep_init() { ldso_note('d'); }
+__attribute__((destructor)) static void dep_fini() { ldso_note('D'); }
 
 __thread int dep_counter = 5;
 

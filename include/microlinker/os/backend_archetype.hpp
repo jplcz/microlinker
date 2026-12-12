@@ -44,7 +44,8 @@ template <> struct os_backend_traits<archetype_backend_tag> {
     std::uint64_t bits = 0;
   };
 
-  struct image_handle_type {
+  /// The kernel's handle on one registered image (only with `can_register_images`); copied freely.
+  struct RELOCO_COPYABLE image_handle_type {
     std::uint64_t id = 0;
   };
 
