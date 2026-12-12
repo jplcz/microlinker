@@ -23,7 +23,8 @@
  *
  * This header is plain C so that any libc can include it; it depends only on <stddef.h> and <stdint.h>.
  *
- * Status: draft. The layout may still change until the first release. The loader does not implement it yet.
+ * Status: draft. The layout may still change until the first release. The loader implements the thread and fork
+ * members and `is_initial_namespace`; `getauxval` and `program_name` are not offered yet (`size` ends before them).
  */
 
 #ifndef MICROLINKER_RTLD_ABI_H

@@ -74,6 +74,7 @@ add_library(jplcz_microlinker STATIC
     src/elf/image_view.cpp
     src/elf/symbols.cpp
     src/elf/versions.cpp
+    src/rtld/abi.cpp
     src/rtld/debug.cpp
     src/rtld/panic.cpp
     src/rtld/search.cpp

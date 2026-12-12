@@ -166,10 +166,24 @@ public:
     const loader_lock_guard<Tag> guard(lock_);
     run_finalizers();
     unload_from(0);
-    void *expected = this;
-    if (tls_slow_path_context().compare_exchange_strong(expected, nullptr)) {
-      tls_slow_path_hook().store(nullptr, std::memory_order_release);
+    const active_loader *expected = &registration_;
+    static_cast<void>(active_loader_slot().compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel));
+  }
+
+  /**
+   * @brief Makes this the process's active loader: the one behind `__tls_get_addr`, the TLS descriptors and the
+   *        libc interface (`rtld_abi.h`). A dynamic loader activates itself at startup, before libc runs.
+   *
+   * Allocating thread TLS activates the loader too. It stays active until destroyed.
+   * @return Success if this loader is (now) active, `error::already_exists` if another one is.
+   */
+  [[nodiscard]] reloco::result<void> try_activate() noexcept {
+    const active_loader *expected = nullptr;
+    if (active_loader_slot().compare_exchange_strong(expected, &registration_, std::memory_order_acq_rel) ||
+        expected == &registration_) {
+      return {};
     }
+    return reloco::unexpected(reloco::error::already_exists);
   }
 
   /**
@@ -241,17 +255,34 @@ public:
    * pointer in the second, and `tcb_size` is at least two words. Variant I (Arm, AArch64, RISC-V): the TCB sits
    * just below the thread pointer (below the DTV word on RISC-V). The first allocation freezes the static TLS
    * area: objects loaded later get dynamically allocated blocks, and one that requires static TLS is refused.
+   *
+   * `copy_from`, if not 0, is an existing thread pointer whose libc TCB bytes are copied into the new TCB; the
+   * words the loader owns (the self and DTV pointers) are set for the new thread afterwards.
+   *
+   * Allocating activates the loader (`try_activate`), as `__tls_get_addr` must reach it.
+   * @return The thread pointer, or `error::already_exists` if another loader is active, `error::invalid_argument`
+   *         for a bad alignment, or the allocator's error.
    */
-  [[nodiscard]] reloco::result<unsigned long> try_allocate_thread_tls(std::size_t tcb_size,
-                                                                       std::size_t tcb_align) noexcept {
+  [[nodiscard]] reloco::result<unsigned long> try_allocate_thread_tls(std::size_t tcb_size, std::size_t tcb_align,
+                                                                       unsigned long copy_from = 0) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
-    return try_allocate_thread_tls_locked(tcb_size, tcb_align);
+    return try_allocate_thread_tls_locked(tcb_size, tcb_align, copy_from);
   }
 
   /** @brief Frees TLS from `try_allocate_thread_tls`; `thread_pointer` must no longer be in use. */
   void free_thread_tls(unsigned long thread_pointer) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     free_thread_tls_locked(thread_pointer);
+  }
+
+  /**
+   * @brief Frees the dynamically allocated TLS blocks (objects loaded after threads existed) of the thread
+   *        `thread_pointer`, which is exiting; its static blocks and TCB stay until `free_thread_tls`. A later TLS
+   *        access from that thread would allocate fresh blocks.
+   */
+  void release_dynamic_tls(unsigned long thread_pointer) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    release_dynamic_tls_locked(thread_pointer);
   }
 
   [[nodiscard]] std::size_t object_count() noexcept {
@@ -924,16 +955,13 @@ private:
     RELOCO_END_UNSAFE_CODE
   }
 
-  [[nodiscard]] reloco::result<unsigned long> try_allocate_thread_tls_locked(std::size_t tcb_size,
-                                                                              std::size_t tcb_align) noexcept {
+  [[nodiscard]] reloco::result<unsigned long> try_allocate_thread_tls_locked(std::size_t tcb_size, std::size_t tcb_align,
+                                                                              unsigned long copy_from) noexcept {
     if (tcb_align == 0U || (tcb_align & (tcb_align - 1U)) != 0U) {
       return reloco::unexpected(reloco::error::invalid_argument);
     }
-    if (!tls_frozen_) {
-      tls_frozen_ = true;
-      tls_slow_path_context().store(this, std::memory_order_release);
-      tls_slow_path_hook().store(&tls_slow_path_entry, std::memory_order_release);
-    }
+    RELOCO_RETURN_IF_ERROR(try_activate());
+    tls_frozen_ = true;
     const std::size_t capacity = tls_layout_.extent();
     std::size_t align = tls_max_align_ > tcb_align ? tls_max_align_ : tcb_align;
     align = align > word_size ? align : word_size;
@@ -959,6 +987,9 @@ private:
     }
     RELOCO_END_UNSAFE_BUFFER_USAGE
     const unsigned long tp = RELOCO_TRY(try_align_up(base + below, align));
+    if (copy_from != 0U) {
+      copy_libc_tcb(copy_from, tp, tcb_size);
+    }
 
     RELOCO_BEGIN_UNSAFE_CODE
     RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
@@ -984,7 +1015,25 @@ private:
     return tp;
   }
 
-  void free_thread_tls_locked(unsigned long tp) noexcept {
+  /// Copies the libc part of thread `from`'s TCB (`tcb_size` bytes, minus the words the loader owns) to `to`.
+  static void copy_libc_tcb(unsigned long from, unsigned long to, std::size_t tcb_size) noexcept {
+    constexpr bool variant_2 = host_traits::tls == arch::tls_variant::variant_2;
+    // Variant II: [tp: self, DTV, libc...]. Variant I: [libc TCB][DTV word on RISC-V][tp].
+    const std::size_t skip = variant_2 ? 2U * word_size : 0U;
+    const unsigned long start = variant_2 ? 0UL : 0UL - static_cast<unsigned long>(tcb_size + dtv_bytes_below);
+    // Both TCBs are live allocations of at least `tcb_size` bytes at these offsets from their thread pointers.
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const auto *const source = std::bit_cast<const std::byte *>(from + start);
+    auto *const target = std::bit_cast<std::byte *>(to + start);
+    for (std::size_t index = skip; index < tcb_size; ++index) {
+      target[index] = source[index];
+    }
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+  }
+
+  void release_dynamic_tls_locked(unsigned long tp) noexcept {
     word_type *const dtv = dtv_of(tp);
     RELOCO_BEGIN_UNSAFE_CODE
     RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
@@ -992,9 +1041,20 @@ private:
     for (std::size_t module = 1; module <= slots && module <= tls_modules_.size(); ++module) {
       const loaded_object &object = at(tls_modules_[module - 1U]);
       if (!object.tls_static && dtv[module] != 0U) {
-        alloc_.deallocate(std::bit_cast<void *>(dtv[module]), static_cast<std::size_t>(object.image.tls.memsz));
+        const std::size_t size = static_cast<std::size_t>(object.image.tls.memsz);
+        alloc_.deallocate(std::bit_cast<void *>(dtv[module]), size == 0U ? 1U : size);
+        dtv[module] = 0;
       }
     }
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+  }
+
+  void free_thread_tls_locked(unsigned long tp) noexcept {
+    release_dynamic_tls_locked(tp);
+    word_type *const dtv = dtv_of(tp);
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
     alloc_.deallocate(std::bit_cast<void *>(dtv[-3]), dtv[-2]);
     RELOCO_END_UNSAFE_BUFFER_USAGE
     RELOCO_END_UNSAFE_CODE
@@ -1036,13 +1096,42 @@ private:
     RELOCO_END_UNSAFE_CODE
   }
 
-  static void *tls_slow_path_entry(void *context, unsigned long tp, unsigned long module,
-                                   unsigned long offset) noexcept {
-    // Installed with `this` as the context by try_allocate_thread_tls_locked, removed by the destructor.
+  // The active-loader hooks (tls.hpp). `self` is the `loader` registration_ names: it is active, so alive.
+  [[nodiscard]] static loader &self_of(void *self) noexcept {
     RELOCO_BEGIN_UNSAFE_CODE
-    return static_cast<loader *>(context)->tls_slow(tp, module, offset);
+    return *static_cast<loader *>(self);
     RELOCO_END_UNSAFE_CODE
   }
+
+  static void *hook_tls_slow(void *self, unsigned long tp, unsigned long module, unsigned long offset) noexcept {
+    return self_of(self).tls_slow(tp, module, offset);
+  }
+  static unsigned long hook_allocate_tls(void *self, unsigned long copy_from, std::size_t tcb_size,
+                                         std::size_t tcb_align) noexcept {
+    auto tp = self_of(self).try_allocate_thread_tls(tcb_size, tcb_align, copy_from);
+    return tp.has_value() ? *tp : 0UL;
+  }
+  static void hook_free_tls(void *self, unsigned long tp) noexcept { self_of(self).free_thread_tls(tp); }
+  static void hook_thread_exit(void *self, unsigned long tp) noexcept { self_of(self).release_dynamic_tls(tp); }
+  static void hook_fork_prepare(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
+    self_of(self).lock_.fork_prepare();
+  }
+  static void hook_fork_parent(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
+    self_of(self).lock_.fork_parent();
+  }
+  static void hook_fork_child(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
+    self_of(self).lock_.fork_child();
+  }
+
+  static constexpr loader_hooks hooks_{
+      .tls_slow = &hook_tls_slow,
+      .allocate_tls = &hook_allocate_tls,
+      .free_tls = &hook_free_tls,
+      .thread_exit = &hook_thread_exit,
+      .fork_prepare = &hook_fork_prepare,
+      .fork_parent = &hook_fork_parent,
+      .fork_child = &hook_fork_child,
+  };
 
   /// Unpublishes, unmaps and forgets objects `first` onwards, last loaded first.
   void unload_from(std::size_t first) noexcept {
@@ -1079,6 +1168,7 @@ private:
   tls::static_tls_layout<arch::host_arch> tls_layout_{};
   std::size_t tls_max_align_ = 1;
   bool tls_frozen_ = false; ///< Thread TLS exists: the static area can no longer grow.
+  active_loader registration_{.hooks = &hooks_, .loader = this}; ///< Published by try_activate.
 };
 
 } // namespace microlinker::rtld

@@ -19,12 +19,16 @@
  *     dtv[m]   block of module m (1-based), or 0 if not allocated yet
  *
  * `__tls_get_addr` (`microlinker_tls_get_addr` here) answers from the DTV when it is current and the block exists,
- * and otherwise calls the slow path the active loader installed, which updates the DTV under the loader lock. A
- * process has one active loader: the one that installed the slow path.
+ * and otherwise calls the *active loader*'s slow path, which updates the DTV under the loader lock.
+ *
+ * A process has at most one active loader (`active_loader_slot`): the one behind `__tls_get_addr`, the TLS
+ * descriptors and the libc interface of `rtld_abi.h`, all of which are plain functions with no loader argument.
  */
 
 #include <microlinker/arch/host.hpp>
 #include <microlinker/config.hpp>
+
+#include <reloco/lifetime.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -41,19 +45,40 @@ struct tls_index {
 /** @brief DTV words before `dtv[0]`. */
 inline constexpr std::size_t dtv_header_words = 3;
 
-/** @brief Called by `__tls_get_addr` when the DTV cannot answer; returns the address of `offset` in `module`. */
-using tls_slow_path = void *(*)(void *context, unsigned long thread_pointer, unsigned long module,
-                                unsigned long offset) noexcept;
+/**
+ * @brief The active loader's entry points. Each takes the loader as its first argument; thread pointers and
+ *        addresses are native words.
+ */
+struct RELOCO_COPYABLE loader_hooks {
+  /// `__tls_get_addr`'s slow path: the address of `offset` in `module`'s block for thread `tp`.
+  void *(*tls_slow)(void *loader, unsigned long tp, unsigned long module, unsigned long offset) noexcept = nullptr;
+  /// `rtld_abi.h` `allocate_tls`: a new thread pointer, 0 on failure.
+  unsigned long (*allocate_tls)(void *loader, unsigned long copy_from, std::size_t tcb_size,
+                                std::size_t tcb_align) noexcept = nullptr;
+  /// `rtld_abi.h` `free_tls`.
+  void (*free_tls)(void *loader, unsigned long tp) noexcept = nullptr;
+  /// `rtld_abi.h` `thread_exit`, for the calling thread `tp`.
+  void (*thread_exit)(void *loader, unsigned long tp) noexcept = nullptr;
+  /// `rtld_abi.h` `fork_prepare` / `fork_parent` / `fork_child`.
+  void (*fork_prepare)(void *loader) noexcept = nullptr;
+  void (*fork_parent)(void *loader) noexcept = nullptr;
+  void (*fork_child)(void *loader) noexcept = nullptr;
+};
+
+/** @brief A loader's registration as the active loader: its hooks and itself, published as one pointer so a
+ *         reader never pairs one loader's hooks with another loader. */
+struct RELOCO_POINTER active_loader {
+  const loader_hooks *hooks = nullptr;
+  void *loader = nullptr;
+};
 
 /** @brief The process's TLS generation, bumped whenever a TLS module is added. A DTV is current when its
  *         `dtv[0]` equals it. */
 [[nodiscard]] std::atomic<unsigned long> &tls_generation() noexcept;
 
-/** @brief The slow path `__tls_get_addr` calls, installed by the active loader. */
-[[nodiscard]] std::atomic<tls_slow_path> &tls_slow_path_hook() noexcept;
-
-/** @brief The context passed to the slow path. */
-[[nodiscard]] std::atomic<void *> &tls_slow_path_context() noexcept;
+/** @brief The active loader's registration, or null. A loader claims it with a compare-and-exchange from null
+ *         (`loader::try_activate`) and releases it the same way when destroyed. */
+[[nodiscard]] std::atomic<const active_loader *> &active_loader_slot() noexcept;
 
 /** @brief The calling thread's thread pointer. */
 [[nodiscard]] inline unsigned long read_thread_pointer() noexcept {

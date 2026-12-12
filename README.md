@@ -431,8 +431,12 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   glibc's `(argc, argv, envp)`, dependencies first; `DT_FINI_ARRAY` / `DT_FINI` in reverse initialization
   order.)*
 - Public API: `dlopen`, `dlsym`, `dlclose`, `dladdr`, `dl_iterate_phdr`, `dlmopen`.
-- libc contract: finalize `<microlinker/rtld_abi.h>`, implement `allocate_tls`/`free_tls`/`thread_exit`, and wire
-  the fork hooks.
+- libc contract: finalize `<microlinker/rtld_abi.h>`; `getauxval` and `program_name` (they need the startup state
+  the loader does not keep yet, so the table's `size` ends before them); setting up the main thread's TLS at
+  startup. *(Done: `microlinker_rtld_interface` serves `allocate_tls` (with `copy_from`), `free_tls`,
+  `thread_exit` (frees the exiting thread's dynamic blocks), the fork hooks and `is_initial_namespace`, all
+  through the one active loader (`loader::try_activate`). Tested as a libc would use them, including a real
+  `fork`.)*
 - Loader image: the per-architecture entry stub and a version script exporting only the ABI names. *(Done: the
   freestanding runtime.)*
 

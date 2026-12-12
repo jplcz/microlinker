@@ -19,14 +19,9 @@ std::atomic<unsigned long> &tls_generation() noexcept {
   return generation;
 }
 
-std::atomic<tls_slow_path> &tls_slow_path_hook() noexcept {
-  static std::atomic<tls_slow_path> hook{nullptr};
-  return hook;
-}
-
-std::atomic<void *> &tls_slow_path_context() noexcept {
-  static std::atomic<void *> context{nullptr};
-  return context;
+std::atomic<const active_loader *> &active_loader_slot() noexcept {
+  static std::atomic<const active_loader *> slot{nullptr};
+  return slot;
 }
 
 } // namespace microlinker::rtld
@@ -48,9 +43,10 @@ unsigned long tls_address(unsigned long tp, unsigned long module, unsigned long 
       dtv[module] != 0U) {
     return dtv[module] + offset;
   }
-  const microlinker::rtld::tls_slow_path slow = microlinker::rtld::tls_slow_path_hook().load(std::memory_order_acquire);
-  void *const context = microlinker::rtld::tls_slow_path_context().load(std::memory_order_acquire);
-  return std::bit_cast<unsigned long>(slow(context, tp, module, offset));
+  // A thread with TLS exists, so a loader is active: it allocated that TLS and stays active while threads run.
+  const microlinker::rtld::active_loader *const active =
+      microlinker::rtld::active_loader_slot().load(std::memory_order_acquire);
+  return std::bit_cast<unsigned long>(active->hooks->tls_slow(active->loader, tp, module, offset));
 }
 
 } // namespace
