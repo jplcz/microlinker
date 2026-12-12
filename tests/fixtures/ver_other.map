@@ -1,0 +1,4 @@
+OTHER_1 {
+  global: ver_func;
+  local: *;
+};

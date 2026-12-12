@@ -36,6 +36,7 @@
 #include <microlinker/elf/elf_file.hpp>
 #include <microlinker/elf/image_view.hpp>
 #include <microlinker/elf/symbols.hpp>
+#include <microlinker/elf/versions.hpp>
 #include <microlinker/os/backend.hpp>
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/lock.hpp>
@@ -154,10 +155,17 @@ public:
     return *loaded;
   }
 
-  /** @brief Run-time address of the first definition of `symbol` in the global scope. */
+  /** @brief Run-time address of the first default-version definition of `symbol` in the global scope (`dlsym`). */
   [[nodiscard]] reloco::result<std::uint64_t> try_lookup(reloco::string_view symbol RELOCO_COPIES) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
-    return try_lookup_scope(symbol);
+    return try_lookup_scope(symbol, elf::version_request{});
+  }
+
+  /** @brief Run-time address of the first definition of `symbol` in version `version` (`dlvsym`). */
+  [[nodiscard]] reloco::result<std::uint64_t> try_lookup(reloco::string_view symbol RELOCO_COPIES,
+                                                         reloco::string_view version RELOCO_COPIES) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    return try_lookup_scope(symbol, elf::version_request{.name = version, .hash = elf::sysv_hash(version)});
   }
 
   [[nodiscard]] std::size_t object_count() noexcept {
@@ -374,6 +382,9 @@ private:
       }
     }
     for (std::size_t index = first_new; index < objects_.size(); ++index) {
+      RELOCO_RETURN_IF_ERROR(try_check_versions(at(id_of(index))));
+    }
+    for (std::size_t index = first_new; index < objects_.size(); ++index) {
       RELOCO_RETURN_IF_ERROR(scope_.try_push_back(id_of(index)));
     }
     // Dependencies first: they come later in breadth-first order.
@@ -383,10 +394,41 @@ private:
     return *root;
   }
 
+  /// Every non-weak `DT_VERNEED` version of `object` must be defined by the dependency it names.
+  [[nodiscard]] reloco::result<void> try_check_versions(const loaded_object &object) noexcept {
+    auto check = [this, &object](const elf::version_requirement &requirement) noexcept -> reloco::result<bool> {
+      const loaded_object *provider = nullptr;
+      for (const object_id id : reloco::span<const object_id>(object.needed)) {
+        if (matches(at(id), requirement.file)) {
+          provider = &at(id);
+          break;
+        }
+      }
+      if (provider == nullptr) {
+        return true; // not among the dependencies: nothing to check against (glibc does the same)
+      }
+      auto defined = elf::try_find_version_definition(provider->view(), provider->dynamic, requirement.name,
+                                                      requirement.hash);
+      if (defined.has_value() || (requirement.flags & elf::ver_flg_weak) != 0U) {
+        return true;
+      }
+      if (defined.error() == reloco::error::not_found) {
+        note(requirement.file);
+        note(": version ");
+        note(requirement.name);
+        note(" not found (required by ");
+        note(object.path_view());
+        note(")");
+      }
+      return reloco::unexpected(defined.error());
+    };
+    return elf::try_for_each_version_requirement(object.view(), object.dynamic, check);
+  }
+
   [[nodiscard]] reloco::result<void> try_relocate_object(object_id id) noexcept {
     const loaded_object &object = at(id);
-    auto resolve = [this, id](std::uint32_t, const elf::symbol &sym) noexcept -> reloco::result<std::uint64_t> {
-      return try_resolve(id, sym);
+    auto resolve = [this, id](std::uint32_t index, const elf::symbol &sym) noexcept -> reloco::result<std::uint64_t> {
+      return try_resolve(id, index, sym);
     };
     auto applied = try_relocate<arch::host_arch>(object.view(), object.dynamic, object.image.load_bias, resolve);
     if (!applied.has_value()) {
@@ -399,11 +441,12 @@ private:
     return {};
   }
 
-  /// First definition of `name` in the global scope, as the object that defines it and the symbol.
-  [[nodiscard]] reloco::result<std::uint64_t> try_lookup_scope(reloco::string_view name) noexcept {
+  /// Run-time address of the first definition of `name` in `version` in the global scope.
+  [[nodiscard]] reloco::result<std::uint64_t> try_lookup_scope(reloco::string_view name,
+                                                               const elf::version_request &version) noexcept {
     for (const object_id id : reloco::span<const object_id>(scope_)) {
       const loaded_object &object = at(id);
-      auto match = elf::try_find_symbol(object.view(), object.dynamic, name);
+      auto match = elf::try_find_symbol(object.view(), object.dynamic, name, version);
       if (!match.has_value()) {
         if (match.error() == reloco::error::not_found) {
           continue;
@@ -419,8 +462,44 @@ private:
     return reloco::unexpected(reloco::error::not_found);
   }
 
-  /// Binds a reference from `requester` to `sym` (README: global scope with interposition).
-  [[nodiscard]] reloco::result<std::uint64_t> try_resolve(object_id requester, const elf::symbol &sym) noexcept {
+  /**
+   * The version reference `index` of `from` asks for: the `DT_VERNEED` entry its `DT_VERSYM` index names, or, for
+   * a symbol the object defines itself, its own `DT_VERDEF` entry. Unversioned if neither exists.
+   */
+  [[nodiscard]] static reloco::result<elf::version_request> try_requested_version(const loaded_object &from,
+                                                                                  std::uint32_t index) noexcept {
+    const elf::image_view view = from.view();
+    auto raw = elf::try_version_index(view, from.dynamic, index);
+    if (!raw.has_value()) {
+      if (raw.error() == reloco::error::not_found) {
+        return elf::version_request{}; // the object has no version table
+      }
+      return reloco::unexpected(raw.error());
+    }
+    const auto version_index = static_cast<std::uint16_t>(*raw & elf::versym_index_mask);
+    if (version_index <= elf::ver_ndx_global) {
+      return elf::version_request{};
+    }
+    auto needed = elf::try_find_version_requirement(view, from.dynamic, version_index);
+    if (needed.has_value()) {
+      return elf::version_request{.name = needed->name, .hash = needed->hash, .hidden = needed->hidden};
+    }
+    if (needed.error() != reloco::error::not_found) {
+      return reloco::unexpected(needed.error());
+    }
+    auto defined = elf::try_find_version_definition(view, from.dynamic, version_index);
+    if (defined.has_value()) {
+      return elf::version_request{.name = defined->name, .hash = defined->hash, .hidden = false};
+    }
+    if (defined.error() != reloco::error::not_found) {
+      return reloco::unexpected(defined.error());
+    }
+    return elf::version_request{};
+  }
+
+  /// Binds reference `index` of `requester`, to `sym` (README: global scope with interposition).
+  [[nodiscard]] reloco::result<std::uint64_t> try_resolve(object_id requester, std::uint32_t index,
+                                                          const elf::symbol &sym) noexcept {
     const loaded_object &from = at(requester);
     const std::uint8_t visibility = sym.other & 3U; // STV_DEFAULT = 0
     const bool symbolic = (from.dynamic.flags & elf::df_symbolic) != 0U;
@@ -428,7 +507,8 @@ private:
       return from.image.runtime(sym.value);
     }
     const reloco::string_view name = RELOCO_TRY(elf::try_symbol_name(from.view(), from.dynamic, sym));
-    auto found = try_lookup_scope(name);
+    const elf::version_request version = RELOCO_TRY(try_requested_version(from, index));
+    auto found = try_lookup_scope(name, version);
     if (found.has_value() || found.error() != reloco::error::not_found) {
       return found;
     }
@@ -437,6 +517,10 @@ private:
     }
     note("undefined symbol ");
     note(name);
+    if (!version.name.empty()) {
+      note(version.hidden ? "@" : "@@");
+      note(version.name);
+    }
     note(" (referenced by ");
     note(from.path_view());
     note(")");

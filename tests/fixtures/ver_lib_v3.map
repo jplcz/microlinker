@@ -1,0 +1,10 @@
+VER_1 {
+  global: ver_only_v1; ver_func;
+  local: *;
+};
+VER_2 {
+  global: ver_func;
+} VER_1;
+VER_3 {
+  global: ver_new;
+} VER_2;

@@ -80,13 +80,28 @@ struct RELOCO_COPYABLE symbol_match {
                                                                   const symbol &sym RELOCO_COPIES) noexcept;
 
 /**
- * @brief Finds the definition of `name` exported by the image.
+ * @brief The version a symbol reference asks for (GNU symbol versioning, see `versions.hpp`).
+ *
+ * An empty `name` is an unversioned reference: it accepts an unversioned, base or default (`@@`) definition, never a
+ * hidden (`@`) one. A named request accepts the definition of exactly that version, or a definition in an object
+ * that has no version table at all; unless the request or the definition is hidden, it also accepts a definition
+ * whose version index names no version.
+ */
+struct RELOCO_POINTER version_request {
+  reloco::string_view name{};
+  std::uint32_t hash = 0; ///< SysV ELF hash of `name`, as `DT_VERDEF`/`DT_VERNEED` store it.
+  bool hidden = false;
+};
+
+/**
+ * @brief Finds the definition of `name` exported by the image, in the version `version` asks for.
  *
  * Only defined, non-local symbols match. `error::not_found` if there is none, `error::unsupported_operation` if
  * the image has no hash table, other errors if the table is malformed.
  */
 [[nodiscard]] reloco::result<symbol_match> try_find_symbol(const image_view &image RELOCO_COPIES,
                                                            const dynamic_info &dynamic RELOCO_COPIES,
-                                                           reloco::string_view name RELOCO_COPIES) noexcept;
+                                                           reloco::string_view name RELOCO_COPIES,
+                                                           version_request version RELOCO_COPIES = {}) noexcept;
 
 } // namespace microlinker::elf

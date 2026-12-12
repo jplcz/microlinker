@@ -14,6 +14,7 @@
 #include <microlinker/elf/elf_file.hpp>
 #include <microlinker/elf/image_view.hpp>
 #include <microlinker/elf/symbols.hpp>
+#include <microlinker/elf/versions.hpp>
 #include <microlinker/loader_config.hpp>
 #include <microlinker/log.hpp>
 #include <microlinker/os/backend.hpp>

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include <microlinker/elf/symbols.hpp>
+#include <microlinker/elf/versions.hpp>
 
 #include <reloco/convert.hpp>
 #include <reloco/int_ops.hpp>
@@ -15,14 +16,46 @@ namespace {
 
 [[nodiscard]] std::uint32_t char_code(char c) noexcept { return std::uint32_t{static_cast<unsigned char>(c)}; }
 
-/// A defined, exported symbol named `name`?
+/// Does definition `index` (with `DT_VERSYM` entry `raw`) satisfy `version`? glibc's `check_match` rules.
+[[nodiscard]] reloco::result<bool> try_version_matches(const image_view &image, const dynamic_info &dynamic,
+                                                       std::uint16_t raw, const version_request &version) noexcept {
+  const auto index = static_cast<std::uint16_t>(raw & versym_index_mask);
+  const bool hidden = (raw & versym_hidden) != 0U;
+  if (version.name.empty()) {
+    return index <= ver_ndx_global || !hidden; // unversioned reference: base or default version only
+  }
+  auto definition = try_find_version_definition(image, dynamic, index);
+  if (definition.has_value()) {
+    if (definition->hash == version.hash && definition->name == version.name) {
+      return true;
+    }
+    return false; // a different named version
+  }
+  if (definition.error() != reloco::error::not_found) {
+    return reloco::unexpected(definition.error());
+  }
+  return !version.hidden && !hidden; // the index names no version: as good as unversioned
+}
+
+/// A defined, exported symbol named `name`, in the version `version` asks for?
 [[nodiscard]] reloco::result<bool> try_matches(const image_view &image, const dynamic_info &dynamic,
-                                               const symbol &sym, reloco::string_view name) noexcept {
+                                               std::uint32_t index, const symbol &sym, reloco::string_view name,
+                                               const version_request &version) noexcept {
   if (!sym.defined() || sym.binding() == stb_local) {
     return false;
   }
   const reloco::string_view candidate = RELOCO_TRY(try_symbol_name(image, dynamic, sym));
-  return candidate == name;
+  if (candidate != name) {
+    return false;
+  }
+  auto raw = try_version_index(image, dynamic, index);
+  if (!raw.has_value()) {
+    if (raw.error() == reloco::error::not_found) {
+      return true; // the object has no version table: any reference accepts its definitions
+    }
+    return reloco::unexpected(raw.error());
+  }
+  return try_version_matches(image, dynamic, *raw, version);
 }
 
 /// Address `base + index * scale`, checked.
@@ -42,7 +75,8 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_element(std::ui
 // Hash arithmetic below is modular by definition (bucket = hash % nbuckets, bloom bit selection), so these
 // functions are not RELOCO_SAFE_MATH; every table address is still computed with checked operations.
 [[nodiscard]] reloco::result<symbol_match> try_find_gnu(const image_view &image, const dynamic_info &dynamic,
-                                                        reloco::string_view name) noexcept {
+                                                        reloco::string_view name,
+                                                        const version_request &version) noexcept {
   const std::uint64_t table = dynamic.gnu_hash;
   const std::uint32_t nbuckets = RELOCO_TRY(try_u32(image, table, 0));
   const std::uint32_t symoffset = RELOCO_TRY(try_u32(image, table, 1));
@@ -78,7 +112,7 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_element(std::ui
     const std::uint32_t chain_hash = RELOCO_TRY(try_u32(image, chains, index - symoffset));
     if ((chain_hash | 1U) == (hash | 1U)) {
       const symbol sym = RELOCO_TRY(try_read_symbol(image, dynamic, index));
-      if (RELOCO_TRY(try_matches(image, dynamic, sym, name))) {
+      if (RELOCO_TRY(try_matches(image, dynamic, index, sym, name, version))) {
         return symbol_match{.index = index, .sym = sym};
       }
     }
@@ -90,7 +124,8 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_element(std::ui
 }
 
 [[nodiscard]] reloco::result<symbol_match> try_find_sysv(const image_view &image, const dynamic_info &dynamic,
-                                                         reloco::string_view name) noexcept {
+                                                         reloco::string_view name,
+                                                         const version_request &version) noexcept {
   const std::uint64_t table = dynamic.hash;
   const std::uint32_t nbucket = RELOCO_TRY(try_u32(image, table, 0));
   const std::uint32_t nchain = RELOCO_TRY(try_u32(image, table, 1));
@@ -106,7 +141,7 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uint64_t> try_element(std::ui
       return reloco::unexpected(reloco::error::invalid_argument);
     }
     const symbol sym = RELOCO_TRY(try_read_symbol(image, dynamic, index));
-    if (RELOCO_TRY(try_matches(image, dynamic, sym, name))) {
+    if (RELOCO_TRY(try_matches(image, dynamic, index, sym, name, version))) {
       return symbol_match{.index = index, .sym = sym};
     }
     index = RELOCO_TRY(try_u32(image, chains, index));
@@ -166,12 +201,12 @@ reloco::result<reloco::string_view> try_symbol_name(const image_view &image, con
 }
 
 reloco::result<symbol_match> try_find_symbol(const image_view &image, const dynamic_info &dynamic,
-                                             reloco::string_view name) noexcept {
+                                             reloco::string_view name, version_request version) noexcept {
   if (dynamic.gnu_hash != 0U) {
-    return try_find_gnu(image, dynamic, name);
+    return try_find_gnu(image, dynamic, name, version);
   }
   if (dynamic.hash != 0U) {
-    return try_find_sysv(image, dynamic, name);
+    return try_find_sysv(image, dynamic, name, version);
   }
   return reloco::unexpected(reloco::error::unsupported_operation);
 }

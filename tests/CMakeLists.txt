@@ -61,15 +61,20 @@ if(TARGET jplcz_microlinker_os_linux)
     #   top -> dep_b, dep_a (dep_b -> dep_a): a diamond, found through DT_RUNPATH $ORIGIN/deps
     #   undefined_strong: references a symbol nobody defines
     #   needs_missing -> dep_a, missing_stub, where missing_stub sits in a directory no search path names
+    # Optional fourth argument: the library's base name, when it differs from `name` (a link-time stand-in).
     function(_microlinker_fixture name source output_dir)
         set(target jplcz_microlinker_fixture_${name})
+        set(base ${name})
+        if(ARGC GREATER 3)
+            set(base ${ARGV3})
+        endif()
         add_library(${target} SHARED fixtures/${source})
         set_target_properties(${target} PROPERTIES
-            OUTPUT_NAME "microlinker_${name}" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${output_dir}"
+            OUTPUT_NAME "microlinker_${base}" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${output_dir}"
             SKIP_BUILD_RPATH ON)
         target_compile_options(${target} PRIVATE
             -O1 -fPIC -fsemantic-interposition -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin)
-        target_link_options(${target} PRIVATE -nostdlib "LINKER:-soname,libmicrolinker_${name}.so")
+        target_link_options(${target} PRIVATE -nostdlib "LINKER:-soname,libmicrolinker_${base}.so")
         add_dependencies(jplcz_microlinker_tests ${target})
     endfunction()
     _microlinker_fixture(dep_a dep_a.cpp deps)
@@ -86,6 +91,36 @@ if(TARGET jplcz_microlinker_os_linux)
         jplcz_microlinker_fixture_dep_a jplcz_microlinker_fixture_missing_stub)
     target_link_options(jplcz_microlinker_fixture_needs_missing PRIVATE
         "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN/deps")
+    # Symbol-versioning fixtures:
+    #   ver_lib: ver_func@VER_1 and ver_func@@VER_2; ver_other: ver_func@@OTHER_1
+    #   ver_user -> ver_lib, referencing ver_func@VER_2
+    #   ver_needs_new -> ver_lib, requiring VER_3, which only the stand-in in stubs/ defines
+    function(_microlinker_version_script target script)
+        target_link_options(${target} PRIVATE
+            "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${script}")
+        set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/${script}")
+    endfunction()
+    _microlinker_fixture(ver_lib ver_lib.cpp .)
+    _microlinker_version_script(jplcz_microlinker_fixture_ver_lib ver_lib.map)
+    _microlinker_fixture(ver_lib_v3 ver_lib.cpp stubs ver_lib)
+    target_compile_definitions(jplcz_microlinker_fixture_ver_lib_v3 PRIVATE MICROLINKER_VER_LIB_V3=1)
+    _microlinker_version_script(jplcz_microlinker_fixture_ver_lib_v3 ver_lib_v3.map)
+    _microlinker_fixture(ver_other ver_other.cpp .)
+    _microlinker_version_script(jplcz_microlinker_fixture_ver_other ver_other.map)
+    _microlinker_fixture(ver_user ver_user.cpp .)
+    target_link_libraries(jplcz_microlinker_fixture_ver_user PRIVATE jplcz_microlinker_fixture_ver_lib)
+    _microlinker_fixture(ver_needs_new ver_needs_new.cpp .)
+    target_link_libraries(jplcz_microlinker_fixture_ver_needs_new PRIVATE jplcz_microlinker_fixture_ver_lib_v3)
+    foreach(versioned ver_user ver_needs_new)
+        target_link_options(jplcz_microlinker_fixture_${versioned} PRIVATE
+            "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    endforeach()
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_VER_LIB="$<TARGET_FILE:jplcz_microlinker_fixture_ver_lib>"
+        MICROLINKER_FIXTURE_VER_OTHER="$<TARGET_FILE:jplcz_microlinker_fixture_ver_other>"
+        MICROLINKER_FIXTURE_VER_USER="$<TARGET_FILE:jplcz_microlinker_fixture_ver_user>"
+        MICROLINKER_FIXTURE_VER_NEEDS_NEW="$<TARGET_FILE:jplcz_microlinker_fixture_ver_needs_new>")
+    target_sources(jplcz_microlinker_tests PRIVATE test_versions.cpp)
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
         MICROLINKER_FIXTURE_TOP="$<TARGET_FILE:jplcz_microlinker_fixture_top>"
         MICROLINKER_FIXTURE_DEPS_DIR="$<TARGET_FILE_DIR:jplcz_microlinker_fixture_dep_a>"

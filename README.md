@@ -20,13 +20,15 @@ versioning, TLS, init/fini ordering, link-map namespaces, and the `_r_debug` deb
 > Clang under qemu-user on i686, aarch64, armv7 and riscv64:
 >
 > - the ELF and dynamic-section parsers;
-> - GNU and SysV hash lookup;
+> - GNU and SysV hash lookup, with GNU symbol versioning (`DT_VERSYM`/`DT_VERDEF`/`DT_VERNEED`);
 > - mapping a shared object through the backend;
+> - loading a `DT_NEEDED` tree through the search paths into one global scope, with interposition, weak
+>   symbols, rollback on failure and `_r_debug` publication;
 > - `RELATIVE`/`RELR`/symbolic relocation with immediate binding;
 > - the loader lock (threads, signals, fork), the backend-fed allocator, and the freestanding runtime;
 > - the debugger rendezvous, static TLS layout, logging and fatal-error handling.
 >
-> Dependencies, lazy binding, TLS, init/fini and the `dl*` API are not implemented yet; see [Roadmap](#roadmap).
+> Lazy binding, TLS, init/fini, namespaces and the `dl*` API are not implemented yet; see [Roadmap](#roadmap).
 
 ## Design
 
@@ -386,7 +388,8 @@ include/microlinker/
   tls/                     static TLS layout
   loader_config.hpp        run-time policy (RELRO mode)
   rtld/                    debugger interface (debug), mapping (map), relocation (relocate),
-                           loader lock (lock), backend-fed allocator (allocator), address-to-memory (memory)
+                           loader lock (lock), backend-fed allocator (allocator), address-to-memory (memory),
+                           library search paths (search), dependency loading and symbol scope (loader)
   log.hpp, panic.hpp       diagnostics and fatal errors through the backend
   detail/reloco_port.hpp   routes reloco/microfmt assertions to microlinker_panic
 src/                       out-of-line parts of the core and the Linux backend
@@ -399,14 +402,17 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 
 ## Roadmap
 
-- Loader core: adopt kernel-mapped images, honour `PT_GNU_STACK`, resolve `DT_NEEDED` with search paths,
-  self-relocate the loader at startup. *(Done: mapping a shared object through the backend.)*
+- Loader core: adopt kernel-mapped images, honour `PT_GNU_STACK`, self-relocate the loader at startup, reference
+  counting and unloading of single objects. *(Done: mapping a shared object through the backend; loading a
+  `DT_NEEDED` tree breadth first through `DT_RPATH` / library path / `DT_RUNPATH` / system path with `$ORIGIN`.)*
 - RELRO: apply `protect` after relocation; implement `share` (build-ID based key, attach-or-publish after
   relocation) for backends that offer it.
 - Relocations: `COPY`, `IRELATIVE`, `TEXTREL`, TLS relocations, per-architecture processing beyond the common
   set. *(Done: `RELATIVE`, `RELR`, word / `GLOB_DAT` / `JUMP_SLOT` with immediate binding.)*
-- Symbol lookup: symbol versioning, symbol scopes and namespaces (`dlmopen` model). *(Done: GNU and SysV hash
-  tables.)*
+- Symbol lookup: local scopes (`RTLD_LOCAL`) and namespaces (`dlmopen` model). *(Done: GNU and SysV hash tables;
+  one global scope with interposition, local binding for hidden / protected / `DF_SYMBOLIC`, weak undefined
+  references; symbol versioning with glibc's matching rules, `dlvsym`-style lookup and the load-time check that
+  every required version exists.)*
 - Lazy binding: per-architecture PLT resolver trampolines, with `DT_BIND_NOW` / `DF_1_NOW` and a policy to force
   immediate binding.
 - TLS: static TLS for initial modules, DTV, `__tls_get_addr`, TLS descriptors, dynamic TLS for `dlopen`ed
