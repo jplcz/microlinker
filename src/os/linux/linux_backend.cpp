@@ -32,6 +32,9 @@
 #elif defined(__arm__)
 #include <asm/unistd.h>
 #endif
+#if defined(__i386__)
+#include <asm/ldt.h> // struct user_desc, for set_thread_area
+#endif
 
 namespace microlinker::os {
 namespace {
@@ -168,10 +171,34 @@ void sys_munmap(unsigned long base, std::size_t size) noexcept {
     return reloco::unexpected(last_error());
   }
   return {};
+#elif defined(__i386__)
+  // A GDT TLS entry based at `address`, selected by %gs. The kernel keeps the TLS entries per thread, so reuse the
+  // entry %gs already selects (glibc's, or one installed earlier); otherwise let the kernel pick a free one.
+  unsigned int selector = 0;
+  __asm__ volatile("movl %%gs, %0" : "=r"(selector));
+  constexpr unsigned int pick_free = ~0U;
+  const bool reuse = selector != 0U && (selector & 4U) == 0U; // a GDT selector, not an LDT one
+  user_desc desc{};
+  desc.entry_number = reuse ? selector >> 3U : pick_free;
+  desc.base_addr = address;
+  desc.limit = 0xfffffU; // the whole 4 GiB, in pages
+  desc.seg_32bit = 1U;
+  desc.limit_in_pages = 1U;
+  desc.useable = 1U;
+  if (::syscall(SYS_set_thread_area, &desc) != 0) {
+    if (!reuse) {
+      return reloco::unexpected(last_error());
+    }
+    desc.entry_number = pick_free; // %gs held something set_thread_area does not manage
+    if (::syscall(SYS_set_thread_area, &desc) != 0) {
+      return reloco::unexpected(last_error());
+    }
+  }
+  selector = (desc.entry_number << 3U) | 3U; // GDT, requested privilege level 3
+  __asm__ volatile("movl %0, %%gs" : : "r"(selector) : "memory");
+  return {};
 #else
-  // 32-bit x86 needs set_thread_area() and a %gs selector reload; not implemented yet.
-  static_cast<void>(address);
-  return reloco::unexpected(reloco::error::unsupported_operation);
+#error "sys_set_thread_pointer: unsupported architecture"
 #endif
 }
 

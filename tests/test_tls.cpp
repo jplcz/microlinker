@@ -47,43 +47,47 @@ struct job {
   std::array<nullary, 16> calls{};
   std::array<int, 16> results{};
   std::size_t count = 0;
+  unsigned long thread_pointer = 0;
+  backend::context_type *context = nullptr;
+  bool thread_pointer_set = false;
 };
 
-// Runs on the clone()d thread: no glibc, no gtest, only calls through the job.
-int run_job(void *argument) {
+// Runs on the clone()d thread: no glibc, no gtest, only calls through the job. Like a libc's thread start, it
+// first installs its thread pointer, through the backend. No stack protector: the canary is read through the
+// thread pointer, which changes between this function's prologue and epilogue.
+__attribute__((no_stack_protector)) int run_job(void *argument) {
   auto *const work = static_cast<job *>(argument);
+  work->thread_pointer_set =
+      backend::try_set_thread_pointer(reloco::value_ref(*work->context), work->thread_pointer).has_value();
+  if (!work->thread_pointer_set) {
+    return 1;
+  }
   for (std::size_t index = 0; index < work->count; ++index) {
     work->results[index] = work->calls[index]();
   }
   return 0;
 }
 
-/// Runs `work` on a new thread whose thread pointer is `tp`, and waits for it.
-void run_on_thread(std::uintptr_t tp, job &work) {
+/// Runs `work` on a new thread, which sets its thread pointer to `work.thread_pointer`, and waits for it.
+void run_on_thread(job &work) {
   constexpr std::size_t stack_size = 256 * 1024;
   std::vector<std::byte> stack(stack_size);
   std::atomic<pid_t> child_tid{1};
   pid_t parent_tid = 0;
-  // The flags pthread_create uses: qemu-user only runs a clone as a thread with this set.
-  const int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
+  // pthread_create's flags (qemu-user only runs a clone as a thread with these), minus CLONE_SETTLS: the thread
+  // installs its own thread pointer, so the backend's implementation is what gets tested.
+  const int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM |
                     CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
   void *const stack_top = stack.data() + stack.size();
-  const int created = ::clone(&run_job, stack_top, flags, &work, &parent_tid, std::bit_cast<void *>(tp),
-                              std::bit_cast<pid_t *>(&child_tid));
+  const int created =
+      ::clone(&run_job, stack_top, flags, &work, &parent_tid, nullptr, std::bit_cast<pid_t *>(&child_tid));
   ASSERT_GT(created, 0);
   // CLONE_CHILD_CLEARTID zeroes child_tid and wakes it once the thread has exited.
   for (pid_t seen = child_tid.load(); seen != 0; seen = child_tid.load()) {
     ::syscall(SYS_futex, &child_tid, FUTEX_WAIT, seen, nullptr, nullptr, 0);
   }
+  ASSERT_TRUE(work.thread_pointer_set) << "the backend could not install the thread pointer";
 }
-
-// Running code on a TLS thread needs CLONE_SETTLS with a plain thread pointer; i386 takes a GDT descriptor
-// (set_thread_area), which neither this test nor the Linux backend sets up yet.
-#if defined(__i386__)
-#define MICROLINKER_REQUIRE_TLS_THREADS() GTEST_SKIP() << "no i386 thread pointer setup yet (set_thread_area)"
-#else
-#define MICROLINKER_REQUIRE_TLS_THREADS() static_cast<void>(0)
-#endif
 
 class Tls : public ::testing::Test {
 protected:
@@ -127,6 +131,13 @@ protected:
     if (!tp.has_value()) {
       return 0;
     }
+#if defined(__i386__)
+    // The TCB's fields beyond the self and DTV pointers are libc's to fill. glibc's i386 system call stubs call
+    // through its sysinfo word (%gs:0x10, the vDSO entry), and the clone()d thread exits through one of them.
+    unsigned long sysinfo = 0;
+    __asm__("movl %%gs:0x10, %0" : "=r"(sysinfo));
+    *std::bit_cast<unsigned long *>(*tp + 0x10U) = sysinfo;
+#endif
     threads_.push_back(*tp);
     return *tp;
   }
@@ -143,7 +154,9 @@ protected:
       work.calls[work.count] = std::bit_cast<nullary>(static_cast<std::uintptr_t>(*address));
       ++work.count;
     }
-    run_on_thread(tp, work);
+    work.thread_pointer = tp;
+    work.context = &context_;
+    run_on_thread(work);
     return {work.results.begin(), work.results.begin() + static_cast<std::ptrdiff_t>(work.count)};
   }
 
@@ -168,7 +181,6 @@ TEST_F(Tls, ObjectsLoadedBeforeThreadsGetStaticBlocks) {
 }
 
 TEST_F(Tls, EveryAccessModelSeesTheThreadsOwnInitializedBlocks) {
-  MICROLINKER_REQUIRE_TLS_THREADS();
   load(MICROLINKER_FIXTURE_TLS_USER);
   const std::uintptr_t first = new_thread();
   ASSERT_NE(first, 0U);
@@ -187,7 +199,6 @@ TEST_F(Tls, EveryAccessModelSeesTheThreadsOwnInitializedBlocks) {
 }
 
 TEST_F(Tls, ObjectsLoadedAfterThreadsGetBlocksOnFirstUse) {
-  MICROLINKER_REQUIRE_TLS_THREADS();
   const std::uintptr_t tp = new_thread(); // freezes the static TLS area
   ASSERT_NE(tp, 0U);
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN);
@@ -205,7 +216,6 @@ TEST_F(Tls, ObjectsLoadedAfterThreadsGetBlocksOnFirstUse) {
 // tls_dyn through TLS descriptors: the static resolver while the static area is open, the dynamic one (block
 // allocated on first use, registers preserved) once it is frozen.
 TEST_F(Tls, DescriptorsReachStaticBlocks) {
-  MICROLINKER_REQUIRE_TLS_THREADS();
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN_DESC);
   ASSERT_TRUE(loaded.has_value()) << str(loader_->last_error());
   EXPECT_TRUE(loader_->object(*loaded).tls_static);
@@ -216,7 +226,6 @@ TEST_F(Tls, DescriptorsReachStaticBlocks) {
 }
 
 TEST_F(Tls, DescriptorsReachBlocksAllocatedOnFirstUse) {
-  MICROLINKER_REQUIRE_TLS_THREADS();
   const std::uintptr_t tp = new_thread();
   ASSERT_NE(tp, 0U);
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN_DESC);
