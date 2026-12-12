@@ -69,14 +69,37 @@ emit even in freestanding code. The final loader image will provide its own copi
 - Only header-only, freestanding-safe parts of the standard library are used (`<atomic>`, `<bit>`,
   `<concepts>`, ...).
 
-### 3. Link-map namespaces
+### 3. Memory footprint first, where it matters
+
+A loader's memory cost is paid by every process, so footprint wins over convenience, and over speed except on
+measured hot paths. In practice:
+
+- **Never copy what can be mapped or borrowed.** File-backed segments are mapped (`can_map_file`) rather than
+  read into anonymous memory, kernel-mapped images are adopted in place, and parsed metadata (symbol, string,
+  hash and version tables) stays a view into the mapped image. It is never duplicated into loader-owned
+  structures.
+- **Keep clean pages clean.** Fewer dirty pages means more pages the OS can share or discard. Lazy binding
+  avoids touching GOT/PLT pages that are never called. RELRO sharing (`relro_mode::share`) lets processes share
+  relocated data. Relocations write only the pages that need them.
+- **Small, fixed per-image state.** One compact record per loaded image, with no per-symbol or per-relocation
+  allocations. Lookups use the ELF hash tables already in the image instead of building indexes.
+- **Caller-owned and bounded storage.** Fixed-capacity reloco containers and caller-provided buffers are
+  preferred to growable heaps. Where the loader must allocate, it does so through the backend, in page-sized
+  arenas it can release with the image.
+- **Mind stack and code size.** Deep or large stack frames and per-architecture template bloat cost RAM on
+  small targets. Prefer one shared out-of-line implementation over many instantiations, and size stack buffers
+  for the job.
+- **Measure before trading memory for speed.** A cache or precomputed table must earn its bytes on a measured
+  hot path, and a port should be able to switch it off.
+
+### 4. Link-map namespaces
 
 Images live in **namespaces**: independent symbol scopes, each with its own load order and its own copy of any
 library. A process can therefore run, for example, two libc instances side by side (the `dlmopen` model).
 Namespace support is an OS capability: a kernel that cannot provide it still gets a single default namespace.
 Debuggers see every namespace through the glibc-compatible `r_debug_extended` chain (`r_version` 2).
 
-### 4. Images the kernel already mapped
+### 5. Images the kernel already mapped
 
 The kernel may map images before the loader runs, and the loader asks the backend which ones
 (`can_query_preloaded_images`). These can be:
@@ -98,7 +121,7 @@ everything it loads itself. Without a program header table, the load bias comes 
 list comes from the auxiliary vector (`AT_PHDR`, `AT_BASE`, `AT_SYSINFO_EHDR`). A homebrew kernel can report as
 many preloaded libraries as it likes, or none, in which case the loader opens everything itself.
 
-### 5. RELRO, configurable
+### 6. RELRO, configurable
 
 `loader_config::relro` selects what happens to `PT_GNU_RELRO` regions after relocation. The build default is
 `JPLCZ_MICROLINKER_DEFAULT_RELRO`.
@@ -116,7 +139,7 @@ load bias and a digest of its resolved dependencies. The backend must compare co
 stale or forged copy is never used. Without `can_share_relro`, `share` falls back to `protect`
 (`effective_relro_mode`).
 
-### 6. Untrusted input, validated once
+### 7. Untrusted input, validated once
 
 The ELF parser is microlinker's own (`microlinker::elf::elf_file`), allocation-free, for ELF32 and ELF64 in
 either byte order. It treats the file as hostile and validates everything later stages rely on before returning
@@ -133,7 +156,7 @@ It parses a header prefix (typically the first page) together with the file's fu
 mapped straight from the file. Size and offset arithmetic uses reloco's checked operations inside
 `RELOCO_SAFE_MATH` code.
 
-### 7. Architectures as compile-time traits
+### 8. Architectures as compile-time traits
 
 `arch_traits<arch_id>` describes each target: `e_machine`, ELF class, REL or RELA, the dynamic relocation numbers
 (including TLS, `IRELATIVE` and TLS descriptors), and the TLS layout. Relocation and TLS code is written once and
@@ -148,20 +171,20 @@ instantiated per architecture.
 | RISC-V 32 | ELF32 | RELA | I | 0 bytes (DTP offset 0x800) |
 | RISC-V 64 | ELF64 | RELA | I | 0 bytes (DTP offset 0x800) |
 
-### 8. Debugger interface
+### 9. Debugger interface
 
 `_r_debug`, `struct link_map`, `struct r_debug` and `_dl_debug_state` follow the System V / glibc ABI, so GDB and
 LLDB work unchanged. The symbols are exported only from the final loader image (`MICROLINKER_BUILDING_RTLD`).
 Elsewhere they stay hidden, so they never interpose on a host loader in tests or tools.
 
-### 9. Diagnostics
+### 10. Diagnostics
 
 `microlinker::log::logger<Tag>` formats each message with microfmt into a fixed line buffer and passes it to the
 backend's `debug_write`. It needs no allocation, clock or locks, so it is usable from the first instruction after
 self-relocation. microfmt's structured logger is not used because its timestamps read the host clock directly,
 which would bypass the backend.
 
-### 10. Safety standards
+### 11. Safety standards
 
 All code follows the [reloco safety coding standards](https://github.com/jplcz/reloco/blob/master/CODING_STANDARDS.md)
 and must pass `reloco-tidy` with the **strict** profile and zero findings:
