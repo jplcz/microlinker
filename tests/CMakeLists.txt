@@ -365,11 +365,13 @@ if(TARGET jplcz_microlinker_ldso)
     set(_ldso_program "$<TARGET_FILE:jplcz_microlinker_fixture_ldso_program>")
     set(_ldso_preload "$<TARGET_FILE:jplcz_microlinker_fixture_ldso_preload>")
     # The loader is a shared library to CMake, so the emulator (cross builds) is not added to it by itself.
-    add_test(NAME Ldso.AsTheInterpreter COMMAND ${_ldso_program} one two)
+    # The program is a path, not a target, so ctest does not put the emulator in front of it by itself: without
+    # it a cross build would depend on the host's binfmt_misc. qemu-user loads PT_INTERP as the kernel does.
+    add_test(NAME Ldso.AsTheInterpreter COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
     add_test(NAME Ldso.RunDirectly
         COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:jplcz_microlinker_ldso> ${_ldso_program} one two)
-    add_test(NAME Ldso.WithAPreload COMMAND ${_ldso_program} one two)
-    add_test(NAME Ldso.BindNow COMMAND ${_ldso_program} one two)
+    add_test(NAME Ldso.WithAPreload COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
+    add_test(NAME Ldso.BindNow COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
     # Variables for the program, not for qemu-user's own host loader: qemu passes QEMU_SET_ENV on.
     if(CMAKE_CROSSCOMPILING_EMULATOR)
         set_tests_properties(Ldso.WithAPreload PROPERTIES ENVIRONMENT
