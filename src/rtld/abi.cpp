@@ -7,6 +7,7 @@
 // close returns -1, address and iterate_phdr report nothing, the rest do nothing.
 
 #include <microlinker/rtld/object_info.hpp>
+#include <microlinker/rtld/startup.hpp>
 #include <microlinker/rtld/tls.hpp>
 #include <microlinker/rtld_abi.h>
 
@@ -169,7 +170,7 @@ int visit_object(const microlinker::rtld::phdr_info &object, void *state) noexce
       .adds = object.adds,
       .subs = object.subs,
       .tls_modid = object.tls_module,
-      .tls_data = nullptr, // not reported yet
+      .tls_data = std::bit_cast<void *>(object.tls_data),
   };
   return visit->callback(&info, sizeof info, visit->data);
 }
@@ -197,11 +198,38 @@ int is_initial_namespace(const void *address) noexcept {
   return loader->hooks->address_namespace(loader->loader, std::bit_cast<unsigned long>(address)) <= 0L ? 1 : 0;
 }
 
-// getauxval and program_name need what the loader receives at startup, which it does not keep yet: `size` ends
-// before them, so MICROLINKER_RTLD_HAS reports them absent.
+// What set_startup_state recorded: addresses, so that the state is constant-initialized and needs no
+// relocation. Written once at startup, before other threads exist; read-only afterwards.
+constinit unsigned long startup_auxv = 0;
+constinit std::size_t startup_auxv_words = 0;
+constinit unsigned long startup_name = 0;
+
+std::uintptr_t get_auxval(std::uintptr_t type, int *found) noexcept {
+  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+  const reloco::span<const unsigned long> auxv(std::bit_cast<const unsigned long *>(startup_auxv),
+                                               startup_auxv_words);
+  RELOCO_END_UNSAFE_BUFFER_USAGE
+  for (std::size_t index = 0; index + 1U < auxv.size() && auxv[index] != 0U; index += 2U) {
+    if (auxv[index] == type) {
+      if (found != nullptr) {
+        *found = 1;
+      }
+      return auxv[index + 1U];
+    }
+  }
+  if (found != nullptr) {
+    *found = 0;
+  }
+  return 0;
+}
+
+const char *program_name() noexcept {
+  return startup_name != 0U ? std::bit_cast<const char *>(startup_name) : "";
+}
+
 constexpr microlinker_rtld_ops interface_table{
     .version = MICROLINKER_RTLD_ABI_VERSION,
-    .size = static_cast<std::uint32_t>(offsetof(microlinker_rtld_ops, getauxval)),
+    .size = sizeof(microlinker_rtld_ops),
     .allocate_tls = &allocate_tls,
     .free_tls = &free_tls,
     .thread_exit = &thread_exit,
@@ -215,11 +243,23 @@ constexpr microlinker_rtld_ops interface_table{
     .iterate_phdr = &iterate_phdr,
     .handle_namespace = &handle_namespace,
     .is_initial_namespace = &is_initial_namespace,
-    .getauxval = nullptr,
-    .program_name = nullptr,
+    .getauxval = &get_auxval,
+    .program_name = &program_name,
 };
 
 } // namespace
+
+namespace microlinker::rtld {
+
+void set_startup_state(reloco::span<const unsigned long> auxv, reloco::string_view name) noexcept {
+  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+  startup_auxv = std::bit_cast<unsigned long>(auxv.unsafe_data());
+  startup_name = std::bit_cast<unsigned long>(name.unsafe_data());
+  RELOCO_END_UNSAFE_BUFFER_USAGE
+  startup_auxv_words = auxv.size();
+}
+
+} // namespace microlinker::rtld
 
 extern "C" MICROLINKER_RTLD_ABI const microlinker_rtld_ops *microlinker_rtld_interface(std::uint32_t version) {
   return version == MICROLINKER_RTLD_ABI_VERSION ? &interface_table : nullptr;

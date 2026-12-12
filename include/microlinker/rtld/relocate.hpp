@@ -96,14 +96,17 @@ enum class symbol_lookup : std::uint8_t {
 };
 
 /**
- * @brief The argument word of a TLS descriptor that uses the dynamic resolver: the module id in the top 16 bits
- *        and the variable's offset in the module's block in the low 48. Packing both into the descriptor saves a
- *        heap record per descriptor; it needs a 64-bit word, so 32-bit hosts have no dynamic descriptors.
+ * @brief The argument word of a TLS descriptor that uses the dynamic resolver: the module id in the top bits and
+ *        the variable's offset in the module's block below them; 16 and 48 bits on 64-bit hosts, 8 and 24 on
+ *        32-bit ones. Packing both into the descriptor saves a heap record per descriptor; a variable past the
+ *        limits (module 256, or 16 MiB into its block, on 32-bit) cannot be reached through a descriptor.
  */
-inline constexpr bool tlsdesc_packed = sizeof(unsigned long) == 8U;
-inline constexpr unsigned tlsdesc_module_shift = 48;
-inline constexpr unsigned long tlsdesc_offset_mask = ~0UL >> 16U; // the low 48 bits (when tlsdesc_packed)
-inline constexpr unsigned long tlsdesc_max_module = 0xffffU;
+inline constexpr unsigned tlsdesc_module_shift = sizeof(unsigned long) == 8U ? 48U : 24U;
+inline constexpr unsigned long tlsdesc_offset_mask = (1UL << tlsdesc_module_shift) - 1U;
+inline constexpr unsigned long tlsdesc_max_module = ~0UL >> tlsdesc_module_shift;
+
+/** @brief Which word of a TLS descriptor is its argument: the second, but the first on Arm (`[argument][entry]`). */
+template <arch::arch_id Arch> inline constexpr unsigned tlsdesc_argument_word = Arch == arch::arch_id::arm ? 0U : 1U;
 
 template <typename Resolver>
 concept symbol_resolver =
@@ -188,28 +191,33 @@ template <arch::arch_id Arch, typename Resolver>
   if (r.type == types.tls_dtpoff) {
     return image.try_write_word(r.offset, binding.value + addend - traits::tls_dtv_offset);
   }
-  if (r.type == types.tls_tpoff) {
+  if (r.type == types.tls_tpoff || r.type == types.tls_tpoff_neg) {
     if (!binding.tls_static) {
       return reloco::unexpected(reloco::error::unsupported_operation); // the module has no static TLS block
     }
-    return image.try_write_word(r.offset, tp_offset<Arch>(binding, addend));
+    const unsigned long offset = tp_offset<Arch>(binding, addend);
+    return image.try_write_word(r.offset, r.type == types.tls_tpoff ? offset : 0UL - offset);
   }
-  // TLSDESC: two words, [resolver][argument]. Only RELA.
+  // TLSDESC: two words, the entry and its argument (in that order but on Arm). With REL the addend is in the
+  // argument word; but on Arm only for a descriptor without a symbol: GNU ld leaves a lazy-binding marker there
+  // in the others (glibc ignores the word likewise).
+  const auto word = static_cast<unsigned long>(image.word_size());
+  constexpr unsigned argument_word = tlsdesc_argument_word<Arch>;
+  const unsigned long argument_at = RELOCO_TRY(reloco::checked_add(r.offset, argument_word * word));
+  const unsigned long entry_at = RELOCO_TRY(reloco::checked_add(r.offset, (1U - argument_word) * word));
+  unsigned long desc_addend = addend;
   if (!rela) {
-    return reloco::unexpected(reloco::error::unsupported_operation);
+    desc_addend = Arch == arch::arch_id::arm && r.symbol != 0U ? 0UL : RELOCO_TRY(image.try_read_word(argument_at));
   }
-  const unsigned long argument_at = RELOCO_TRY(reloco::checked_add(r.offset, static_cast<unsigned long>(image.word_size())));
   if (binding.tls_static && context.tlsdesc_static != 0U) {
-    RELOCO_RETURN_IF_ERROR(image.try_write_word(argument_at, tp_offset<Arch>(binding, addend)));
-    return image.try_write_word(r.offset, context.tlsdesc_static);
+    RELOCO_RETURN_IF_ERROR(image.try_write_word(argument_at, tp_offset<Arch>(binding, desc_addend)));
+    return image.try_write_word(entry_at, context.tlsdesc_static);
   }
-  if constexpr (tlsdesc_packed) {
-    const unsigned long offset = binding.value + addend;
-    if (context.tlsdesc_dynamic != 0U && binding.tls_module != 0U && binding.tls_module <= tlsdesc_max_module &&
-        offset <= tlsdesc_offset_mask) {
-      RELOCO_RETURN_IF_ERROR(image.try_write_word(argument_at, (binding.tls_module << tlsdesc_module_shift) | offset));
-      return image.try_write_word(r.offset, context.tlsdesc_dynamic);
-    }
+  const unsigned long offset = binding.value + desc_addend;
+  if (context.tlsdesc_dynamic != 0U && binding.tls_module != 0U && binding.tls_module <= tlsdesc_max_module &&
+      offset <= tlsdesc_offset_mask) {
+    RELOCO_RETURN_IF_ERROR(image.try_write_word(argument_at, (binding.tls_module << tlsdesc_module_shift) | offset));
+    return image.try_write_word(entry_at, context.tlsdesc_dynamic);
   }
   return reloco::unexpected(reloco::error::unsupported_operation);
 }
@@ -269,7 +277,7 @@ template <arch::arch_id Arch, typename Resolver>
     return image.try_write_word(r.offset, value);
   }
   if (r.type == types.tls_dtpmod || r.type == types.tls_dtpoff || r.type == types.tls_tpoff ||
-      r.type == types.tls_desc) {
+      r.type == types.tls_tpoff_neg || r.type == types.tls_desc) {
     return try_apply_tls<Arch>(image, dynamic, r, rela, addend, resolve, context, stats);
   }
   if (r.type == types.copy) {

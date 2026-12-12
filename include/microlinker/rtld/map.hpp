@@ -32,6 +32,7 @@
 #include <microlinker/elf/dynamic.hpp>
 #include <microlinker/elf/elf_file.hpp>
 #include <microlinker/elf/image_view.hpp>
+#include <microlinker/elf/note.hpp>
 #include <microlinker/os/backend.hpp>
 #include <microlinker/rtld/memory.hpp>
 
@@ -69,6 +70,9 @@ struct mapped_image {
   std::size_t phnum = 0;
   elf::table_range dynamic{};   ///< `PT_DYNAMIC`.
   elf::table_range relro{};     ///< `PT_GNU_RELRO`.
+  elf::table_range build_id{};  ///< The GNU build ID (`NT_GNU_BUILD_ID` descriptor), empty if none.
+  /// Mapped by someone else (the kernel, for the program and the loader itself): never unmapped.
+  bool adopted = false;
   elf::program_header tls{};    ///< `PT_TLS`, `type == pt_null` if absent.
   /// `PT_GNU_STACK` flags. Without the header the stack is taken as non-executable: every supported linker emits it.
   std::uint32_t stack_flags = elf::pf_r | elf::pf_w;
@@ -221,6 +225,87 @@ private:
 } // namespace detail
 
 /**
+ * @brief Describes an image someone else already mapped (the kernel maps the program and the loader itself):
+ *        `elf` parses its headers in memory, and run-time address = link-time address + `load_bias`.
+ *
+ * Nothing is mapped or unmapped: the result is `adopted`. Its `reservation` spans the loaded segments, page
+ * aligned, so that image views reach them.
+ * @return The image, or `error::unsupported_operation` (wrong architecture or byte order, or an executable
+ *         stack), `error::invalid_argument` (no loadable segment), `error::allocation_failed` (segment list).
+ */
+template <typename Tag>
+  requires os::os_backend<Tag>
+[[nodiscard]] reloco::result<mapped_image>
+try_adopt_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
+                const elf::elf_file &elf RELOCO_COPIES, unsigned long load_bias, reloco::allocator_ref alloc) noexcept {
+  using traits = os::os_backend_traits<Tag>;
+  const elf::file_header header = elf.header();
+  if ((header.type != elf::et_dyn && header.type != elf::et_exec) || !arch::matches<arch::host_arch>(elf) ||
+      elf.order() != reloco::native_byte_order) {
+    return reloco::unexpected(reloco::error::unsupported_operation);
+  }
+  const unsigned long page = traits::page_size(ctx);
+  const detail::layout layout = RELOCO_TRY(detail::try_layout(elf, page));
+  mapped_image image(alloc);
+  RELOCO_RETURN_IF_ERROR(image.segments.try_reserve(layout.loads));
+  image.adopted = true;
+  image.reservation = os::address_range{.base = layout.low + load_bias,
+                                        .size = RELOCO_TRY(reloco::try_from<std::size_t>(layout.high - layout.low))};
+  image.vaddr_base = layout.low;
+  image.load_bias = load_bias;
+  image.entry = header.entry;
+  for (std::size_t index = 0; index < elf.program_header_count(); ++index) {
+    const elf::program_header phdr = elf.program_header_at(index);
+    switch (phdr.type) {
+    case elf::pt_dynamic:
+      image.dynamic = elf::table_range{.vaddr = phdr.vaddr, .size = phdr.memsz};
+      break;
+    case elf::pt_gnu_relro:
+      image.relro = elf::table_range{.vaddr = phdr.vaddr, .size = phdr.memsz};
+      break;
+    case elf::pt_tls:
+      image.tls = phdr;
+      break;
+    case elf::pt_gnu_stack:
+      image.stack_flags = phdr.flags;
+      break;
+    case elf::pt_phdr:
+      image.phdr = phdr.vaddr;
+      image.phnum = elf.program_header_count();
+      break;
+    case elf::pt_load:
+      if (image.phdr == 0U && header.phoff >= phdr.offset && header.phoff - phdr.offset < phdr.filesz) {
+        image.phdr = phdr.vaddr + (header.phoff - phdr.offset);
+        image.phnum = elf.program_header_count();
+      }
+      if (phdr.memsz != 0U) {
+        RELOCO_RETURN_IF_ERROR(image.segments.try_push_back(elf::segment_access{
+            .vaddr = phdr.vaddr,
+            .size = phdr.memsz,
+            .writable = (phdr.flags & elf::pf_w) != 0U,
+            .flags = static_cast<std::uint8_t>(phdr.flags & (elf::pf_r | elf::pf_w | elf::pf_x))}));
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  for (std::size_t index = 0; index < elf.program_header_count() && image.build_id.size == 0U; ++index) {
+    const elf::program_header phdr = elf.program_header_at(index);
+    if (phdr.type != elf::pt_note) {
+      continue;
+    }
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    auto notes = unsafe_image_view(image).try_bytes(phdr.vaddr, phdr.filesz);
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    if (notes.has_value()) {
+      image.build_id = elf::find_gnu_build_id(*notes, phdr.vaddr, phdr.align);
+    }
+  }
+  return reloco::result<mapped_image>(std::move(image));
+}
+
+/**
  * @brief Maps `file` (already opened through the backend, headers parsed into `elf`) into a fresh reservation.
  *
  * `alloc` (normally the `loader_heap`) holds the segment list once it outgrows its inline storage. `name` (the
@@ -363,8 +448,38 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
                             .flags = static_cast<std::uint8_t>(phdr.flags & (elf::pf_r | elf::pf_w | elf::pf_x))}));
   }
 
+  // The build ID, from notes that lie in the loaded segments (it keys shared RELRO).
+  for (std::size_t index = 0; index < elf.program_header_count() && image.build_id.size == 0U; ++index) {
+    const elf::program_header phdr = elf.program_header_at(index);
+    if (phdr.type != elf::pt_note) {
+      continue;
+    }
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    auto notes = unsafe_image_view(image).try_bytes(phdr.vaddr, phdr.filesz);
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    if (notes.has_value()) {
+      image.build_id = elf::find_gnu_build_id(*notes, phdr.vaddr, phdr.align);
+    }
+  }
+
   guard.commit();
   return reloco::result<mapped_image>(std::move(image));
+}
+
+/**
+ * @brief The whole pages of `image`'s RELRO region, at run time: what protecting or sharing it covers (a partial
+ *        last page holds ordinary data too). Empty if there is no RELRO or it is less than a page.
+ */
+[[nodiscard]] inline os::address_range relro_pages(const mapped_image &image, unsigned long page) noexcept {
+  if (image.relro.size == 0U || image.relro.vaddr + image.relro.size < image.relro.vaddr) {
+    return {};
+  }
+  const unsigned long start = image.relro.vaddr & ~(page - 1U);
+  const unsigned long end = (image.relro.vaddr + image.relro.size) & ~(page - 1U);
+  if (end <= start) {
+    return {};
+  }
+  return os::address_range{.base = image.runtime(start), .size = end - start};
 }
 
 namespace detail {
@@ -505,7 +620,9 @@ template <typename Tag>
   requires os::os_backend<Tag>
 void unmap_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
                  const mapped_image &image RELOCO_COPIES) noexcept {
-  os::os_backend_traits<Tag>::unreserve(ctx, image.reservation); // with every segment placed in it
+  if (!image.adopted) {
+    os::os_backend_traits<Tag>::unreserve(ctx, image.reservation); // with every segment placed in it
+  }
 }
 
 } // namespace microlinker::rtld

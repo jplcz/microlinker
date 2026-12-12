@@ -89,8 +89,24 @@ TEST_F(Relocations, IfuncResolversGetTheCpuFeatures) {
 #if defined(__aarch64__)
   constexpr unsigned long ifunc_arg_hwcap = 1UL << 62U; // and a pointer to __ifunc_arg_t follows
   EXPECT_EQ(argument(), ::getauxval(AT_HWCAP) | ifunc_arg_hwcap);
-#elif defined(__arm__) || defined(__riscv)
+#elif defined(__arm__)
   EXPECT_EQ(argument(), ::getauxval(AT_HWCAP));
+#elif defined(__riscv)
+  EXPECT_EQ(argument(), ::getauxval(AT_HWCAP));
+  // The second argument is __riscv_hwprobe: base behaviour (key 3) reports the IMA base (bit 0).
+  struct hwprobe_pair {
+    std::int64_t key;
+    std::uint64_t value;
+  };
+  using hwprobe_function = int (*)(hwprobe_pair *, std::size_t, std::size_t, unsigned long *, unsigned);
+  const auto probe_of = function<void *(*)()>("ifunc_resolver_probe");
+  ASSERT_NE(probe_of, nullptr);
+  const auto probe = std::bit_cast<hwprobe_function>(probe_of());
+  ASSERT_NE(probe, nullptr);
+  hwprobe_pair pair{.key = 3, .value = 0};
+  ASSERT_EQ(probe(&pair, 1, 0, nullptr, 0), 0);
+  EXPECT_EQ(pair.key, 3);
+  EXPECT_NE(pair.value & 1U, 0U);
 #else
   GTEST_SKIP() << "x86 resolvers take no arguments";
 #endif

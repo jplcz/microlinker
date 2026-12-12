@@ -17,7 +17,7 @@
  * | x86, x86-64 | none |
  * | Arm | `hwcap` |
  * | AArch64 | `hwcap \| _IFUNC_ARG_HWCAP`, `const __ifunc_arg_t *` (`{size, hwcap, hwcap2}`) |
- * | RISC-V | `hwcap`, `__riscv_hwprobe` (passed as null: not offered yet), null |
+ * | RISC-V | `hwcap`, `__riscv_hwprobe` (`cpu_features::riscv_hwprobe`, null without it), null |
  *
  * The capability bits come from the OS backend (`os::can_query_cpu_features`), zero without it.
  */

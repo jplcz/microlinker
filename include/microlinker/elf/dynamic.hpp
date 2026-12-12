@@ -71,6 +71,8 @@ struct RELOCO_COPYABLE dynamic_info {
   unsigned long rpath = 0;    ///< `DT_RPATH` string table offset; valid when `has_rpath`.
   unsigned long runpath = 0;  ///< `DT_RUNPATH` string table offset; valid when `has_runpath`.
   std::size_t needed_count = 0;
+  std::size_t filtee_count = 0; ///< `DT_FILTER` and `DT_AUXILIARY` entries together.
+  bool standard_filter = false; ///< Any `DT_FILTER`: the object's own definitions never stand in for its filtees'.
   bool has_soname = false;
   bool has_rpath = false;
   bool has_runpath = false;
@@ -98,6 +100,16 @@ struct RELOCO_COPYABLE dynamic_info {
   /** @brief The `index`-th `DT_NEEDED` name, in dynamic-section order. */
   [[nodiscard]] reloco::result<reloco::string_view> try_needed(const image_view &image RELOCO_COPIES,
                                                                std::size_t index) const noexcept;
+
+  /** @brief One filtee: a name from `DT_FILTER` or `DT_AUXILIARY`. */
+  struct RELOCO_POINTER RELOCO_COPYABLE filtee {
+    reloco::string_view name{};
+    bool auxiliary = false; ///< `DT_AUXILIARY`: loading it may fail; the filter's own definition is the fallback.
+  };
+
+  /** @brief The `index`-th filtee, in dynamic-section order. */
+  [[nodiscard]] reloco::result<filtee> try_filtee(const image_view &image RELOCO_COPIES,
+                                                  std::size_t index) const noexcept;
 
   /** @brief `DT_SONAME`, or `error::not_found`. */
   [[nodiscard]] reloco::result<reloco::string_view> try_soname(const image_view &image RELOCO_COPIES) const noexcept;

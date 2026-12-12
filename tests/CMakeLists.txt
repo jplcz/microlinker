@@ -193,7 +193,35 @@ if(TARGET jplcz_microlinker_os_linux)
         "LINKER:-z,lazy" "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
         MICROLINKER_FIXTURE_LAZY_USER="$<TARGET_FILE:jplcz_microlinker_fixture_lazy_user>")
-    target_sources(jplcz_microlinker_tests PRIVATE test_lazy.cpp test_library_service.cpp)
+    target_sources(jplcz_microlinker_tests PRIVATE test_lazy.cpp test_library_service.cpp test_secure.cpp test_filters.cpp test_preload.cpp)
+
+    # Filters (test_filters.cpp): filter.cpp as a standard and an auxiliary filter of filtee, and of a filtee that
+    # does not exist; filter_user -> filter_std.
+    _microlinker_fixture(filtee filtee.cpp .)
+    foreach(kind std aux std_missing aux_missing)
+        _microlinker_fixture(filter_${kind} filter.cpp .)
+        target_link_options(jplcz_microlinker_fixture_filter_${kind} PRIVATE
+            "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    endforeach()
+    target_link_options(jplcz_microlinker_fixture_filter_std PRIVATE "LINKER:--filter=libmicrolinker_filtee.so")
+    target_link_options(jplcz_microlinker_fixture_filter_aux PRIVATE "LINKER:--auxiliary=libmicrolinker_filtee.so")
+    target_link_options(jplcz_microlinker_fixture_filter_std_missing PRIVATE
+        "LINKER:--filter=libmicrolinker_nowhere.so")
+    target_link_options(jplcz_microlinker_fixture_filter_aux_missing PRIVATE
+        "LINKER:--auxiliary=libmicrolinker_nowhere.so")
+    foreach(kind std aux)
+        add_dependencies(jplcz_microlinker_fixture_filter_${kind} jplcz_microlinker_fixture_filtee)
+    endforeach()
+    _microlinker_fixture(filter_user filter_user.cpp .)
+    target_link_libraries(jplcz_microlinker_fixture_filter_user PRIVATE jplcz_microlinker_fixture_filter_std)
+    target_link_options(jplcz_microlinker_fixture_filter_user PRIVATE
+        "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_FILTER_STD="$<TARGET_FILE:jplcz_microlinker_fixture_filter_std>"
+        MICROLINKER_FIXTURE_FILTER_AUX="$<TARGET_FILE:jplcz_microlinker_fixture_filter_aux>"
+        MICROLINKER_FIXTURE_FILTER_STD_MISSING="$<TARGET_FILE:jplcz_microlinker_fixture_filter_std_missing>"
+        MICROLINKER_FIXTURE_FILTER_AUX_MISSING="$<TARGET_FILE:jplcz_microlinker_fixture_filter_aux_missing>"
+        MICROLINKER_FIXTURE_FILTER_USER="$<TARGET_FILE:jplcz_microlinker_fixture_filter_user>")
     set_source_files_properties(test_lazy.cpp PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage-in-libc-call>") # EXPECT_EXIT expands to fprintf
 
@@ -225,15 +253,36 @@ if(TARGET jplcz_microlinker_os_linux)
         MICROLINKER_FIXTURE_IFUNC_USER="$<TARGET_FILE:jplcz_microlinker_fixture_ifunc_user>"
         MICROLINKER_FIXTURE_COPY_EXE="$<TARGET_FILE:jplcz_microlinker_fixture_copy_exe>"
         MICROLINKER_FIXTURE_TEXTREL="$<TARGET_FILE:jplcz_microlinker_fixture_textrel>")
-    target_sources(jplcz_microlinker_tests PRIVATE test_relocations.cpp)
+    # Shared RELRO: relro_big has RELRO pages to share and a build ID.
+    _microlinker_fixture(relro_big relro_big.cpp .)
+    target_link_options(jplcz_microlinker_fixture_relro_big PRIVATE "LINKER:--build-id")
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_RELRO_BIG="$<TARGET_FILE:jplcz_microlinker_fixture_relro_big>")
+    target_sources(jplcz_microlinker_tests PRIVATE test_shared_relro.cpp)
+
+    # DT_PREINIT_ARRAY: preinit_exe (a PIE with a preinit array) -> preinit_lib.
+    _microlinker_fixture(preinit_lib preinit_lib.cpp .)
+    add_executable(jplcz_microlinker_fixture_preinit_exe fixtures/preinit_exe.cpp)
+    set_target_properties(jplcz_microlinker_fixture_preinit_exe PROPERTIES
+        OUTPUT_NAME "microlinker_preinit_exe" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        POSITION_INDEPENDENT_CODE ON SKIP_BUILD_RPATH ON)
+    target_compile_options(jplcz_microlinker_fixture_preinit_exe PRIVATE
+        -O1 -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin)
+    target_link_options(jplcz_microlinker_fixture_preinit_exe PRIVATE
+        -pie -nostdlib "LINKER:-e,preinit_exe_main" "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    target_link_libraries(jplcz_microlinker_fixture_preinit_exe PRIVATE jplcz_microlinker_fixture_preinit_lib)
+    add_dependencies(jplcz_microlinker_tests jplcz_microlinker_fixture_preinit_exe)
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_PREINIT_EXE="$<TARGET_FILE:jplcz_microlinker_fixture_preinit_exe>"
+        MICROLINKER_FIXTURE_PREINIT_LIB="$<TARGET_FILE:jplcz_microlinker_fixture_preinit_lib>")
+    target_sources(jplcz_microlinker_tests PRIVATE test_relocations.cpp test_preinit.cpp)
     set_source_files_properties(test_relocations.cpp PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # reads the copied data through its raw address
 
-    # tls_dyn again, reaching TLS through descriptors: x86-64 and RISC-V default to __tls_get_addr. 64-bit only,
-    # like microlinker's dynamic descriptors.
-    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    # tls_dyn again, reaching TLS through descriptors: only AArch64 uses them by default.
+    block()
         include(CheckCXXCompilerFlag)
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86|x86|arm.*)$")
             set(_tls_desc_flag -mtls-dialect=gnu2)
         else()
             set(_tls_desc_flag -mtls-dialect=desc)
@@ -244,8 +293,24 @@ if(TARGET jplcz_microlinker_os_linux)
             target_compile_options(jplcz_microlinker_fixture_tls_dyn_desc PRIVATE ${_tls_desc_flag})
             target_compile_definitions(jplcz_microlinker_tests PRIVATE
                 MICROLINKER_FIXTURE_TLS_DYN_DESC="$<TARGET_FILE:jplcz_microlinker_fixture_tls_dyn_desc>")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^arm")
+            # Clang has no TLS descriptors on Arm (nor lld): GNU g++ and ld build this one fixture, if present.
+            find_program(JPLCZ_MICROLINKER_ARM_GNU_CXX arm-linux-gnueabihf-g++)
+            if(JPLCZ_MICROLINKER_ARM_GNU_CXX)
+                set(_tls_desc_so "${CMAKE_CURRENT_BINARY_DIR}/libmicrolinker_tls_dyn_desc.so")
+                add_custom_command(OUTPUT "${_tls_desc_so}"
+                    COMMAND "${JPLCZ_MICROLINKER_ARM_GNU_CXX}" -shared -fPIC -O1 -mtls-dialect=gnu2 -nostdlib
+                        -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin
+                        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_dyn.cpp" -o "${_tls_desc_so}"
+                        "-Wl,-soname,libmicrolinker_tls_dyn_desc.so"
+                    DEPENDS fixtures/tls_dyn.cpp VERBATIM)
+                add_custom_target(jplcz_microlinker_fixture_tls_dyn_desc DEPENDS "${_tls_desc_so}")
+                add_dependencies(jplcz_microlinker_tests jplcz_microlinker_fixture_tls_dyn_desc)
+                target_compile_definitions(jplcz_microlinker_tests PRIVATE
+                    MICROLINKER_FIXTURE_TLS_DYN_DESC="${_tls_desc_so}")
+            endif()
         endif()
-    endif()
+    endblock()
     target_sources(jplcz_microlinker_tests PRIVATE test_tls.cpp)
     set_source_files_properties(test_tls.cpp PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # a raw thread stack for clone()
@@ -262,10 +327,12 @@ endif()
 
 gtest_discover_tests(jplcz_microlinker_tests)
 
-# README design point 2, enforced: the core plus the loader runtime link with no libc, libstdc++ or libgcc.
+# README design point 2, enforced: the core, the Linux backend (raw system calls) and the loader runtime link with
+# no libc, libstdc++ or libgcc.
 add_library(jplcz_microlinker_freestanding_check SHARED freestanding_check.cpp)
 target_link_libraries(jplcz_microlinker_freestanding_check PRIVATE
-    "$<LINK_LIBRARY:WHOLE_ARCHIVE,jplcz_microlinker>" jplcz_microlinker_runtime)
+    "$<LINK_LIBRARY:WHOLE_ARCHIVE,jplcz_microlinker>" "$<LINK_LIBRARY:WHOLE_ARCHIVE,jplcz_microlinker_os_linux>"
+    "$<LINK_LIBRARY:WHOLE_ARCHIVE,jplcz_microlinker_runtime>")
 target_link_options(jplcz_microlinker_freestanding_check PRIVATE -nostdlib -Wl,--no-undefined)
 add_dependencies(jplcz_microlinker_tests jplcz_microlinker_freestanding_check)
 

@@ -97,6 +97,7 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   static void unregister_image(reloco::value_ref<context_type> ctx, image_handle_type handle) noexcept;
   [[nodiscard]] static std::size_t preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static cpu_features query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept;
+  [[nodiscard]] static bool is_secure(reloco::value_ref<const context_type> ctx) noexcept;
 
   // can_provide_libraries
   [[nodiscard]] static reloco::result<provided_library<file_type, library_handle_type>>
@@ -127,6 +128,7 @@ static_assert(can_register_images<archetype_backend_tag>);
 static_assert(can_query_preloaded_images<archetype_backend_tag>);
 static_assert(can_share_relro<archetype_backend_tag>);
 static_assert(can_mask_signals<archetype_backend_tag>);
+static_assert(can_query_security<archetype_backend_tag>);
 static_assert(can_provide_libraries<archetype_backend_tag>);
 
 } // namespace microlinker::os

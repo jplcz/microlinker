@@ -20,6 +20,10 @@
  * `${ORIGIN}` expand to the directory of the requesting object. Other dynamic string tokens (`$LIB`, `$PLATFORM`)
  * are not supported; an entry using one is skipped. Empty entries mean the current directory, as with glibc.
  *
+ * In secure mode (a setuid program, `loader_options::secure`) the library path is ignored and only trusted
+ * entries of `DT_RPATH` / `DT_RUNPATH` count (`trusted_entry`): absolute directories without `$` tokens, so an
+ * unprivileged user cannot steer the program to libraries of their choice through `$ORIGIN` or relative paths.
+ *
  * Paths are built in a fixed buffer (`path_buffer`), so searching never allocates.
  */
 
@@ -55,6 +59,9 @@ using path_buffer = reloco::inline_string<max_path_length + 1>;
  * @return false once the list is exhausted.
  */
 [[nodiscard]] bool next_path_entry(reloco::string_view &list, reloco::string_view &entry, bool &more) noexcept;
+
+/** @brief Whether a search list entry may be used in secure mode: an absolute directory without `$` tokens. */
+[[nodiscard]] bool trusted_entry(reloco::string_view entry) noexcept;
 
 /**
  * @brief Builds `<entry>/<name>` in `out`, expanding `$ORIGIN` / `${ORIGIN}` in `entry` to `origin`.

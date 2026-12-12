@@ -176,11 +176,12 @@ many preloaded libraries as it likes, or none, in which case the loader opens ev
 | `protect` (default) | Make them read-only through the backend's `try_protect` once the image is relocated (left writable without `can_change_protection`) |
 | `share` | `protect`, and reuse one relocated copy of the pages across processes |
 
-`share` is the memory and startup optimization. Processes that load the same library at the same address, with
-the same dependency addresses, can map one shared, read-only, already-relocated copy instead of each
-relocating its own (Android does this). The key (`relro_key`) covers the image identity (GNU build ID), its
-load bias and a digest of its resolved dependencies. The backend must compare contents before attaching, so a
-stale or forged copy is never used. Without `can_share_relro`, `share` falls back to `protect`
+`share` is the memory optimization. Processes that load the same library at the same address, with the same
+dependency addresses, map one shared, read-only, relocated copy instead of each keeping its own dirty pages
+(Android does this). The key (`relro_key`) covers the image identity (GNU build ID), its load bias and a digest of
+its dependencies' load biases. Each process still relocates, and the backend replaces only the pages whose
+contents match, so a stale or forged copy is never used; saving the relocation work too would need a trusted
+publisher (Android's zygote). Without `can_share_relro`, `share` falls back to `protect`
 (`effective_relro_mode`).
 
 ### 7. Untrusted input, validated once
@@ -436,6 +437,15 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   access (Haiku-style kernels), and named for the OS (`<file>_seg<N>rx`, Linux `[anon:...]`).
 - Loading a `DT_NEEDED` tree breadth first through `DT_RPATH`, the library path, `DT_RUNPATH` and the system
   path, with `$ORIGIN`; rollback of everything a failed open added.
+- Secure mode for programs more privileged than their invoker (`loader_options::secure`, or the backend's
+  `os::can_query_security`, Linux `AT_SECURE`): the library path is ignored, and only absolute `DT_RPATH` /
+  `DT_RUNPATH` entries without `$` count. The system path and library services still apply.
+- The preload list (`try_preload`, the `LD_PRELOAD` role): names separated by colons or spaces, opened global and
+  kept loaded, ahead of everything else in the base global scope. A name that cannot be loaded is reported and
+  skipped; in secure mode paths are refused and bare names come only from the system path.
+- Filters: a `DT_FILTER` object's definitions come from its filtees (a symbol they lack is undefined, and a
+  missing filtee fails the load); a `DT_AUXILIARY` object prefers its filtees, falls back to its own definitions,
+  and loads without them. Filtees are loaded with their filter and live as long as it does.
 - Open counts and unloading. An object stays while it is open, `nodelete` (`DF_1_NODELETE`, `RTLD_NODELETE`), or
   reachable through `DT_NEEDED` or a symbol binding outside its dependencies (glibc's `l_reldeps`), found by a
   sweep that never allocates. Finalizers run before unloading, latest initialized first, and may open and close
@@ -443,6 +453,13 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 - Initializers and finalizers: `DT_INIT` / `DT_INIT_ARRAY` with glibc's `(argc, argv, envp)`, dependencies first;
   `DT_FINI_ARRAY` / `DT_FINI` in reverse initialization order.
 - RELRO `protect` mode, in memory and in the loader's own image views.
+- RELRO `share` mode: after relocation an object's whole RELRO pages are replaced by a copy another process
+  published under the same key (GNU build ID, load bias, the dependencies' load biases), or published for the
+  next one. The backend replaces only pages whose contents match. The Linux backend keeps the copies as files in
+  `/dev/shm` (`context_type::relro_directory`): written read-only, published atomically with `link`, and used only
+  from regular files of the same user that nobody else may write. Off in secure mode.
+- `DT_PREINIT_ARRAY`: `try_load_program` loads the executable and runs its preinit array before any initializer,
+  its dependencies' included (`program()` names it afterwards).
 
 ### Relocations
 
@@ -452,7 +469,8 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 - `IRELATIVE`, in a second pass after the object's other relocations. References to `STT_GNU_IFUNC` definitions,
   and lookups of them, bind to what the resolver returns; each exported IFUNC is resolved once at load and the
   result kept. Resolvers get glibc's arguments for each architecture, with `AT_HWCAP` / `AT_HWCAP2` from the
-  backend (`os::can_query_cpu_features`).
+  backend (`os::can_query_cpu_features`), and on RISC-V `__riscv_hwprobe` (`cpu_features::riscv_hwprobe`; the
+  Linux backend's makes the `riscv_hwprobe` system call).
 - `DT_TEXTREL` / `DF_TEXTREL`: the read-only segments are made writable through the backend while the object is
   relocated and restored before RELRO, keeping execute access as FreeBSD's rtld does (a W^X backend refuses the
   object).
@@ -487,12 +505,22 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 - Module ids, freed on unload and reused lowest first; each thread drops the old owner's block at its next DTV
   update.
 - A static TLS area frozen at the first thread; per-thread TCB, DTV and blocks from the initialization images.
-- `DTPMOD` / `DTPOFF` / `TPOFF`, and `__tls_get_addr` (with i386's `___tls_get_addr`) with lazily allocated
-  blocks for objects loaded later.
-- TLS descriptors for static and dynamic blocks on x86-64, AArch64 and RISC-V. The dynamic descriptor packs module
-  and offset into its argument word, so it allocates nothing.
+- `DTPMOD` / `DTPOFF` / `TPOFF` (and i386's `TLS_TPOFF32`), and `__tls_get_addr` (with i386's
+  `___tls_get_addr`) with lazily allocated blocks for objects loaded later.
+- A static TLS surplus (`loader_options::static_tls_surplus`, 1664 bytes, 64-byte aligned like glibc's): an
+  object that needs static TLS (`DF_STATIC_TLS`) and loads once threads exist gets a block there, initialized in
+  every thread the loader set up (a list threaded through the DTV headers) once the object is relocated.
+- TLS descriptors for static and dynamic blocks on x86-64, i386, AArch64, Arm and RISC-V (64 and 32), REL ones
+  included (Arm's `[argument][entry]` order, and GNU ld's lazy marker in its argument word). The dynamic
+  descriptor packs module and offset into its argument word (16/48 bits, or 8/24 on 32-bit), so it allocates
+  nothing.
+- Through the libc interface, `dlsym` of a TLS symbol gives the calling thread's copy (allocating its block if
+  needed), and `dl_iterate_phdr` reports the calling thread's block in `tls_data`.
 - Tested on every built architecture by running the fixtures' TLS code on a `clone()`d thread that installs its
-  thread pointer through the backend, including a check that the descriptor resolvers preserve registers.
+  thread pointer through the backend, including a check that the descriptor resolvers preserve registers. Clang
+  has no Arm TLS descriptors, so the Arm build makes that fixture with GNU `arm-linux-gnueabihf-g++` when
+  present. riscv32 is not built (see Known gaps), and no toolchain at hand emits `TLS_TPOFF32` (lld cannot link
+  `@gottpoff`), so those two are untested.
 
 ### Public API and the libc contract
 
@@ -516,17 +544,8 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 
 ## Roadmap
 
-- Loader core: adopt kernel-mapped images; self-relocate the loader at startup; the preload list; secure mode for
-  setuid programs; `DT_FILTER` / `DT_AUXILIARY`.
-- RELRO: implement `share` (build-ID based key, attach-or-publish after relocation) for backends that offer it;
-  until then it is applied as `protect`.
-- Relocations: a `__riscv_hwprobe` for RISC-V IFUNC resolvers (passed as null now).
+- Loader core: adopt kernel-mapped images; self-relocate the loader at startup.
 - Lazy binding: riscv32; readers that are safe in signal handlers (design point 13).
-- TLS: surplus static TLS for objects loaded after threads exist (initializing their blocks in every thread
-  needs libc's thread list); TLS descriptors on 32-bit targets (i386, arm, riscv32; REL descriptors read their
-  addend from the slot); `TLS_TPOFF32` on i386; `dlsym` of a TLS symbol (the calling thread's address) and
-  `dl_iterate_phdr`'s `tls_data`.
-- Initialization: `DT_PREINIT_ARRAY` for the main executable.
 - Public API: `dlinfo` beyond `RTLD_DI_LMID` / `RTLD_DI_LINKMAP`; `dlopen(NULL)` (needs the program, so it comes
   with startup); `dl_iterate_phdr` without the loader lock (through lazy binding's `lookup_gate`).
 - libc contract: finalize `<microlinker/rtld_abi.h>`; `getauxval` and `program_name` (they need the startup state

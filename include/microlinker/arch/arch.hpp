@@ -63,6 +63,7 @@ struct RELOCO_COPYABLE dynamic_relocations {
   std::uint32_t tls_dtpoff = reloc_absent; ///< Offset within the module's TLS block.
   std::uint32_t tls_tpoff = reloc_absent;  ///< Offset from the thread pointer (static TLS).
   std::uint32_t tls_desc = reloc_absent;   ///< TLS descriptor.
+  std::uint32_t tls_tpoff_neg = reloc_absent; ///< `tls_tpoff` negated (i386's `R_386_TLS_TPOFF32`).
 };
 
 /**
@@ -99,6 +100,7 @@ template <> struct arch_traits<arch_id::x86> {
       .tls_dtpoff = 36, // R_386_TLS_DTPOFF32
       .tls_tpoff = 14,  // R_386_TLS_TPOFF (negative offset; R_386_TLS_TPOFF32 = 37 is the positive form)
       .tls_desc = 41,   // R_386_TLS_DESC
+      .tls_tpoff_neg = 37, // R_386_TLS_TPOFF32
   };
   static constexpr tls_variant tls = tls_variant::variant_2;
   static constexpr std::size_t tls_tcb_size = 0;

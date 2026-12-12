@@ -40,6 +40,10 @@ bool next_path_entry(reloco::string_view &list, reloco::string_view &entry, bool
   return true;
 }
 
+bool trusted_entry(reloco::string_view entry) noexcept {
+  return entry.starts_with('/') && entry.find('$') == reloco::string_view::npos;
+}
+
 reloco::result<void> try_build_candidate(reloco::string_view entry, reloco::string_view origin,
                                          reloco::string_view name, path_buffer &out) noexcept {
   out.clear();

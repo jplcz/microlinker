@@ -72,6 +72,13 @@ struct entry_sizes {
   case dt_needed:
     ++info.needed_count;
     break;
+  case dt_filter:
+    info.standard_filter = true;
+    ++info.filtee_count;
+    break;
+  case dt_auxiliary:
+    ++info.filtee_count;
+    break;
   case dt_pltrelsz:
     info.jmprel.size = v;
     break;
@@ -216,8 +223,8 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate(const image_vie
       return reloco::unexpected(reloco::error::invalid_argument);
     }
   }
-  const bool needs_strings = info.symtab != 0U || info.needed_count != 0U || info.has_soname || info.has_runpath ||
-                             info.has_rpath;
+  const bool needs_strings = info.symtab != 0U || info.needed_count != 0U || info.filtee_count != 0U ||
+                             info.has_soname || info.has_runpath || info.has_rpath;
   if (needs_strings && !info.strtab.present()) {
     return reloco::unexpected(reloco::error::out_of_bounds);
   }
@@ -277,6 +284,30 @@ reloco::result<reloco::string_view> dynamic_info::try_needed(const image_view &i
     if (entry.tag == dt_needed) {
       if (seen == index) {
         return image.try_string(strtab.vaddr, strtab.size, entry.value);
+      }
+      ++seen;
+    }
+  }
+  return reloco::unexpected(reloco::error::not_found);
+}
+
+reloco::result<dynamic_info::filtee> dynamic_info::try_filtee(const image_view &image, std::size_t index) const noexcept {
+  if (index >= filtee_count) {
+    return reloco::unexpected(reloco::error::out_of_bounds);
+  }
+  const unsigned long entry_size = static_cast<unsigned long>(image.word_size()) * 2U;
+  const unsigned long count = dynamic_size / entry_size;
+  std::size_t seen = 0;
+  for (unsigned long position = 0; position < count; ++position) {
+    const std::size_t slot = RELOCO_TRY(reloco::try_from<std::size_t>(position));
+    const dyn_entry entry = RELOCO_TRY(try_read_entry(image, dynamic_vaddr, slot));
+    if (entry.tag == dt_null) {
+      break;
+    }
+    if (entry.tag == dt_filter || entry.tag == dt_auxiliary) {
+      if (seen == index) {
+        return filtee{.name = RELOCO_TRY(image.try_string(strtab.vaddr, strtab.size, entry.value)),
+                      .auxiliary = entry.tag == dt_auxiliary};
       }
       ++seen;
     }

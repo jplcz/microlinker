@@ -113,10 +113,15 @@ protected:
     builtins_.push_back(
         rtld::builtin_symbol{"__aeabi_read_tp", std::bit_cast<std::uintptr_t>(&microlinker_aeabi_read_tp)});
 #endif
+    make_loader(rtld::loader_options{}.static_tls_surplus);
+  }
+
+  void make_loader(std::size_t surplus) {
     loader_ = std::make_unique<loader>(
         reloco::value_ref(context_), heap_->ref(),
         rtld::loader_options{.publish_to_debugger = false,
-                             .builtins = reloco::span<const rtld::builtin_symbol>(builtins_.data(), builtins_.size())});
+                             .builtins = reloco::span<const rtld::builtin_symbol>(builtins_.data(), builtins_.size()),
+                             .static_tls_surplus = surplus});
   }
 
   void TearDown() override {
@@ -212,7 +217,8 @@ TEST_F(Tls, ObjectsLoadedBeforeThreadsGetStaticBlocks) {
   EXPECT_TRUE(user.tls_static);
   EXPECT_TRUE(lib.tls_static);
   EXPECT_NE(user.tls_offset, lib.tls_offset);
-  EXPECT_FALSE(loader_->try_lookup("tls_counter").has_value()); // a TLS variable has no thread-free address
+  // A TLS variable has no thread-free address: only lookups through the libc interface answer (with the caller's).
+  EXPECT_FALSE(loader_->try_lookup("tls_counter").has_value());
 }
 
 TEST_F(Tls, EveryAccessModelSeesTheThreadsOwnInitializedBlocks) {
@@ -249,6 +255,51 @@ TEST_F(Tls, ObjectsLoadedAfterThreadsGetBlocksOnFirstUse) {
 
 // --- The libc interface (rtld_abi.h) -----------------------------------------------------------------------------
 
+// Run on a loader thread: TLS lookups through the libc interface answer with the calling thread's copy.
+int dlsym_tls_dyn_value() {
+  const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
+  std::array<char, 128> error{};
+  const auto *const value =
+      static_cast<const int *>(ops->symbol(nullptr, "tls_dyn_value", nullptr, nullptr, error.data(), error.size()));
+  return value == nullptr ? -1 : *value;
+}
+
+int phdr_tls_data_seen() {
+  const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
+  int seen = 0;
+  ops->iterate_phdr(
+      [](microlinker_phdr_info *info, std::size_t, void *data) {
+        if (info->tls_modid != 0U && info->tls_data != nullptr) {
+          *static_cast<int *>(data) += *static_cast<const int *>(info->tls_data); // tls_dyn_value is first
+        }
+        return 0;
+      },
+      &seen);
+  return seen;
+}
+
+TEST_F(Tls, LibcLookupsOfTlsSymbolsAnswerWithTheCallersCopy) {
+  ASSERT_TRUE(loader_->try_activate().has_value());
+  const std::uintptr_t tp = new_thread();
+  ASSERT_NE(tp, 0U);
+  load(MICROLINKER_FIXTURE_TLS_DYN);
+  job work{};
+  work.calls[0] = &phdr_tls_data_seen;    // no block yet
+  work.calls[1] = &dlsym_tls_dyn_value;   // allocates it
+  work.calls[2] = &phdr_tls_data_seen;    // reported now
+  work.count = 3;
+  work.thread_pointer = tp;
+  work.context = &context_;
+  run_on_thread(work);
+  EXPECT_EQ(work.results[0], 0);
+  EXPECT_EQ(work.results[1], 11);
+  EXPECT_EQ(work.results[2], 11);
+  EXPECT_EQ(run(tp, {"tls_dyn_bump"}), std::vector<int>{12});
+  work.count = 2;
+  run_on_thread(work);
+  EXPECT_EQ(work.results[1], 12); // the same block the code uses
+}
+
 TEST_F(Tls, LibcInterfaceOffersThreadAndForkMembers) {
   const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
   ASSERT_NE(ops, nullptr);
@@ -257,7 +308,12 @@ TEST_F(Tls, LibcInterfaceOffersThreadAndForkMembers) {
   EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, allocate_tls));
   EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, fork_child));
   EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, is_initial_namespace));
-  EXPECT_FALSE(MICROLINKER_RTLD_HAS(ops, getauxval)); // needs startup state the loader does not keep yet
+  EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, program_name));
+  // No loader started this process: nothing was recorded.
+  int found = 1;
+  EXPECT_EQ(ops->getauxval(6 /* AT_PAGESZ */, &found), 0U);
+  EXPECT_EQ(found, 0);
+  EXPECT_STREQ(ops->program_name(), "");
   EXPECT_EQ(ops->is_initial_namespace(&ops), 1);
   // No active loader: nothing to allocate from.
   EXPECT_EQ(ops->allocate_tls(nullptr, tcb_size, 64), nullptr);
@@ -370,12 +426,29 @@ TEST_F(Tls, DescriptorsReachBlocksAllocatedOnFirstUse) {
 }
 #endif
 
-TEST_F(Tls, StaticTlsObjectsCannotBeLoadedOnceThreadsExist) {
-  ASSERT_NE(new_thread(), 0U);
+TEST_F(Tls, StaticTlsObjectsLoadedOnceThreadsExistTakeTheSurplus) {
+  const std::uintptr_t before = new_thread();
+  ASSERT_NE(before, 0U);
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_LIB); // initial-exec: DF_STATIC_TLS
+  ASSERT_TRUE(loaded.has_value()) << str(loader_->last_error());
+  EXPECT_TRUE(loader_->object(*loaded).tls_static);
+  const std::uintptr_t after = new_thread();
+  ASSERT_NE(after, 0U);
+  // Initial-exec and __tls_get_addr accesses reach the same, initialized, block in either thread.
+  EXPECT_EQ(run(before, {"tls_get_ie", "tls_bump_ie", "tls_get_counter", "tls_bump_counter", "tls_zero_sum",
+                         "tls_get_ie", "tls_get_counter"}),
+            (std::vector<int>{7, 8, 5, 6, 0, 8, 6}));
+  EXPECT_EQ(run(after, {"tls_get_ie", "tls_get_counter", "tls_zero_sum"}), (std::vector<int>{7, 5, 0}));
+}
+
+TEST_F(Tls, StaticTlsObjectsCannotBeLoadedOnceTheSurplusIsUsedUp) {
+  make_loader(0);
+  ASSERT_NE(new_thread(), 0U);
+  auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_LIB);
   ASSERT_FALSE(loaded.has_value());
   EXPECT_EQ(loaded.error(), reloco::error::resource_exhausted);
-  EXPECT_NE(str(loader_->last_error()).find("needs static TLS, but threads already exist"), std::string::npos)
+  EXPECT_NE(str(loader_->last_error()).find("needs static TLS, but threads already exist and the surplus has no room"),
+            std::string::npos)
       << str(loader_->last_error());
   EXPECT_EQ(loader_->object_count(), 0U);
 }

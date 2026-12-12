@@ -55,6 +55,7 @@
  * | `try_attach_shared_relro(ctx, key, range) -> result<bool>` and `try_publish_shared_relro(ctx, key, range) -> result<void>` | `can_share_relro` | Reuse one relocated copy of an image's RELRO pages across processes |
  * | `query_cpu_features(cctx) -> cpu_features` | `can_query_cpu_features` | The CPU's capability bits (Linux `AT_HWCAP` / `AT_HWCAP2`), passed to IFUNC resolvers |
  * | `try_provide_library(ctx, name) -> result<provided_library<file_type, library_handle_type>>`, `release_library(ctx, handle) -> void` and `library_service_forked(ctx, libraries) -> void` | `can_provide_libraries` | A service that loads or fetches libraries on demand (over IPC, from the network, ...) instead of, or before, the file system |
+ * | `is_secure(cctx) -> bool` | `can_query_security` | The process runs with more privilege than its invoker (setuid / setgid, Linux `AT_SECURE`): the loader then trusts only system directories (secure mode) |
  * | `static constexpr std::size_t namespace_limit` | `can_isolate_namespaces` | Link-map namespaces (`dlmopen`): how many may exist at once, the base one included. Without it, only the base namespace exists |
  *
  * Memory is created with its access, as kernels that only have "create an area" and "map a file" calls (Haiku)
@@ -99,6 +100,9 @@ namespace microlinker::os {
 struct RELOCO_COPYABLE cpu_features {
   unsigned long hwcap = 0;
   unsigned long hwcap2 = 0;
+  /// RISC-V: address of a function with `__riscv_hwprobe`'s signature and result, which IFUNC resolvers get as
+  /// their second argument (glibc's convention); 0 if the backend has none.
+  unsigned long riscv_hwprobe = 0;
 };
 
 /** @brief The longest region name the loader passes to a backend that does not state its own limit. */
@@ -383,6 +387,16 @@ concept can_register_images =
         os_backend_traits<Tag>::try_register_image(ctx, info)
       } noexcept -> std::same_as<reloco::result<typename os_backend_traits<Tag>::image_handle_type>>;
       { os_backend_traits<Tag>::unregister_image(ctx, handle) } noexcept -> std::same_as<void>;
+    };
+
+/**
+ * @brief The backend knows whether the process is privileged beyond its invoker (setuid, setgid, file capabilities:
+ *        Linux `AT_SECURE`). The loader then runs in secure mode (`loader_options::secure`).
+ */
+template <typename Tag>
+concept can_query_security =
+    os_backend<Tag> && requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> cctx) {
+      { os_backend_traits<Tag>::is_secure(cctx) } noexcept -> std::same_as<bool>;
     };
 
 /** @brief The backend knows the CPU's capability bits; without it IFUNC resolvers see only the baseline. */

@@ -6,7 +6,8 @@
 
 /**
  * @file reloco_port.hpp
- * @brief Routes reloco's and microfmt's assertion failures into the loader instead of the C runtime.
+ * @brief Routes reloco's and microfmt's assertion failures, and reloco's default allocator, into the loader
+ *        instead of the C runtime.
  *
  * Force-included (`-include`) ahead of everything else in every translation unit that links
  * `jplcz_microlinker` (see CMakeLists.txt), together with `RELOCO_KERNEL` and
@@ -16,6 +17,11 @@
  */
 
 // The signature is fixed by reloco's RELOCO_KERNEL_PANIC hook, which passes C strings.
+// reloco's default allocator would be the process heap (libc's malloc), which the loader cannot use. It is
+// whatever microlinker::rtld::install_default_allocator installed (the ld.so installs its loader heap), and
+// refuses every request before that: see microlinker/rtld/default_allocator.hpp.
+#define RELOCO_DEFAULT_ALLOCATOR_CUSTOM 1
+
 extern "C" [[noreturn]] void microlinker_panic(const char *expression, const char *file, int line,
                                                const char *message) noexcept;
 

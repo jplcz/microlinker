@@ -51,6 +51,9 @@ struct RELOCO_POINTER phdr_info {
   std::uint64_t adds = 0;      ///< Objects ever loaded: a changed count tells a cache to start over.
   std::uint64_t subs = 0;      ///< Objects ever unloaded.
   unsigned long tls_module = 0;
+  /// The calling thread's block of `tls_module`, 0 if it has none yet. Reported only through the libc interface,
+  /// whose threads have TLS this loader set up (`loader_hooks::iterate_phdr`).
+  unsigned long tls_data = 0;
 };
 
 } // namespace microlinker::rtld

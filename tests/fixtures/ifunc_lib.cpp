@@ -15,7 +15,14 @@ __attribute__((visibility("hidden"))) unsigned long resolver_argument = 0;
 
 static int answer() { return 42; }
 
+__attribute__((visibility("hidden"))) void *resolver_probe = nullptr;
+
+#if defined(__riscv)
+int_function ifunc_pick(unsigned long hwcap, void *probe, void *) {
+  resolver_probe = probe; // __riscv_hwprobe
+#else
 int_function ifunc_pick(unsigned long hwcap) {
+#endif
   ++resolver_calls;
   resolver_argument = hwcap;
   return &answer;
@@ -27,5 +34,6 @@ __attribute__((visibility("hidden"))) int local_value() __attribute__((ifunc("if
 int ifunc_call_local() { return local_value(); }
 int ifunc_resolver_calls() { return resolver_calls; }
 unsigned long ifunc_resolver_argument() { return resolver_argument; }
+void *ifunc_resolver_probe() { return resolver_probe; }
 
 } // extern "C"

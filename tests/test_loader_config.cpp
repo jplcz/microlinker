@@ -22,9 +22,9 @@ static_assert(microlinker::effective_relro_mode<archetype_backend_tag>(relro_mod
 static_assert(microlinker::effective_relro_mode<archetype_backend_tag>(relro_mode::share) == relro_mode::share);
 
 #if defined(__linux__)
-// Linux has no RELRO sharing: share degrades to protect.
+// Linux shares RELRO through files: share is kept.
 static_assert(microlinker::effective_relro_mode<microlinker::os::linux_backend_tag>(relro_mode::share) ==
-              relro_mode::protect);
+              relro_mode::share);
 #endif
 
 TEST(LoaderConfig, DefaultsToProtect) {

@@ -25,9 +25,9 @@
  *
  * This header is plain C so that any libc can include it; it depends only on <stddef.h> and <stdint.h>.
  *
- * Status: draft. The layout may still change until the first release. The loader implements the thread, fork and
- * dynamic-loading members and `is_initial_namespace`; `getauxval` and `program_name` are not offered yet (`size`
- * ends before them).
+ * Status: draft. The layout may still change until the first release. The loader implements every member;
+ * `getauxval` and `program_name` answer once a loader started the process (the `ld.so` entry point), and report
+ * nothing (0, "") when the loader is a library inside an already running program.
  */
 
 #ifndef MICROLINKER_RTLD_ABI_H

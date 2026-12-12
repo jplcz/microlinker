@@ -4,6 +4,8 @@
 
 #include <microlinker/os/linux.hpp>
 
+#include "syscall.hpp"
+
 #include <reloco/array.hpp>
 #include <reloco/convert.hpp>
 #include <reloco/error_errno.hpp>
@@ -12,40 +14,106 @@
 #include <reloco/string_view.hpp>
 
 #include <bit>
-#include <cerrno>
-#include <climits>
 #include <cstddef>
 #include <cstdint>
 
-#include <fcntl.h>
+// Kernel UAPI headers only: constants and structures, no libc.
+#include <asm/unistd.h>
+#include <linux/auxvec.h>
+#include <linux/errno.h>
+#include <linux/fcntl.h>
 #include <linux/futex.h>
-#include <signal.h>
-#include <sys/auxv.h>
-#include <sys/mman.h>
-#include <sys/prctl.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/types.h>
-#include <unistd.h>
+#include <linux/limits.h>
+#include <linux/mman.h>
+#include <linux/prctl.h>
+#include <linux/stat.h>
 
 #if defined(__x86_64__)
 #include <asm/prctl.h>
-#elif defined(__arm__)
-#include <asm/unistd.h>
 #endif
 #if defined(__i386__)
 #include <asm/ldt.h> // struct user_desc, for set_thread_area
+#endif
+
+// The system call entry for i386 and 32-bit Arm (syscall.hpp): arguments on the stack / in r0-r3 and the stack,
+// moved into the kernel's registers around the trap.
+#if defined(__i386__)
+__asm__(".text\n"
+        ".globl microlinker_linux_syscall6\n"
+        ".hidden microlinker_linux_syscall6\n"
+        ".type microlinker_linux_syscall6, @function\n"
+        "microlinker_linux_syscall6:\n"
+        "  pushl %ebp\n"
+        "  pushl %edi\n"
+        "  pushl %esi\n"
+        "  pushl %ebx\n"
+        "  movl 20(%esp), %ebx\n"
+        "  movl 24(%esp), %ecx\n"
+        "  movl 28(%esp), %edx\n"
+        "  movl 32(%esp), %esi\n"
+        "  movl 36(%esp), %edi\n"
+        "  movl 40(%esp), %ebp\n"
+        "  movl 44(%esp), %eax\n"
+        "  int $0x80\n"
+        "  popl %ebx\n"
+        "  popl %esi\n"
+        "  popl %edi\n"
+        "  popl %ebp\n"
+        "  ret\n"
+        ".size microlinker_linux_syscall6, . - microlinker_linux_syscall6\n");
+#elif defined(__arm__)
+__asm__(".text\n"
+        ".arm\n"
+        ".globl microlinker_linux_syscall6\n"
+        ".hidden microlinker_linux_syscall6\n"
+        ".type microlinker_linux_syscall6, %function\n"
+        "microlinker_linux_syscall6:\n"
+        "  push {r4, r5, r7, lr}\n"
+        "  ldr r4, [sp, #16]\n"
+        "  ldr r5, [sp, #20]\n"
+        "  ldr r7, [sp, #24]\n"
+        "  svc 0\n"
+        "  pop {r4, r5, r7, lr}\n"
+        "  bx lr\n"
+        ".size microlinker_linux_syscall6, . - microlinker_linux_syscall6\n");
 #endif
 
 namespace microlinker::os {
 namespace {
 
 using traits = os_backend_traits<linux_backend_tag>;
+using linux_sys::checked;
+using linux_sys::failed;
+using linux_sys::linux_syscall;
 
 /// Longest path `try_open` accepts, excluding the terminating NUL.
 inline constexpr std::size_t max_path_length = PATH_MAX - 1;
 
-[[nodiscard]] reloco::error last_error() noexcept { return reloco::from_errno(errno); }
+// File modes and signal numbers, the same on every supported architecture (generic Linux values).
+inline constexpr unsigned file_type_mask = 0170000U;
+inline constexpr unsigned regular_file = 0100000U;
+inline constexpr unsigned group_or_other_write = 0022U;
+inline constexpr int signal_block = 0;   // SIG_BLOCK
+inline constexpr int signal_setmask = 2; // SIG_SETMASK
+inline constexpr int signal_ill = 4;
+inline constexpr int signal_trap = 5;
+inline constexpr int signal_bus = 7;
+inline constexpr int signal_fpe = 8;
+inline constexpr int signal_segv = 11;
+inline constexpr int signal_sys = 31;
+
+/// `O_LARGEFILE`: implied on 64-bit kernels, needed on 32-bit ones for files past 2 GiB.
+inline constexpr long open_large = O_LARGEFILE;
+
+/// A system call that may be interrupted, retried on `EINTR`.
+template <typename Call> [[nodiscard]] long retrying(const Call &call) noexcept {
+  for (;;) {
+    const long result = call();
+    if (result != -EINTR) {
+      return result;
+    }
+  }
+}
 
 [[nodiscard]] int to_prot(memory_protection protection) noexcept {
   int prot = PROT_NONE;
@@ -71,115 +139,139 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_align_up(unsign
   return bumped & ~mask;
 }
 
-// The functions below are the boundary to the C system call wrappers, which take and return raw pointers
-// (CODING_STANDARDS 6.8 allows raw pointers at an extern "C" boundary). Each one converts between integer
-// addresses and pointers right at the call and does nothing else with the pointer.
+// The functions below are the boundary to the kernel, whose calls take raw addresses. Each one converts between
+// integer addresses and pointers right at the call and does nothing else with the pointer.
 RELOCO_BEGIN_UNSAFE_CODE
+
+/// `mmap`; `offset` is page-aligned. 32-bit kernels take it in 4096-byte units (`mmap2`).
+[[nodiscard]] long sys_mmap(unsigned long address, std::size_t size, int prot, int flags, int fd,
+                            std::uint64_t offset) noexcept {
+#if defined(__NR_mmap2)
+  return linux_syscall(__NR_mmap2, static_cast<long>(address), static_cast<long>(size), prot, flags, fd,
+                       static_cast<long>(offset >> 12U));
+#else
+  return linux_syscall(__NR_mmap, static_cast<long>(address), static_cast<long>(size), prot, flags, fd,
+                       static_cast<long>(offset));
+#endif
+}
 
 /// Anonymous memory anywhere; `PROT_NONE` with `MAP_NORESERVE` is a reservation.
 [[nodiscard]] reloco::result<unsigned long> sys_mmap_anonymous(std::size_t size, int prot) noexcept {
   const int flags = MAP_PRIVATE | MAP_ANONYMOUS | (prot == PROT_NONE ? MAP_NORESERVE : 0);
-  void *const address = ::mmap(nullptr, size, prot, flags, -1, 0);
-  if (address == MAP_FAILED) {
-    return reloco::unexpected(last_error());
-  }
-  return std::bit_cast<unsigned long>(address);
+  return checked(sys_mmap(0, size, prot, flags, -1, 0));
 }
 
 /// Anonymous memory at exactly `range`, replacing what was there (the reservation's `PROT_NONE` pages).
 [[nodiscard]] reloco::result<void> sys_mmap_anonymous_fixed(address_range range, int prot) noexcept {
-  void *const address =
-      ::mmap(std::bit_cast<void *>(range.base), range.size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-  if (address == MAP_FAILED) {
-    return reloco::unexpected(last_error());
-  }
+  RELOCO_RETURN_IF_ERROR(
+      checked(sys_mmap(range.base, range.size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)));
   return {};
 }
 
 /// `PR_SET_VMA_ANON_NAME` (Linux 5.17 with `CONFIG_ANON_VMA_NAME`); `name` is NUL-terminated.
 [[nodiscard]] reloco::result<void> sys_name_anonymous(address_range range, const char *name) noexcept {
-  if (::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, range.base, range.size, name) != 0) {
-    return reloco::unexpected(last_error());
-  }
+  RELOCO_RETURN_IF_ERROR(checked(linux_syscall(__NR_prctl, PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+                                               static_cast<long>(range.base), static_cast<long>(range.size),
+                                               std::bit_cast<long>(name))));
   return {};
 }
 
 void sys_munmap(unsigned long base, std::size_t size) noexcept {
   if (size != 0U) {
     // munmap fails only for arguments the callers already validated; nothing useful can be done about it.
-    static_cast<void>(::munmap(std::bit_cast<void *>(base), size));
+    static_cast<void>(linux_syscall(__NR_munmap, static_cast<long>(base), static_cast<long>(size)));
   }
 }
 
 [[nodiscard]] reloco::result<void> sys_mprotect(address_range range, int prot) noexcept {
-  if (::mprotect(std::bit_cast<void *>(range.base), range.size, prot) != 0) {
-    return reloco::unexpected(last_error());
-  }
+  RELOCO_RETURN_IF_ERROR(
+      checked(linux_syscall(__NR_mprotect, static_cast<long>(range.base), static_cast<long>(range.size), prot)));
   return {};
 }
 
-[[nodiscard]] reloco::result<void> sys_mmap_file(int fd, off_t offset, address_range range, int prot) noexcept {
-  void *const address =
-      ::mmap(std::bit_cast<void *>(range.base), range.size, prot, MAP_PRIVATE | MAP_FIXED, fd, offset);
-  if (address == MAP_FAILED) {
-    return reloco::unexpected(last_error());
-  }
+[[nodiscard]] reloco::result<void> sys_mmap_file(int fd, std::uint64_t offset, address_range range,
+                                                 int prot) noexcept {
+  RELOCO_RETURN_IF_ERROR(checked(sys_mmap(range.base, range.size, prot, MAP_PRIVATE | MAP_FIXED, fd, offset)));
   return {};
+}
+
+#if defined(__riscv)
+/// `__riscv_hwprobe` for IFUNC resolvers: the `riscv_hwprobe` system call; 0 or a negative errno, as glibc's.
+int riscv_hwprobe(void *pairs, std::size_t pair_count, std::size_t cpu_count, unsigned long *cpus,
+                  unsigned flags) noexcept {
+  return static_cast<int>(linux_syscall(__NR_riscv_hwprobe, std::bit_cast<long>(pairs),
+                                        static_cast<long>(pair_count), static_cast<long>(cpu_count),
+                                        std::bit_cast<long>(cpus), static_cast<long>(flags)));
+}
+#endif
+
+/// `openat(AT_FDCWD, path, flags, mode)` (every architecture has `openat`; not all have `open`).
+[[nodiscard]] long sys_openat(const char *path, long flags, long mode) noexcept {
+  return retrying([path, flags, mode]() noexcept {
+    return linux_syscall(__NR_openat, AT_FDCWD, std::bit_cast<long>(path), flags | open_large, mode);
+  });
 }
 
 [[nodiscard]] reloco::result<int> sys_open(const reloco::array<char, PATH_MAX> &path) noexcept {
-  for (;;) {
-    const int fd = ::open(path.data(), O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-      return fd;
-    }
-    if (errno != EINTR) {
-      return reloco::unexpected(last_error());
-    }
-  }
+  const unsigned long fd = RELOCO_TRY(checked(sys_openat(path.data(), O_RDONLY | O_CLOEXEC, 0)));
+  return static_cast<int>(fd);
 }
 
-[[nodiscard]] reloco::result<std::size_t> sys_pread(int fd, reloco::span<std::byte> out, off_t offset) noexcept {
-  for (;;) {
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    const ssize_t count = ::pread(fd, out.unsafe_data(), out.size(), offset);
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    if (count >= 0) {
-      return reloco::try_from<std::size_t>(count);
-    }
-    if (errno != EINTR) {
-      return reloco::unexpected(last_error());
-    }
-  }
+void sys_close(int fd) noexcept { static_cast<void>(linux_syscall(__NR_close, fd)); }
+
+[[nodiscard]] reloco::result<std::size_t> sys_pread(int fd, reloco::span<std::byte> out,
+                                                    std::uint64_t offset) noexcept {
+  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+  const long buffer = std::bit_cast<long>(out.unsafe_data());
+  RELOCO_END_UNSAFE_BUFFER_USAGE
+  const auto count = static_cast<long>(out.size());
+  const long result = retrying([fd, buffer, count, offset]() noexcept {
+#if defined(__LP64__)
+    return linux_syscall(__NR_pread64, fd, buffer, count, static_cast<long>(offset));
+#else
+    const auto low = static_cast<long>(offset & 0xffffffffU);
+    const auto high = static_cast<long>(offset >> 32U);
+#if defined(__arm__)
+    return linux_syscall(__NR_pread64, fd, buffer, count, 0, low, high); // EABI: the pair starts at an even register
+#else
+    return linux_syscall(__NR_pread64, fd, buffer, count, low, high);
+#endif
+#endif
+  });
+  return checked(result);
+}
+
+/// `statx` of an open file (every architecture has it; RISC-V has no `fstat`).
+[[nodiscard]] reloco::result<struct statx> sys_statx(int fd) noexcept {
+  struct statx info {};
+  constexpr const char *empty = "";
+  RELOCO_RETURN_IF_ERROR(checked(linux_syscall(__NR_statx, fd, std::bit_cast<long>(empty), AT_EMPTY_PATH,
+                                               STATX_TYPE | STATX_MODE | STATX_UID | STATX_SIZE,
+                                               std::bit_cast<long>(&info))));
+  return info;
 }
 
 [[nodiscard]] reloco::result<std::uint64_t> sys_file_size(int fd) noexcept {
-  struct stat info {};
-  if (::fstat(fd, &info) != 0) {
-    return reloco::unexpected(last_error());
-  }
-  return reloco::try_from<std::uint64_t>(info.st_size);
+  const struct statx info = RELOCO_TRY(sys_statx(fd));
+  return std::uint64_t{info.stx_size};
+}
+
+[[nodiscard]] long sys_write(int fd, const void *bytes, std::size_t size) noexcept {
+  return retrying([fd, bytes, size]() noexcept {
+    return linux_syscall(__NR_write, fd, std::bit_cast<long>(bytes), static_cast<long>(size));
+  });
 }
 
 [[nodiscard]] reloco::result<std::size_t> sys_write_stderr(reloco::string_view text) noexcept {
-  for (;;) {
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    const ssize_t count = ::write(STDERR_FILENO, text.unsafe_data(), text.size());
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    if (count >= 0) {
-      return reloco::try_from<std::size_t>(count);
-    }
-    if (errno != EINTR) {
-      return reloco::unexpected(last_error());
-    }
-  }
+  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+  const long result = sys_write(2, text.unsafe_data(), text.size());
+  RELOCO_END_UNSAFE_BUFFER_USAGE
+  return checked(result);
 }
 
 [[nodiscard]] reloco::result<void> sys_set_thread_pointer(unsigned long address) noexcept {
 #if defined(__x86_64__)
-  if (::syscall(SYS_arch_prctl, ARCH_SET_FS, address) != 0) {
-    return reloco::unexpected(last_error());
-  }
+  RELOCO_RETURN_IF_ERROR(checked(linux_syscall(__NR_arch_prctl, ARCH_SET_FS, static_cast<long>(address))));
   return {};
 #elif defined(__aarch64__)
   __asm__ volatile("msr tpidr_el0, %0" : : "r"(address) : "memory");
@@ -188,9 +280,7 @@ void sys_munmap(unsigned long base, std::size_t size) noexcept {
   __asm__ volatile("mv tp, %0" : : "r"(address) : "memory");
   return {};
 #elif defined(__arm__)
-  if (::syscall(__ARM_NR_set_tls, address) != 0) {
-    return reloco::unexpected(last_error());
-  }
+  RELOCO_RETURN_IF_ERROR(checked(linux_syscall(__ARM_NR_set_tls, static_cast<long>(address))));
   return {};
 #elif defined(__i386__)
   // A GDT TLS entry based at `address`, selected by %gs. The kernel keeps the TLS entries per thread, so reuse the
@@ -206,14 +296,13 @@ void sys_munmap(unsigned long base, std::size_t size) noexcept {
   desc.seg_32bit = 1U;
   desc.limit_in_pages = 1U;
   desc.useable = 1U;
-  if (::syscall(SYS_set_thread_area, &desc) != 0) {
+  const long first = linux_syscall(__NR_set_thread_area, std::bit_cast<long>(&desc));
+  if (failed(first)) {
     if (!reuse) {
-      return reloco::unexpected(last_error());
+      return reloco::unexpected(linux_sys::error_of(first));
     }
     desc.entry_number = pick_free; // %gs held something set_thread_area does not manage
-    if (::syscall(SYS_set_thread_area, &desc) != 0) {
-      return reloco::unexpected(last_error());
-    }
+    RELOCO_RETURN_IF_ERROR(checked(linux_syscall(__NR_set_thread_area, std::bit_cast<long>(&desc))));
   }
   selector = (desc.entry_number << 3U) | 3U; // GDT, requested privilege level 3
   __asm__ volatile("movl %0, %%gs" : : "r"(selector) : "memory");
@@ -228,8 +317,7 @@ constexpr std::size_t max_execfn_length = PATH_MAX;
 
 // AT_EXECFN points at a NUL-terminated string the kernel placed on the initial stack, alive for the whole
 // process; measured once here (bounded) and kept as a string view in the context.
-[[nodiscard]] reloco::string_view execfn_path() noexcept {
-  const unsigned long address = ::getauxval(AT_EXECFN);
+[[nodiscard]] reloco::string_view execfn_path(unsigned long address) noexcept {
   if (address == 0U) {
     return {};
   }
@@ -245,23 +333,29 @@ constexpr std::size_t max_execfn_length = PATH_MAX;
 
 void sys_futex(const wait_word &word, int operation, std::uint32_t value) noexcept {
   // Errors are not interesting: EAGAIN (the word already changed) and EINTR are both "re-check the word".
-  static_cast<void>(::syscall(SYS_futex, &word, operation, value, nullptr, nullptr, 0));
+#if defined(__NR_futex)
+  constexpr long futex_call = __NR_futex;
+#else
+  constexpr long futex_call = __NR_futex_time64; // 32-bit kernels without the old-time_t calls (riscv32)
+#endif
+  static_cast<void>(linux_syscall(futex_call, std::bit_cast<long>(&word), operation, static_cast<long>(value)));
 }
 
 [[nodiscard]] std::uint64_t sys_sigprocmask(int how, std::uint64_t set) noexcept {
   std::uint64_t old = 0;
   // The kernel's sigset is 64 bits on every supported architecture; the call cannot fail with valid arguments.
-  static_cast<void>(::syscall(SYS_rt_sigprocmask, how, &set, &old, sizeof(set)));
+  static_cast<void>(linux_syscall(__NR_rt_sigprocmask, how, std::bit_cast<long>(&set), std::bit_cast<long>(&old),
+                                  static_cast<long>(sizeof(set))));
   return old;
 }
 
 [[nodiscard]] unsigned long sys_gettid() noexcept {
-  return static_cast<unsigned long>(::syscall(SYS_gettid));
+  return static_cast<unsigned long>(linux_syscall(__NR_gettid));
 }
 
 [[noreturn]] void sys_exit_group(int status) noexcept {
   for (;;) {
-    static_cast<void>(::syscall(SYS_exit_group, status));
+    static_cast<void>(linux_syscall(__NR_exit_group, status));
   }
 }
 
@@ -269,35 +363,87 @@ RELOCO_END_UNSAFE_CODE
 
 } // namespace
 
+namespace {
+
+/// The value of auxiliary vector entry `type` in `auxv` (pairs, ending at `AT_NULL`), 0 if absent.
+[[nodiscard]] unsigned long auxv_value(reloco::span<const unsigned long> auxv, unsigned long type) noexcept {
+  for (std::size_t index = 0; index + 1U < auxv.size() && auxv[index] != AT_NULL; index += 2U) {
+    if (auxv[index] == type) {
+      return auxv[index + 1U];
+    }
+  }
+  return 0;
+}
+
+} // namespace
+
 reloco::result<traits::context_type> traits::try_create_context() noexcept {
-  const unsigned long page = ::getauxval(AT_PAGESZ);
+  // The auxiliary vector from /proc (a loader that is the program's interpreter passes it in instead).
+  reloco::array<unsigned long, 128> auxv{};
+  reloco::array<char, PATH_MAX> path{};
+  constexpr reloco::string_view proc_auxv = "/proc/self/auxv";
+  for (std::size_t index = 0; index < proc_auxv.size(); ++index) {
+    path[index] = proc_auxv[index];
+  }
+  const int fd = RELOCO_TRY(sys_open(path));
+  reloco::array<std::byte, sizeof(unsigned long) * 128U> bytes{};
+  std::size_t filled = 0;
+  for (;;) {
+    auto rest = reloco::span<std::byte>(bytes).try_subspan(filled);
+    if (!rest.has_value() || rest->empty()) {
+      break; // full: the entries the loader needs come first, AT_NULL is implied by the zeroed tail
+    }
+    auto count = sys_pread(fd, *rest, filled);
+    if (!count.has_value() || *count == 0U) {
+      break;
+    }
+    filled += *count;
+  }
+  sys_close(fd);
+  for (std::size_t index = 0; index < auxv.size(); ++index) {
+    reloco::array<std::byte, sizeof(unsigned long)> word{};
+    for (std::size_t byte = 0; byte < word.size(); ++byte) {
+      word[byte] = bytes[(index * word.size()) + byte];
+    }
+    auxv[index] = std::bit_cast<unsigned long>(word);
+  }
+  return try_create_context(reloco::span<const unsigned long>(auxv));
+}
+
+reloco::result<traits::context_type> traits::try_create_context(reloco::span<const unsigned long> auxv) noexcept {
+  const auto getauxval = [auxv](unsigned long type) noexcept { return auxv_value(auxv, type); };
+  const unsigned long page = getauxval(AT_PAGESZ);
   if (page == 0U) {
     return reloco::unexpected(reloco::error::not_found);
   }
   context_type context{};
   context.page_size = RELOCO_TRY(reloco::try_from<std::size_t>(page));
-  context.cpu = cpu_features{.hwcap = ::getauxval(AT_HWCAP), .hwcap2 = ::getauxval(AT_HWCAP2)};
+  context.cpu = cpu_features{.hwcap = getauxval(AT_HWCAP), .hwcap2 = getauxval(AT_HWCAP2)};
+#if defined(__riscv)
+  context.cpu.riscv_hwprobe = std::bit_cast<unsigned long>(&riscv_hwprobe);
+#endif
+  context.secure = getauxval(AT_SECURE) != 0U;
   if (!is_power_of_two(context.page_size)) {
     return reloco::unexpected(reloco::error::invalid_state);
   }
 
-  const unsigned long phdr = ::getauxval(AT_PHDR);
+  const unsigned long phdr = getauxval(AT_PHDR);
   if (phdr != 0U) {
     context.preloaded[context.preloaded_count] = preloaded_image{
         .role = image_role::main_executable,
         .phdr = phdr,
-        .phnum = RELOCO_TRY(reloco::try_from<std::size_t>(::getauxval(AT_PHNUM))),
-        .entry = ::getauxval(AT_ENTRY),
-        .path = execfn_path(),
+        .phnum = RELOCO_TRY(reloco::try_from<std::size_t>(getauxval(AT_PHNUM))),
+        .entry = getauxval(AT_ENTRY),
+        .path = execfn_path(getauxval(AT_EXECFN)),
     };
     ++context.preloaded_count;
   }
-  const unsigned long loader_base = ::getauxval(AT_BASE);
+  const unsigned long loader_base = getauxval(AT_BASE);
   if (loader_base != 0U) {
     context.preloaded[context.preloaded_count] = preloaded_image{.role = image_role::loader, .header = loader_base};
     ++context.preloaded_count;
   }
-  const unsigned long vdso = ::getauxval(AT_SYSINFO_EHDR);
+  const unsigned long vdso = getauxval(AT_SYSINFO_EHDR);
   if (vdso != 0U) {
     // The vDSO is linked to run where the kernel maps it; it has no relocations to apply.
     context.preloaded[context.preloaded_count] =
@@ -308,6 +454,180 @@ reloco::result<traits::context_type> traits::try_create_context() noexcept {
 }
 
 cpu_features traits::query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept { return ctx->cpu; }
+
+bool traits::is_secure(reloco::value_ref<const context_type> ctx) noexcept { return ctx->secure; }
+
+namespace {
+
+/// Builds a shared RELRO file's path: `<directory>/microlinker-relro-<name>-<build ID>-<bias>-<deps>-<size>`,
+/// plus `.<pid>` for the file being written (`temporary`). The name keeps at most 48 characters of the soname
+/// (others than letters, digits, `.`, `-`, `_` become `_`) and 32 bytes of the build ID.
+class relro_path {
+public:
+  relro_path(const traits::context_type &context, const relro_key &key, std::size_t size, bool temporary) noexcept {
+    for (std::size_t index = 0; index < context.relro_directory.size() && context.relro_directory[index] != '\0';
+         ++index) {
+      put(context.relro_directory[index]);
+    }
+    if (length_ == 0U) {
+      ok_ = false; // sharing is off
+      return;
+    }
+    text("/microlinker-relro-");
+    for (std::size_t index = 0; index < key.soname.size() && index < 48U; ++index) {
+      const char c = key.soname[index];
+      const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                         c == '-' || c == '_';
+      put(plain ? c : '_');
+    }
+    put('-');
+    for (std::size_t index = 0; index < key.identity.size() && index < 32U; ++index) {
+      hex(static_cast<std::uint8_t>(key.identity[index]), 2);
+    }
+    put('-');
+    hex(key.load_bias, 2 * sizeof(unsigned long));
+    put('-');
+    hex(key.dependencies, 16);
+    put('-');
+    hex(size, 2 * sizeof(std::size_t));
+    if (temporary) {
+      put('.');
+      hex(std::uint64_t{std::bit_cast<unsigned long>(linux_syscall(__NR_getpid))}, 8);
+    }
+    put('\0');
+  }
+
+  [[nodiscard]] bool ok() const noexcept { return ok_; }
+  [[nodiscard]] const reloco::array<char, PATH_MAX> &path() const & noexcept RELOCO_LIFETIMEBOUND { return path_; }
+  const reloco::array<char, PATH_MAX> &path() const && = delete;
+
+private:
+  void put(char c) noexcept {
+    if (length_ + 1U >= path_.size()) {
+      ok_ = false;
+      return;
+    }
+    path_[length_] = c;
+    ++length_;
+  }
+  void text(reloco::string_view part) noexcept {
+    for (const char c : part) {
+      put(c);
+    }
+  }
+  void hex(std::uint64_t value, unsigned digits) noexcept {
+    for (unsigned digit = digits; digit > 0U; --digit) {
+      put("0123456789abcdef"[(value >> ((digit - 1U) * 4U)) & 0xfU]);
+    }
+  }
+
+  reloco::array<char, PATH_MAX> path_{};
+  std::size_t length_ = 0;
+  bool ok_ = true;
+};
+
+RELOCO_BEGIN_UNSAFE_CODE
+RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+
+/// Maps the identical pages of shared RELRO file `fd` (`range.size` bytes) over `range`.
+void attach_identical_pages(int fd, address_range range, std::size_t page) noexcept {
+  const long copy = sys_mmap(0, range.size, PROT_READ, MAP_SHARED, fd, 0);
+  if (failed(copy)) {
+    return;
+  }
+  const auto *const shared = std::bit_cast<const unsigned char *>(copy);
+  const auto *const own = std::bit_cast<const unsigned char *>(range.base);
+  for (std::size_t offset = 0; offset < range.size; offset += page) {
+    bool same = true;
+    for (std::size_t index = offset; index < offset + page && same; ++index) {
+      same = shared[index] == own[index];
+    }
+    if (same) {
+      // Read-only and private: the page cache's page, which the file's owner (this user) alone could change.
+      static_cast<void>(sys_mmap(range.base + offset, page, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset));
+    }
+  }
+  sys_munmap(static_cast<unsigned long>(copy), range.size);
+}
+
+[[nodiscard]] long sys_open_path(const reloco::array<char, PATH_MAX> &path, long flags, long mode) noexcept {
+  return sys_openat(path.data(), flags, mode);
+}
+
+void sys_publish(const reloco::array<char, PATH_MAX> &temporary, const reloco::array<char, PATH_MAX> &path,
+                 bool written) noexcept {
+  if (written) {
+    static_cast<void>(linux_syscall(__NR_linkat, AT_FDCWD, std::bit_cast<long>(temporary.data()), AT_FDCWD,
+                                    std::bit_cast<long>(path.data()), 0));
+  }
+  static_cast<void>(linux_syscall(__NR_unlinkat, AT_FDCWD, std::bit_cast<long>(temporary.data()), 0));
+}
+
+/// Writes `range` to the new file `fd`.
+[[nodiscard]] bool write_all(int fd, address_range range) noexcept {
+  const auto *const bytes = std::bit_cast<const unsigned char *>(range.base);
+  std::size_t done = 0;
+  while (done < range.size) {
+    const long written = sys_write(fd, bytes + done, range.size - done);
+    if (written <= 0) {
+      return false;
+    }
+    done += static_cast<std::size_t>(written);
+  }
+  return true;
+}
+
+RELOCO_END_UNSAFE_BUFFER_USAGE
+RELOCO_END_UNSAFE_CODE
+
+} // namespace
+
+reloco::result<bool> traits::try_attach_shared_relro(reloco::value_ref<context_type> ctx, const relro_key &key,
+                                                     address_range range) noexcept {
+  const std::size_t page = ctx->page_size;
+  if ((range.base & (page - 1U)) != 0U || (range.size & (page - 1U)) != 0U || range.size == 0U) {
+    return reloco::unexpected(reloco::error::invalid_argument);
+  }
+  const relro_path path(*ctx, key, range.size, false);
+  if (!path.ok()) {
+    return reloco::unexpected(reloco::error::unsupported_operation);
+  }
+  const long opened = sys_open_path(path.path(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
+  if (opened == -ENOENT) {
+    return false;
+  }
+  const int fd = RELOCO_TRY(reloco::try_from<int>(RELOCO_TRY(checked(opened))));
+#if defined(__NR_geteuid32)
+  const auto user = std::bit_cast<unsigned long>(linux_syscall(__NR_geteuid32));
+#else
+  const auto user = std::bit_cast<unsigned long>(linux_syscall(__NR_geteuid));
+#endif
+  auto status = sys_statx(fd);
+  const bool trusted = status.has_value() && (status->stx_mode & file_type_mask) == regular_file &&
+                       status->stx_uid == user && (status->stx_mode & group_or_other_write) == 0U &&
+                       status->stx_size == range.size;
+  if (trusted) {
+    attach_identical_pages(fd, range, page);
+  }
+  sys_close(fd);
+  return true; // a copy exists, whether or not it was usable: it is not published again
+}
+
+reloco::result<void> traits::try_publish_shared_relro(reloco::value_ref<context_type> ctx, const relro_key &key,
+                                                      address_range range) noexcept {
+  const relro_path path(*ctx, key, range.size, false);
+  const relro_path temporary(*ctx, key, range.size, true);
+  if (!path.ok() || !temporary.ok()) {
+    return reloco::unexpected(reloco::error::unsupported_operation);
+  }
+  const int fd = RELOCO_TRY(reloco::try_from<int>(RELOCO_TRY(
+      checked(sys_open_path(temporary.path(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444)))));
+  const bool written = write_all(fd, range);
+  sys_close(fd);
+  // Published whole or not at all: link fails if another process published first, which is as good.
+  sys_publish(temporary.path(), path.path(), written);
+  return written ? reloco::result<void>() : reloco::unexpected(reloco::error::io_error);
+}
 
 std::size_t traits::preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept {
   return ctx->preloaded_count;
@@ -440,14 +760,13 @@ reloco::result<std::size_t> traits::try_read(reloco::value_ref<context_type> ctx
   if (out.empty()) {
     return std::size_t{0};
   }
-  const off_t file_offset = RELOCO_TRY(reloco::try_from<off_t>(offset));
-  return sys_pread(file.fd, out, file_offset);
+  return sys_pread(file.fd, out, offset);
 }
 
 void traits::close(reloco::value_ref<context_type> ctx, file_type file) noexcept {
   static_cast<void>(ctx); // close needs no backend state.
   // A read-only descriptor has no buffered data to lose, so a failed close needs no handling.
-  static_cast<void>(::close(file.fd));
+  sys_close(file.fd);
 }
 
 reloco::result<void> traits::try_map_file(reloco::value_ref<context_type> ctx, file_type file, std::uint64_t offset,
@@ -459,8 +778,7 @@ reloco::result<void> traits::try_map_file(reloco::value_ref<context_type> ctx, f
   if ((offset & mask) != 0U || (range.base & mask) != 0U) {
     return reloco::unexpected(reloco::error::invalid_argument);
   }
-  const off_t file_offset = RELOCO_TRY(reloco::try_from<off_t>(offset));
-  return sys_mmap_file(file.fd, file_offset, range, to_prot(protection));
+  return sys_mmap_file(file.fd, offset, range, to_prot(protection));
 }
 
 reloco::result<void> traits::try_set_thread_pointer(reloco::value_ref<context_type> ctx,
@@ -499,8 +817,9 @@ namespace {
 }
 
 /// Every signal except those raised synchronously by the faulting instruction, which must stay deliverable.
-constexpr std::uint64_t asynchronous_signals = ~(signal_bit(SIGILL) | signal_bit(SIGTRAP) | signal_bit(SIGBUS) |
-                                                 signal_bit(SIGFPE) | signal_bit(SIGSEGV) | signal_bit(SIGSYS));
+constexpr std::uint64_t asynchronous_signals =
+    ~(signal_bit(signal_ill) | signal_bit(signal_trap) | signal_bit(signal_bus) | signal_bit(signal_fpe) |
+      signal_bit(signal_segv) | signal_bit(signal_sys));
 
 } // namespace
 
@@ -526,12 +845,12 @@ unsigned long traits::current_thread(reloco::value_ref<const context_type> ctx) 
 
 traits::signal_mask_type traits::block_signals(reloco::value_ref<context_type> ctx) noexcept {
   static_cast<void>(ctx);
-  return signal_mask_type{.bits = sys_sigprocmask(SIG_BLOCK, asynchronous_signals)};
+  return signal_mask_type{.bits = sys_sigprocmask(signal_block, asynchronous_signals)};
 }
 
 void traits::restore_signals(reloco::value_ref<context_type> ctx, signal_mask_type saved) noexcept {
   static_cast<void>(ctx);
-  static_cast<void>(sys_sigprocmask(SIG_SETMASK, saved.bits));
+  static_cast<void>(sys_sigprocmask(signal_setmask, saved.bits));
 }
 
 } // namespace microlinker::os

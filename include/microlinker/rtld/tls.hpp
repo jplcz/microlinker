@@ -12,6 +12,8 @@
  * holding the address of that thread's block for the module. The DTV pointer sits at `arch_traits::tls_dtv_slot`
  * bytes from the TP, a location shared with libc (`rtld_abi.h`). The DTV itself is microlinker's:
  *
+ *     dtv[-5]  thread pointer of the previous thread the loader set up, 0 for the first
+ *     dtv[-4]  thread pointer of the next one, 0 for the last
  *     dtv[-3]  start of the thread's TLS allocation (static blocks and TCB), for freeing it
  *     dtv[-2]  size of that allocation
  *     dtv[-1]  number of module slots
@@ -46,7 +48,7 @@ struct tls_index {
 };
 
 /** @brief DTV words before `dtv[0]`. */
-inline constexpr std::size_t dtv_header_words = 3;
+inline constexpr std::size_t dtv_header_words = 5;
 
 /**
  * @brief The active loader's entry points. Each takes the loader as its first argument; thread pointers and
@@ -122,19 +124,15 @@ struct RELOCO_POINTER active_loader {
 }
 
 /** @brief Whether this architecture has `microlinker_tlsdesc_static` (TLS descriptors for static TLS). */
-#if defined(__x86_64__) || defined(__aarch64__) || defined(__riscv)
+#if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)
 inline constexpr bool has_tlsdesc_static = true;
 #else
 inline constexpr bool has_tlsdesc_static = false;
 #endif
 
 /** @brief Whether this architecture has `microlinker_tlsdesc_dynamic` (TLS descriptors for blocks allocated on
- *         first use). It packs its argument into one word (`tlsdesc_module_shift`), so 64-bit only. */
-#if defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
-inline constexpr bool has_tlsdesc_dynamic = true;
-#else
-inline constexpr bool has_tlsdesc_dynamic = false;
-#endif
+ *         first use). It packs its argument into one word (`tlsdesc_module_shift`). */
+inline constexpr bool has_tlsdesc_dynamic = has_tlsdesc_static;
 
 } // namespace microlinker::rtld
 

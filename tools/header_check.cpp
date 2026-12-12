@@ -22,6 +22,7 @@
 #include <microlinker/panic.hpp>
 #include <microlinker/rtld/allocator.hpp>
 #include <microlinker/rtld/debug.hpp>
+#include <microlinker/rtld/default_allocator.hpp>
 #include <microlinker/rtld/ifunc.hpp>
 #include <microlinker/rtld/loader.hpp>
 #include <microlinker/rtld/lock.hpp>
@@ -29,6 +30,7 @@
 #include <microlinker/rtld/memory.hpp>
 #include <microlinker/rtld/relocate.hpp>
 #include <microlinker/rtld/search.hpp>
+#include <microlinker/rtld/startup.hpp>
 #include <microlinker/rtld/tls.hpp>
 #include <microlinker/rtld_abi.h>
 #include <microlinker/tls/static_tls.hpp>

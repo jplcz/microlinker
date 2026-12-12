@@ -64,24 +64,32 @@ include(MicrolinkerDependencies)
 include(MicrolinkerWarnings)
 include(MicrolinkerRuntime)
 jplcz_microlinker_loader_code_flags(_jplcz_microlinker_no_simd CXX)
+# Loader code has no global constructors or destructors: it runs before anything could call them (the ld.so
+# traps on its own DT_INIT_ARRAY / DT_FINI_ARRAY). Clang enforces it at compile time; not for the tests, whose
+# gtest registrations are constructors.
+set(_jplcz_microlinker_no_static_init
+    "$<$<CXX_COMPILER_ID:Clang>:-Wglobal-constructors;-Wexit-time-destructors>")
 
 # --- core library ---------------------------------------------------------------------------------------------
 #
 # OS-independent: no libc calls, no global constructors. Builds freestanding for a custom kernel/userland.
-add_library(jplcz_microlinker STATIC
+set(_jplcz_microlinker_core_sources
     src/elf/dynamic.cpp
     src/elf/elf_file.cpp
+    src/elf/note.cpp
     src/elf/image_view.cpp
     src/elf/symbols.cpp
     src/elf/versions.cpp
     src/rtld/abi.cpp
     src/rtld/debug.cpp
+    src/rtld/default_allocator.cpp
     src/rtld/ifunc.cpp
     src/rtld/plt.cpp
     src/rtld/panic.cpp
     src/rtld/search.cpp
     src/rtld/tls.cpp
 )
+add_library(jplcz_microlinker STATIC ${_jplcz_microlinker_core_sources})
 add_library(jplcz_microlinker::microlinker ALIAS jplcz_microlinker)
 set_target_properties(jplcz_microlinker PROPERTIES
     EXPORT_NAME microlinker
@@ -103,7 +111,8 @@ target_link_libraries(jplcz_microlinker
     PRIVATE $<BUILD_INTERFACE:jplcz_microlinker_warnings>
 )
 # No exceptions or RTTI anywhere in the loader (reloco CODING_STANDARDS 7.1).
-target_compile_options(jplcz_microlinker PRIVATE -fno-exceptions -fno-rtti ${_jplcz_microlinker_no_simd})
+target_compile_options(jplcz_microlinker PRIVATE -fno-exceptions -fno-rtti ${_jplcz_microlinker_no_simd}
+    ${_jplcz_microlinker_no_static_init})
 # The loader cannot link libstdc++/libc (it is what loads them), so libstdc++'s debug-mode assertions, which call
 # into the library, are off in the core; reloco's checks (routed to microlinker_panic) cover the same ground.
 target_compile_definitions(jplcz_microlinker PRIVATE _GLIBCXX_NO_ASSERTIONS)
@@ -136,7 +145,54 @@ if(JPLCZ_MICROLINKER_OS STREQUAL "linux")
         PUBLIC jplcz_microlinker
         PRIVATE $<BUILD_INTERFACE:jplcz_microlinker_warnings>
     )
-    target_compile_options(jplcz_microlinker_os_linux PRIVATE -fno-exceptions -fno-rtti ${_jplcz_microlinker_no_simd})
+    target_compile_options(jplcz_microlinker_os_linux PRIVATE -fno-exceptions -fno-rtti ${_jplcz_microlinker_no_simd}
+    ${_jplcz_microlinker_no_static_init})
+
+    # The program interpreter (PT_INTERP): microlinker-ld.so. It relocates itself before running any other code,
+    # so it must hold relative relocations only: -Bsymbolic binds its own definitions, -z now leaves no PLT, and
+    # the runtime archive's functions stay unexported. Only MICROLINKER_RTLD_ABI symbols are exported.
+    set(JPLCZ_MICROLINKER_LDSO_SYSTEM_PATH "/lib:/usr/lib" CACHE STRING
+        "Colon-separated directories microlinker-ld.so searches last")
+    # The core and the backend are compiled again, with MICROLINKER_BUILDING_RTLD: the MICROLINKER_RTLD_ABI
+    # symbols are exported from here only (the static libraries keep them hidden for embedders and tests).
+    add_library(jplcz_microlinker_ldso SHARED
+        src/os/linux/ldso/start.cpp
+        src/os/linux/ldso/self_relocate.cpp
+        src/os/linux/linux_backend.cpp
+        ${_jplcz_microlinker_core_sources}
+    )
+    add_library(jplcz_microlinker::ldso ALIAS jplcz_microlinker_ldso)
+    set_target_properties(jplcz_microlinker_ldso PROPERTIES
+        EXPORT_NAME ldso
+        PREFIX ""
+        OUTPUT_NAME "microlinker-ld"
+        SUFFIX ".so"
+        CXX_EXTENSIONS OFF
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_include_directories(jplcz_microlinker_ldso PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    get_target_property(_jplcz_microlinker_public_definitions jplcz_microlinker INTERFACE_COMPILE_DEFINITIONS)
+    get_target_property(_jplcz_microlinker_public_options jplcz_microlinker INTERFACE_COMPILE_OPTIONS)
+    target_compile_definitions(jplcz_microlinker_ldso PRIVATE ${_jplcz_microlinker_public_definitions}
+        MICROLINKER_BUILDING_RTLD=1)
+    target_compile_options(jplcz_microlinker_ldso PRIVATE ${_jplcz_microlinker_public_options})
+    target_compile_features(jplcz_microlinker_ldso PRIVATE cxx_std_20)
+    target_link_libraries(jplcz_microlinker_ldso PRIVATE
+        jplcz_reloco::reloco jplcz_microfmt::microfmt jplcz_structo::structo jplcz_microlinker_runtime
+        $<BUILD_INTERFACE:jplcz_microlinker_warnings>)
+    target_compile_options(jplcz_microlinker_ldso PRIVATE -fno-exceptions -fno-rtti ${_jplcz_microlinker_no_simd}
+    ${_jplcz_microlinker_no_static_init})
+    target_compile_definitions(jplcz_microlinker_ldso PRIVATE _GLIBCXX_NO_ASSERTIONS
+        "MICROLINKER_LDSO_SYSTEM_PATH=\"${JPLCZ_MICROLINKER_LDSO_SYSTEM_PATH}\"")
+    # Runs before its own relocations: no jump tables (absolute addresses in data).
+    set_source_files_properties(src/os/linux/ldso/self_relocate.cpp PROPERTIES COMPILE_OPTIONS "-fno-jump-tables")
+    target_link_options(jplcz_microlinker_ldso PRIVATE
+        -nostdlib "LINKER:-Bsymbolic" "LINKER:-z,now" "LINKER:--no-undefined" "LINKER:-e,_start"
+        "LINKER:-soname,microlinker-ld.so" "LINKER:--exclude-libs,libjplcz_microlinker_runtime.a" "LINKER:--hash-style=both"
+        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/os/linux/ldso/exports.map")
+    set_property(TARGET jplcz_microlinker_ldso APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/os/linux/ldso/exports.map")
 endif()
 
 # --- header check ---------------------------------------------------------------------------------------------

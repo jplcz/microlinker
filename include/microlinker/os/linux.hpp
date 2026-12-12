@@ -8,7 +8,8 @@
  * @file linux.hpp
  * @brief Linux OS backend (target `jplcz_microlinker::os_linux`).
  *
- * Address space comes from `mmap`/`mprotect`/`munmap`, files from `open`/`pread`/`fstat`, and file pages are
+ * Every call is a raw system call (`syscall.hpp`): the backend links no libc. Address space comes from
+ * `mmap`/`mprotect`/`munmap`, files from `openat`/`pread64`/`statx`, and file pages are
  * mapped with `MAP_FIXED` into a reservation. Linux has no image registration. The thread pointer is set with
  * `arch_prctl(ARCH_SET_FS)` on x86-64, the `set_tls` ARM private system call on 32-bit Arm, and a direct
  * register write on AArch64 (`tpidr_el0`) and RISC-V (`tp`), and on 32-bit x86 with a GDT TLS entry from
@@ -17,8 +18,12 @@
  *
  * Kernel-mapped images come from the auxiliary vector: the executable (`AT_PHDR`, `AT_PHNUM`, `AT_ENTRY`,
  * `AT_EXECFN`), the loader itself when it ran as an interpreter (`AT_BASE`), and the vDSO
- * (`AT_SYSINFO_EHDR`). Linux cannot share RELRO pages between unrelated processes without extra kernel
- * plumbing (Android uses a file the zygote prepares), so `can_share_relro` is not offered.
+ * (`AT_SYSINFO_EHDR`).
+ *
+ * Shared RELRO (`can_share_relro`) is a directory of files, `/dev/shm` unless `context_type::relro_directory`
+ * says otherwise, one per key, created read-only by the first process and published atomically with `link`.
+ * Attaching maps the file over just the pages whose contents equal the caller's, and only from a regular file
+ * of this user that nobody else may write. The files are a cache: nothing removes them.
  */
 
 #include <microlinker/os/backend.hpp>
@@ -47,6 +52,10 @@ template <> struct os_backend_traits<linux_backend_tag> {
     reloco::array<preloaded_image, max_preloaded_images> preloaded{};
     std::size_t preloaded_count = 0;
     os::cpu_features cpu{}; ///< `AT_HWCAP` / `AT_HWCAP2`.
+    bool secure = false;    ///< `AT_SECURE`.
+    /// Directory of shared RELRO copies, NUL-terminated; empty turns sharing off. Fixed size: the context is
+    /// copied around and owns no memory.
+    reloco::array<char, 64> relro_directory{'/', 'd', 'e', 'v', '/', 's', 'h', 'm', '\0'};
   };
 
   /// An open file descriptor.
@@ -59,8 +68,11 @@ template <> struct os_backend_traits<linux_backend_tag> {
     std::uint64_t bits = 0;
   };
 
-  /** @brief A context for the running process. */
+  /** @brief A context for the running process, from its auxiliary vector in `/proc/self/auxv`. */
   [[nodiscard]] static reloco::result<context_type> try_create_context() noexcept;
+  /** @brief A context from the auxiliary vector `auxv` (pairs up to `AT_NULL`), as a program's interpreter gets it
+   *         on its initial stack. */
+  [[nodiscard]] static reloco::result<context_type> try_create_context(reloco::span<const unsigned long> auxv) noexcept;
 
   [[nodiscard]] static std::size_t page_size(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static reloco::result<address_range> try_allocate(reloco::value_ref<context_type> ctx,
@@ -108,6 +120,15 @@ template <> struct os_backend_traits<linux_backend_tag> {
 
   [[nodiscard]] static std::size_t preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static cpu_features query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept;
+  [[nodiscard]] static bool is_secure(reloco::value_ref<const context_type> ctx) noexcept;
+
+  /// Shared RELRO through files in `context_type::relro_directory` (see the file comment).
+  [[nodiscard]] static reloco::result<bool> try_attach_shared_relro(reloco::value_ref<context_type> ctx,
+                                                                    const relro_key &key,
+                                                                    address_range range) noexcept;
+  [[nodiscard]] static reloco::result<void> try_publish_shared_relro(reloco::value_ref<context_type> ctx,
+                                                                     const relro_key &key,
+                                                                     address_range range) noexcept;
 
   /// Anonymous mapping names (`PR_SET_VMA_ANON_NAME`): `ANON_VMA_NAME_MAX_LEN` (80) less the terminator.
   static constexpr std::size_t region_name_length = 79;
@@ -123,8 +144,9 @@ static_assert(can_map_file<linux_backend_tag>);
 static_assert(can_change_protection<linux_backend_tag>);
 static_assert(!can_register_images<linux_backend_tag>);
 static_assert(can_query_preloaded_images<linux_backend_tag>);
-static_assert(!can_share_relro<linux_backend_tag>);
+static_assert(can_share_relro<linux_backend_tag>);
 static_assert(can_mask_signals<linux_backend_tag>);
+static_assert(can_query_security<linux_backend_tag>);
 static_assert(!can_provide_libraries<linux_backend_tag>);
 
 } // namespace microlinker::os

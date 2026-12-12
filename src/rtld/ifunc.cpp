@@ -37,7 +37,9 @@ unsigned long call_ifunc_resolver(unsigned long resolver, const os::cpu_features
 #elif defined(__arm__)
   return std::bit_cast<unsigned long (*)(unsigned long)>(resolver)(cpu.hwcap);
 #elif defined(__riscv)
-  return std::bit_cast<unsigned long (*)(unsigned long, void *, void *)>(resolver)(cpu.hwcap, nullptr, nullptr);
+  // glibc's riscv resolvers: (hwcap, __riscv_hwprobe, unused).
+  return std::bit_cast<unsigned long (*)(unsigned long, void *, void *)>(resolver)(
+      cpu.hwcap, std::bit_cast<void *>(cpu.riscv_hwprobe), nullptr);
 #else
 #error "call_ifunc_resolver: unsupported architecture"
 #endif

@@ -71,6 +71,7 @@
 #include <reloco/error.hpp>
 #include <reloco/inline_string.hpp>
 #include <reloco/lifetime.hpp>
+#include <reloco/optional.hpp>
 #include <reloco/span.hpp>
 #include <reloco/sso_vector.hpp>
 #include <reloco/string.hpp>
@@ -114,12 +115,20 @@ struct RELOCO_POINTER loader_options {
   reloco::string_view library_path{}; ///< Colon-separated; the `LD_LIBRARY_PATH` role (the caller reads the environment).
   reloco::string_view system_path{};  ///< Colon-separated; searched last.
   bool publish_to_debugger = true;    ///< Chain loaded objects into `_r_debug`.
-  relro_mode relro = relro_mode::MICROLINKER_DEFAULT_RELRO_MODE; ///< `share` is applied as `protect` for now.
+  /// `share` is `protect` without the backend's `can_share_relro`, and in secure mode.
+  relro_mode relro = relro_mode::MICROLINKER_DEFAULT_RELRO_MODE;
   init_arguments arguments{};         ///< Passed to every initializer.
   reloco::span<const builtin_symbol> builtins{}; ///< Searched after the global scope (`__tls_get_addr`, ...).
   /// Honour `open_mode::lazy`. False binds everything immediately (the `LD_BIND_NOW` role). Objects linked with
   /// `DT_BIND_NOW` / `DF_1_NOW`, or whose PLT GOT is in RELRO, are always bound immediately.
   bool allow_lazy = true;
+  /// Secure mode, for programs more privileged than their invoker: the library path is ignored and only absolute
+  /// `DT_RPATH` / `DT_RUNPATH` entries without `$ORIGIN` count (search.hpp). Also on when the backend says the
+  /// process is privileged (`os::can_query_security`).
+  bool secure = false;
+  /// Bytes every thread's static TLS area keeps free for objects that need static TLS (`DF_STATIC_TLS`, initial-
+  /// exec accesses) and are loaded once threads exist; glibc reserves about as much. 0 refuses such objects.
+  std::size_t static_tls_surplus = 1664;
 };
 
 /** @brief One loaded object. Its address is stable while it is loaded: debuggers hold pointers to `debug`. */
@@ -127,7 +136,7 @@ class RELOCO_OWNER loaded_object {
 public:
   loaded_object(mapped_image &&mapped, reloco::allocator_ref alloc) noexcept
       : image(std::move(mapped)), path(alloc), needed(alloc), reldeps(alloc), local_scopes(alloc),
-        search_list(alloc), ifuncs(alloc) {}
+        search_list(alloc), filtees(alloc), ifuncs(alloc) {}
   loaded_object(const loaded_object &) = delete;
   loaded_object(loaded_object &&) = delete;
   loaded_object &operator=(const loaded_object &) = delete;
@@ -175,6 +184,7 @@ public:
   namespace_id ns = base_namespace; ///< The namespace it was loaded into.
   std::size_t lazy_slots = 0;       ///< `JUMP_SLOT`s left for lazy binding.
   bool ifuncs_ready = false;        ///< `ifuncs` holds every exported IFUNC: no resolver runs after loading.
+  bool prerelocated = false;        ///< Relocated before the loader knew it (the loader's own image).
   bool committed = false; ///< Its open succeeded: it is in the load order and may be unloaded.
   bool nodelete = false;  ///< Never unloaded: `DF_1_NODELETE` or `open_mode::nodelete`.
   bool global = false;    ///< In the global scope.
@@ -193,6 +203,9 @@ public:
     std::uint32_t index = 0;
     unsigned long address = 0;
   };
+  /// Its filtees (`DT_FILTER` / `DT_AUXILIARY`) that are loaded, in order: definitions of the filter come from them.
+  reloco::sso_vector<object_id, 1> filtees;
+
   /// Its exported IFUNCs, resolved once after it was relocated, so lazy binding never runs a resolver (user code
   /// that might touch the vector registers the trampoline does not save).
   reloco::vector<ifunc_value> ifuncs;
@@ -230,12 +243,19 @@ public:
 
   loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
          loader_options options) noexcept
-      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), gate_(ctx), objects_(alloc), provided_(alloc), base_space_(alloc),
-        namespaces_(alloc), tls_modules_(alloc), tls_assigned_(alloc) {
+      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), gate_(ctx), objects_(alloc), provided_(alloc),
+        base_space_(alloc), namespaces_(alloc), tls_modules_(alloc), tls_assigned_(alloc) {
     if constexpr (os::can_query_cpu_features<Tag>) {
       cpu_ = traits::query_cpu_features(reloco::value_ref<const context_type>(*ctx_));
     }
+    secure_ = options_.secure;
+    if constexpr (os::can_query_security<Tag>) {
+      secure_ = secure_ || traits::is_secure(reloco::value_ref<const context_type>(*ctx_));
+    }
   }
+
+  /** @brief Whether the loader runs in secure mode (`loader_options::secure`, or a privileged process). */
+  [[nodiscard]] bool secure() const noexcept { return secure_; }
   loader(const loader &) = delete;
   loader(loader &&) = delete;
   loader &operator=(const loader &) = delete;
@@ -308,6 +328,106 @@ public:
     return opened;
   }
 
+  /**
+   * @brief Loads the preload list (the `LD_PRELOAD` role; the caller reads the environment): names separated by
+   *        colons or spaces, each opened global and kept loaded, and placed at the front of the base namespace's
+   *        global scope, after earlier preloads and ahead of everything else, so their definitions interpose.
+   *
+   * A name that cannot be loaded is reported on the diagnostics output and skipped, as glibc does. In secure mode
+   * names with a `/` are skipped, and bare names are found only in the system path.
+   * @return How many names were loaded.
+   */
+  [[nodiscard]] reloco::result<std::size_t> try_preload(reloco::string_view names RELOCO_COPIES) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    std::size_t loaded = 0;
+    for_each_preload(names, [this, &loaded](reloco::string_view name) noexcept {
+      const std::size_t before = space(base_namespace).scope.size();
+      auto opened = try_open(name, open_mode{.global = true, .nodelete = true});
+      if (!opened.has_value()) {
+        report_preload(name, error_.view());
+        return;
+      }
+      move_to_front(before);
+      ++loaded;
+    });
+    return loaded;
+  }
+
+  /** @brief How the program starts (`try_load_program`, `try_adopt_program`). Its strings are borrowed for the call. */
+  struct RELOCO_POINTER RELOCO_COPYABLE program_start {
+    bool lazy = false; ///< `RTLD_LAZY` for the program and its dependencies.
+    /// Non-zero: give the calling (main) thread its TLS before any initializer runs, with a libc TCB of this
+    /// many bytes and alignment (`try_allocate_thread_tls`), and install its thread pointer through the backend.
+    std::size_t main_tcb_size = 0;
+    std::size_t main_tcb_align = 16;
+    /// The preload list (`LD_PRELOAD`), as `try_preload` takes it; loaded with the program, right after it in its
+    /// search list and the global scope (glibc's order: program, preloads, dependencies).
+    reloco::string_view preload{};
+  };
+
+  /**
+   * @brief Loads the program (the executable) and its dependencies into the base namespace, global and kept
+   *        loaded, and runs its `DT_PREINIT_ARRAY` before any initializer, its dependencies' included (only the
+   *        program's preinit array runs, as with glibc). Once per loader.
+   * @return The program's id (also `program()`); `error::invalid_argument` if there already is one, or `path` is
+   *         loaded already.
+   */
+  [[nodiscard]] reloco::result<object_id> try_load_program(reloco::string_view path RELOCO_COPIES,
+                                                           program_start start = {}) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    error_.clear();
+    if (program_ != no_object || find_loaded(path, base_namespace).has_value()) {
+      note("the program is loaded already");
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    start_ = start;
+    loading_program_ = true;
+    auto loaded = try_open_in(path, open_mode{.global = true, .nodelete = true, .lazy = start.lazy}, base_namespace);
+    loading_program_ = false;
+    return loaded;
+  }
+
+  /**
+   * @brief Like `try_load_program`, for a program the kernel mapped already (`image`, from
+   *        `os::can_query_preloaded_images`): it is adopted, not mapped, then linked, and its initializers run
+   *        (preinit array first). `path` names it (`AT_EXECFN`).
+   */
+  [[nodiscard]] reloco::result<object_id> try_adopt_program(const os::preloaded_image &image, reloco::string_view path,
+                                                            program_start start = {}) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    error_.clear();
+    if (program_ != no_object) {
+      note("the program is loaded already");
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    adopting_ = image;
+    start_ = start;
+    loading_program_ = true;
+    auto loaded = try_open_in(path, open_mode{.global = true, .nodelete = true, .lazy = start.lazy}, base_namespace);
+    loading_program_ = false;
+    adopting_.reset();
+    return loaded;
+  }
+
+  /**
+   * @brief Adopts the loader's own image (`image`, already relocated by itself) as a loaded object named `path`,
+   *        kept loaded and outside the global scope: objects that name it in `DT_NEEDED` find it by its soname.
+   */
+  [[nodiscard]] reloco::result<object_id> try_adopt_loader(const os::preloaded_image &image,
+                                                           reloco::string_view path) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    error_.clear();
+    adopting_ = image;
+    adopting_loader_ = true;
+    auto loaded = try_open_in(path, open_mode{.nodelete = true}, base_namespace);
+    adopting_loader_ = false;
+    adopting_.reset();
+    return loaded;
+  }
+
+  /** @brief The program `try_load_program` loaded, `no_object` if none. */
+  [[nodiscard]] object_id program() const noexcept { return program_; }
+
   /** @brief `try_open(name, {.global = true})`: how a program's own dependencies are loaded. */
   [[nodiscard]] reloco::result<object_id> try_load(reloco::string_view name RELOCO_COPIES) noexcept {
     return try_open(name, open_mode{.global = true});
@@ -352,7 +472,21 @@ private:
       discard(added);
       return reloco::unexpected(loaded.error());
     }
+    initialize_late_static_tls(reloco::span<const object_id>(added));
     commit(*loaded, added, mode);
+    if (loading_program_) {
+      loading_program_ = false; // before running code that may open more objects
+      program_ = *loaded;
+      if (start_.main_tcb_size != 0U) {
+        // The main thread's TLS, before any initializer can touch TLS. Nothing can be undone now: fatal.
+        auto tp = try_allocate_thread_tls_locked(start_.main_tcb_size, start_.main_tcb_align, 0);
+        if (!tp.has_value() || !traits::try_set_thread_pointer(ctx_, *tp).has_value()) {
+          traits::debug_write(ctx_, "microlinker: cannot set up the main thread's TLS\n");
+          traits::terminate(ctx_, 127);
+        }
+      }
+      run_preinitializers(at(program_));
+    }
     for (const object_id id : reloco::span<const object_id>(init_order)) {
       run_initializers(at(id));
     }
@@ -487,20 +621,27 @@ public:
    *        load order, until it returns non-zero, and returns that value (0 if it never does). `fn` runs with the
    *        loader lock held.
    */
-  template <typename Fn> int for_each_phdr(const Fn &fn) noexcept {
+  template <typename Fn> int for_each_phdr(const Fn &fn) noexcept { return for_each_phdr_with(fn, false); }
+
+private:
+  /// `for_each_phdr`; with `thread_blocks`, each object's `tls_data` is the calling thread's block, which only a
+  /// thread whose TLS this loader set up has.
+  template <typename Fn> int for_each_phdr_with(const Fn &fn, bool thread_blocks) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     // By index, re-reading the sizes: `fn` may open or close objects.
     for (namespace_id ns = 0; ns <= namespaces_.size(); ++ns) {
       if (!namespace_live(ns)) {
         continue;
       }
-      const int result = for_each_phdr_in(ns, fn);
+      const int result = for_each_phdr_in(ns, fn, thread_blocks);
       if (result != 0) {
         return result;
       }
     }
     return 0;
   }
+
+public:
 
   /** @brief Ids of namespace `ns`'s global scope, in lookup order. Valid until the next open or close. */
   [[nodiscard]] reloco::span<const object_id> scope(namespace_id ns = base_namespace) const & noexcept
@@ -510,7 +651,7 @@ public:
   reloco::span<const object_id> scope(namespace_id ns = base_namespace) const && = delete;
 
 private:
-  template <typename Fn> int for_each_phdr_in(namespace_id ns, const Fn &fn) noexcept {
+  template <typename Fn> int for_each_phdr_in(namespace_id ns, const Fn &fn, bool thread_blocks) noexcept {
     for (std::size_t index = 0; namespace_live(ns) && index < space(ns).load_order.size(); ++index) {
       const loaded_object &object = at(space(ns).load_order[index]);
       const bool mapped = object.image.phdr != 0U;
@@ -520,7 +661,8 @@ private:
                            .phnum = mapped ? object.image.phnum : 0U,
                            .adds = adds_,
                            .subs = subs_,
-                           .tls_module = object.tls_module};
+                           .tls_module = object.tls_module,
+                           .tls_data = thread_blocks ? calling_thread_block(object.tls_module) : 0UL};
       const int result = fn(info);
       if (result != 0) {
         return result;
@@ -655,6 +797,49 @@ private:
     return reloco::unexpected(reloco::error::not_found);
   }
 
+  /// Calls `fn` with each name of the preload list `names` (colon or space separated) that may be loaded: in
+  /// secure mode a path is reported and skipped.
+  template <typename Fn> void for_each_preload(reloco::string_view names, const Fn &fn) noexcept {
+    for (std::size_t start = 0; start < names.size();) {
+      std::size_t end = start;
+      while (end < names.size() && names[end] != ':' && names[end] != ' ') {
+        ++end;
+      }
+      const reloco::string_view name = names.substr(start, end - start);
+      start = end + 1U;
+      if (name.empty()) {
+        continue;
+      }
+      if (secure_ && name.find('/') != reloco::string_view::npos) {
+        report_preload(name, "a path is not allowed in secure mode");
+        continue;
+      }
+      fn(name);
+    }
+  }
+
+  /// Moves the base scope entries from `from` on (what a preload just added) to the end of the preloads.
+  void move_to_front(std::size_t from) noexcept {
+    const lookup_write_guard<Tag> writing(gate_);
+    auto &scope = space(base_namespace).scope;
+    const std::size_t moved = scope.size() - from;
+    for (std::size_t index = 0; index < moved; ++index) {
+      const object_id id = scope[from + index];
+      // Erasing then inserting keeps the size: no allocation, so neither can fail.
+      static_cast<void>(scope.try_erase_at(from + index));
+      static_cast<void>(scope.try_insert_at(preload_end_ + index, id));
+    }
+    preload_end_ += moved;
+  }
+
+  /// A preload that was skipped, on the diagnostics output (glibc prints the same kind of line).
+  void report_preload(reloco::string_view name, reloco::string_view reason) noexcept {
+    microfmt::buffer_sink<log::line_capacity> line;
+    microfmt::format_to(line.as_sink(), "microlinker: object {} from the preload list cannot be loaded: {}; ignored\n",
+                        name, reason);
+    traits::debug_write(ctx_, line.view());
+  }
+
   /// Opens and maps `path`, stores it in a free slot of `objects_` (not yet in any scope) and appends its id to
   /// `added`.
   [[nodiscard]] reloco::result<object_id> try_map_path(reloco::string_view path,
@@ -716,6 +901,13 @@ private:
     if (!mapped.has_value()) {
       return reloco::unexpected(mapped.error());
     }
+    return try_store_mapped(std::move(*mapped), path, added);
+  }
+
+  /// Stores the image `mapped` (unmapped here on failure, unless adopted) as a new object named `path`.
+  [[nodiscard]] reloco::result<object_id> try_store_mapped(mapped_image mapped_value, reloco::string_view path,
+                                                           reloco::sso_vector<object_id, 8> &added) noexcept {
+    reloco::result<mapped_image> mapped(std::move(mapped_value));
     std::size_t slot = 0;
     while (slot < objects_.size() && objects_[slot]) {
       ++slot;
@@ -824,14 +1016,19 @@ private:
            error == reloco::error::invalid_argument || error == reloco::error::permission_denied;
   }
 
-  /// Tries each entry of `list` (colon-separated) as the directory of `name`.
+  /// Tries each entry of `list` (colon-separated) as the directory of `name`; with `trusted_only`, only
+  /// `trusted_entry` ones (an object's own search paths in secure mode).
   [[nodiscard]] reloco::result<object_id> try_search_list(reloco::string_view list, reloco::string_view origin,
                                                           reloco::string_view name,
-                                                          reloco::sso_vector<object_id, 8> &added) noexcept {
+                                                          reloco::sso_vector<object_id, 8> &added,
+                                                          bool trusted_only = false) noexcept {
     path_buffer candidate{};
     reloco::string_view entry{};
     bool more = !list.empty();
     while (next_path_entry(list, entry, more)) {
+      if (trusted_only && !trusted_entry(entry)) {
+        continue; // secure mode: $ORIGIN and relative entries could point anywhere the invoker likes
+      }
       if (!try_build_candidate(entry, origin, name, candidate).has_value()) {
         continue; // unsupported token or too long: skip the entry, as glibc does
       }
@@ -860,12 +1057,13 @@ private:
     const auto runpath = from.dynamic.try_runpath(view);
     const reloco::array<reloco::string_view, 4> lists = {
         rpath.has_value() && !runpath.has_value() ? *rpath : reloco::string_view(),
-        options_.library_path,
+        secure_ ? reloco::string_view() : options_.library_path,
         runpath.has_value() ? *runpath : reloco::string_view(),
         options_.system_path,
     };
-    for (const reloco::string_view list : lists) {
-      auto loaded = try_search_list(list, origin, name, added);
+    for (std::size_t index = 0; index < lists.size(); ++index) {
+      const bool own_paths = index == 0U || index == 2U; // the object's DT_RPATH / DT_RUNPATH
+      auto loaded = try_search_list(lists[index], origin, name, added, secure_ && own_paths);
       if (loaded.has_value() || loaded.error() != reloco::error::not_found) {
         return loaded;
       }
@@ -883,7 +1081,8 @@ private:
     if (name.find('/') != reloco::string_view::npos) {
       return try_map_path(name, added);
     }
-    for (const reloco::string_view list : {options_.library_path, options_.system_path}) {
+    for (const reloco::string_view list : {secure_ ? reloco::string_view() : options_.library_path,
+                                           options_.system_path}) {
       auto loaded = try_search_list(list, ".", name, added);
       if (loaded.has_value() || loaded.error() != reloco::error::not_found) {
         return loaded;
@@ -892,11 +1091,164 @@ private:
     return reloco::unexpected(reloco::error::not_found);
   }
 
+  /**
+   * Stores the image the kernel mapped (`image`) as the new object `name`. The ELF header is where the segment
+   * mapping file offset 0 starts; without `image.header` it is found through the program headers at
+   * `image.phdr`, whose `PT_PHDR` gives the load bias.
+   */
+  [[nodiscard]] reloco::result<object_id> try_adopt_root(const os::preloaded_image &image, reloco::string_view name,
+                                                         reloco::sso_vector<object_id, 8> &added) noexcept {
+    const unsigned long page = traits::page_size(reloco::value_ref<const context_type>(*ctx_));
+    unsigned long header = image.header;
+    if (header == 0U) {
+      header = RELOCO_TRY(header_from_program_headers(image.phdr, image.phnum));
+    }
+    // The headers of a mapped image fit in its first page (try_parse checks the program headers are inside).
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const reloco::span<const std::byte> first = unsafe_bytes(os::address_range{.base = header, .size = page});
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    const elf::elf_file elf = RELOCO_TRY(elf::elf_file::try_parse(first, ~std::uint64_t{0}));
+    unsigned long first_vaddr = 0;
+    bool found = false;
+    for (std::size_t index = 0; index < elf.program_header_count() && !found; ++index) {
+      const elf::program_header phdr = elf.program_header_at(index);
+      if (phdr.type == elf::pt_load && phdr.offset == 0U) {
+        first_vaddr = phdr.vaddr;
+        found = true;
+      }
+    }
+    if (!found) {
+      return reloco::unexpected(reloco::error::unsupported_operation); // the headers are not mapped
+    }
+    mapped_image mapped = RELOCO_TRY(try_adopt_image<Tag>(reloco::value_ref<const context_type>(*ctx_), elf,
+                                                          header - first_vaddr, alloc_));
+    const object_id id = RELOCO_TRY(try_store_mapped(std::move(mapped), name, added));
+    at(id).prerelocated = adopting_loader_ || image.relocated;
+    return id;
+  }
+
+  /// The ELF header of the image whose `phnum` program headers the kernel mapped at `phdr`: `PT_PHDR` gives the
+  /// load bias, and the header starts the `PT_LOAD` at file offset 0.
+  [[nodiscard]] static reloco::result<unsigned long> header_from_program_headers(unsigned long phdr,
+                                                                                 std::size_t phnum) noexcept {
+    constexpr bool elf64 = sizeof(unsigned long) == 8U;
+    constexpr std::size_t entry = elf64 ? 56U : 32U;
+    unsigned long bias = 0;
+    bool has_bias = false;
+    unsigned long header_vaddr = 0;
+    bool has_header = false;
+    // The kernel mapped `phnum` host-class program headers at `phdr` (AT_PHDR / AT_PHNUM).
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const reloco::span<const std::byte> table =
+        unsafe_bytes(os::address_range{.base = phdr, .size = RELOCO_TRY(reloco::checked_mul(phnum, entry))});
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    const auto word_at = [&table](std::size_t at) noexcept {
+      reloco::array<std::byte, sizeof(unsigned long)> word{};
+      for (std::size_t byte = 0; byte < word.size(); ++byte) {
+        word[byte] = table[at + byte];
+      }
+      return std::bit_cast<unsigned long>(word);
+    };
+    const auto type_at = [&table](std::size_t at) noexcept {
+      reloco::array<std::byte, 4> word{};
+      for (std::size_t byte = 0; byte < word.size(); ++byte) {
+        word[byte] = table[at + byte];
+      }
+      return std::bit_cast<std::uint32_t>(word);
+    };
+    // Elf64_Phdr: type, flags, offset, vaddr. Elf32_Phdr: type, offset, vaddr.
+    constexpr std::size_t offset_at = elf64 ? 8U : 4U;
+    constexpr std::size_t vaddr_at = elf64 ? 16U : 8U;
+    for (std::size_t index = 0; index < phnum; ++index) {
+      const std::size_t base = index * entry;
+      const std::uint32_t type = type_at(base);
+      if (type == elf::pt_phdr) {
+        bias = phdr - word_at(base + vaddr_at);
+        has_bias = true;
+      } else if (type == elf::pt_load && word_at(base + offset_at) == 0U && !has_header) {
+        header_vaddr = word_at(base + vaddr_at);
+        has_header = true;
+      }
+    }
+    if (!has_bias || !has_header) {
+      return reloco::unexpected(reloco::error::unsupported_operation);
+    }
+    return bias + header_vaddr;
+  }
+
+  /// The program's preloads (`start_.preload`), as its first dependencies. One that cannot be loaded is reported
+  /// and left out; only running out of memory fails the program.
+  [[nodiscard]] reloco::result<void> try_load_preloads(object_id program, reloco::sso_vector<object_id, 8> &added,
+                                                       namespace_id ns) noexcept {
+    reloco::result<void> failure{};
+    for_each_preload(start_.preload, [&](reloco::string_view name) noexcept {
+      if (!failure.has_value()) {
+        return;
+      }
+      const std::size_t error_mark = error_.size();
+      auto preload = find_loaded(name, ns);
+      if (!preload.has_value()) {
+        preload = try_search(name, program, added);
+      }
+      if (!preload.has_value()) {
+        if (preload.error() == reloco::error::allocation_failed) {
+          failure = reloco::unexpected(preload.error());
+          return;
+        }
+        report_preload(name, "not found");
+        error_.truncate(error_mark);
+        return;
+      }
+      at(*preload).ns = ns;
+      at(*preload).nodelete = true;
+      auto pushed = at(program).needed.try_push_back(*preload);
+      if (!pushed.has_value()) {
+        failure = reloco::unexpected(pushed.error());
+      }
+    });
+    return failure;
+  }
+
+  /// Loads the filtees of `requester` (searched like its dependencies). A missing standard filtee fails the load;
+  /// a missing auxiliary one is left out, and the filter's own definitions serve instead.
+  [[nodiscard]] reloco::result<void> try_load_filtees(object_id requester, reloco::sso_vector<object_id, 8> &added,
+                                                      namespace_id ns) noexcept {
+    const std::size_t count = at(requester).dynamic.filtee_count;
+    for (std::size_t slot = 0; slot < count; ++slot) {
+      const loaded_object &object = at(requester);
+      const elf::dynamic_info::filtee filtee = RELOCO_TRY(object.dynamic.try_filtee(object.view(), slot));
+      const std::size_t error_mark = error_.size();
+      auto loaded = find_loaded(filtee.name, ns);
+      if (!loaded.has_value()) {
+        loaded = try_search(filtee.name, requester, added);
+        if (loaded.has_value()) {
+          at(*loaded).ns = ns;
+        }
+      }
+      if (!loaded.has_value()) {
+        if (filtee.auxiliary && loaded.error() != reloco::error::allocation_failed) {
+          error_.truncate(error_mark); // optional: forget why it could not be loaded
+          continue;
+        }
+        note("cannot load filtee ");
+        note(filtee.name);
+        note(" (of ");
+        note(at(requester).path_view());
+        note(")");
+        return reloco::unexpected(loaded.error());
+      }
+      if (*loaded != requester && !contains(reloco::span<const object_id>(at(requester).filtees), *loaded)) {
+        RELOCO_RETURN_IF_ERROR(at(requester).filtees.try_push_back(*loaded));
+      }
+    }
+    return {};
+  }
+
   /// Maps `name` and its missing dependencies (their ids go to `added`, in load order), checks their versions and
   /// gives them TLS modules. Nothing is relocated or in a scope yet.
   [[nodiscard]] reloco::result<object_id> try_load_new(reloco::string_view name, reloco::sso_vector<object_id, 8> &added,
                                                        namespace_id ns) noexcept {
-    auto root = try_load_root(name, added);
+    auto root = adopting_.has_value() ? try_adopt_root(*adopting_, name, added) : try_load_root(name, added);
     if (!root.has_value()) {
       note("cannot load ");
       note(name);
@@ -904,6 +1256,9 @@ private:
     }
     at(*root).ns = ns;
     // Breadth-first: `added` grows while it is walked; each new object's needs are resolved in turn.
+    if (loading_program_ && !start_.preload.empty()) {
+      RELOCO_RETURN_IF_ERROR(try_load_preloads(*root, added, ns));
+    }
     for (std::size_t index = 0; index < added.size(); ++index) {
       const object_id requester = added[index];
       loaded_object &object = at(requester);
@@ -927,6 +1282,7 @@ private:
         }
         RELOCO_RETURN_IF_ERROR(object.needed.try_push_back(*dependency));
       }
+      RELOCO_RETURN_IF_ERROR(try_load_filtees(requester, added, ns));
     }
     for (const object_id id : reloco::span<const object_id>(added)) {
       RELOCO_RETURN_IF_ERROR(try_check_versions(at(id)));
@@ -969,7 +1325,12 @@ private:
     const bool lazy = mode.lazy && options_.allow_lazy && has_lazy_binding && try_activate().has_value();
     for (std::size_t index = added.size(); index > 0U; --index) {
       const object_id id = added[index - 1U];
-      RELOCO_RETURN_IF_ERROR(try_relocate_text_aware(id, lazy && can_bind_lazily(at(id))));
+      if (!at(id).prerelocated) {
+        RELOCO_RETURN_IF_ERROR(try_relocate_text_aware(id, lazy && can_bind_lazily(at(id))));
+      }
+      if (effective_relro_mode<Tag>(options_.relro) == relro_mode::share && !secure_ && !at(id).prerelocated) {
+        share_relro(at(id));
+      }
       if (options_.relro != relro_mode::off) {
         auto protected_relro = try_protect_relro<Tag>(ctx_, at(id).image);
         if (!protected_relro.has_value()) {
@@ -981,6 +1342,47 @@ private:
     }
     // Ordered before anything is published, so a failure here still rolls back cleanly.
     return try_init_order(root, added, init_order);
+  }
+
+  /**
+   * `relro_mode::share`: replaces the object's just relocated RELRO pages with a copy another process published
+   * under the same key, or publishes them. The backend replaces only pages whose contents match, so the key
+   * (build ID, load bias, the dependencies' load biases) only has to make a match likely. Best effort: a failure
+   * leaves the object's own pages.
+   */
+  void share_relro(const loaded_object &object) noexcept {
+    if constexpr (os::can_share_relro<Tag>) {
+      const unsigned long page = traits::page_size(reloco::value_ref<const context_type>(*ctx_));
+      const os::address_range pages = relro_pages(object.image, page);
+      const elf::table_range id = object.image.build_id;
+      if (pages.size == 0U || id.size == 0U) {
+        return; // without a build ID nothing says two files are the same
+      }
+      auto identity = object.view().try_bytes(id.vaddr, id.size);
+      if (!identity.has_value()) {
+        return;
+      }
+      std::uint64_t digest = 0xcbf29ce484222325ULL; // FNV-1a over the dependencies' load biases
+      for (const object_id dependency : reloco::span<const object_id>(object.needed)) {
+        unsigned long bias = at(dependency).image.load_bias;
+        for (std::size_t byte = 0; byte < sizeof bias; ++byte) {
+          digest = (digest ^ (bias & 0xffU)) * 0x100000001b3ULL;
+          bias >>= 8U;
+        }
+      }
+      auto soname = object.dynamic.has_soname ? object.dynamic.try_soname(object.view())
+                                              : reloco::result<reloco::string_view>(object.path_view());
+      const os::relro_key key{.soname = soname.has_value() ? *soname : object.path_view(),
+                              .identity = reloco::span<const std::byte>(*identity),
+                              .load_bias = object.image.load_bias,
+                              .dependencies = digest};
+      auto attached = traits::try_attach_shared_relro(ctx_, key, pages);
+      if (attached.has_value() && !*attached) {
+        static_cast<void>(traits::try_publish_shared_relro(ctx_, key, pages));
+      }
+    } else {
+      static_cast<void>(object);
+    }
   }
 
   /// `DF_1_NOOPEN` objects may be loaded as dependencies, never opened by name.
@@ -1245,15 +1647,39 @@ private:
     return elf::version_request{.name = version, .hash = elf::sysv_hash(version)};
   }
 
-  /// The address a public lookup returns: TLS variables have none without a thread (that is `__tls_get_addr`).
-  [[nodiscard]] static reloco::result<unsigned long> address_of(const reloco::result<definition> &found) noexcept {
+  /// The address a public lookup returns. A TLS variable has one per thread: the calling thread's, through the
+  /// libc interface (`tls_for_caller_`, whose threads have TLS this loader set up); none through the C++ API.
+  [[nodiscard]] reloco::result<unsigned long> address_of(const reloco::result<definition> &found) noexcept {
     if (!found.has_value()) {
       return reloco::unexpected(found.error());
     }
     if (found->binding.tls_module != 0U && found->binding.address == 0U) {
-      return reloco::unexpected(reloco::error::unsupported_operation);
+      if (!tls_for_caller_) {
+        return reloco::unexpected(reloco::error::unsupported_operation);
+      }
+      const unsigned long module = found->binding.tls_module;
+      const unsigned long block = calling_thread_block(module);
+      return block != 0U ? block + found->binding.value
+                         : std::bit_cast<unsigned long>(tls_slow(read_thread_pointer(), module, found->binding.value));
     }
     return found->binding.address;
+  }
+
+  /// The calling thread's block of TLS module `module`, 0 if it has none yet. The thread's TLS must be this
+  /// loader's. A DTV entry counts only if the DTV is at least as new as the module id's current owner.
+  [[nodiscard]] unsigned long calling_thread_block(unsigned long module) const noexcept {
+    if (module == 0U || module > tls_modules_.size() || tls_modules_[module - 1U] == no_object) {
+      return 0;
+    }
+    const word_type *const dtv = dtv_of(read_thread_pointer());
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    if (dtv == nullptr || module > dtv[-1] || dtv[0] < tls_assigned_[module - 1U]) {
+      return 0;
+    }
+    return dtv[module];
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
   }
 
   /// What `sym` (symbol `index`), defined by `object`, binds to: for an IFUNC, the implementation its resolver picks
@@ -1275,10 +1701,18 @@ private:
     return binding;
   }
 
-  /// The first definition of `name` in `version` among the objects `ids`, skipping object `skip` (for `COPY`).
+  /// Deepest chain of filters followed (a filtee that is itself a filter); deeper ones, or cycles, stop there.
+  static constexpr unsigned max_filter_depth = 4;
+
+  /**
+   * The first definition of `name` in `version` among the objects `ids`, skipping object `skip` (for `COPY`).
+   *
+   * A definition in a filter comes from its filtees instead, the first that defines the symbol. If none does, an
+   * auxiliary filter's own definition serves, while a standard filter is taken not to define the symbol at all.
+   */
   [[nodiscard]] reloco::result<definition> try_find_in(reloco::span<const object_id> ids, reloco::string_view name,
-                                                       const elf::version_request &version,
-                                                       object_id skip) const noexcept {
+                                                       const elf::version_request &version, object_id skip,
+                                                       unsigned depth = 0) const noexcept {
     for (const object_id id : ids) {
       if (id == skip) {
         continue;
@@ -1290,6 +1724,16 @@ private:
           continue;
         }
         return reloco::unexpected(match.error());
+      }
+      if (!object.filtees.empty() && depth < max_filter_depth) {
+        auto filtered =
+            try_find_in(reloco::span<const object_id>(object.filtees), name, version, skip, depth + 1U);
+        if (filtered.has_value() || filtered.error() != reloco::error::not_found) {
+          return filtered;
+        }
+        if (object.dynamic.standard_filter) {
+          continue; // the filter only names the interface: no filtee has it, so it is not defined here
+        }
       }
       return definition{.binding = bind(object, match->index, match->sym), .object = id};
     }
@@ -1493,9 +1937,12 @@ private:
       const std::size_t top = stack.size() - 1U;
       const frame current = stack[top];
       const loaded_object &object = at(current.id);
-      if (current.next < object.needed.size()) {
+      // Dependencies, then filtees: both must be initialized before the object.
+      if (current.next < object.needed.size() + object.filtees.size()) {
         stack[top].next = current.next + 1U;
-        const object_id child = object.needed[current.next];
+        const object_id child = current.next < object.needed.size()
+                                    ? object.needed[current.next]
+                                    : object.filtees[current.next - object.needed.size()];
         bool on_stack = false;
         for (const frame &entry : reloco::span<const frame>(stack)) {
           on_stack = on_stack || entry.id == child;
@@ -1535,6 +1982,17 @@ private:
       call(object.image.runtime(object.dynamic.init));
     }
     for_each_table_entry(object, object.dynamic.init_array, false, call);
+  }
+
+  /// Runs the program's `DT_PREINIT_ARRAY`, with the initializers' arguments.
+  void run_preinitializers(const loaded_object &object) noexcept {
+    using init_function = void (*)(int, char **, char **);
+    const init_arguments arguments = options_.arguments;
+    for_each_table_entry(object, object.dynamic.preinit_array, false, [&arguments](unsigned long address) noexcept {
+      RELOCO_BEGIN_UNSAFE_CODE
+      std::bit_cast<init_function>(address)(arguments.argc, arguments.argv, arguments.envp);
+      RELOCO_END_UNSAFE_CODE
+    });
   }
 
   /// Runs `DT_FINI_ARRAY` (in reverse), then `DT_FINI`, of every initialized object (only those `closing` if
@@ -1611,10 +2069,19 @@ private:
     const std::size_t size = RELOCO_TRY(reloco::try_from<std::size_t>(tls.memsz));
     const std::size_t alignment = RELOCO_TRY(reloco::try_from<std::size_t>(align));
     if (tls_frozen_) {
+      // Threads exist: a block in the surplus if the object needs static TLS (every thread gets it initialized
+      // once the object is relocated, initialize_late_static_tls), else dynamic blocks, allocated on first use.
       if ((object.dynamic.flags & elf::df_static_tls) != 0U) {
-        note(object.path_view());
-        note(": needs static TLS, but threads already exist");
-        return reloco::unexpected(reloco::error::resource_exhausted);
+        const tls::static_tls_layout<arch::host_arch> before = tls_layout_;
+        auto offset = tls_layout_.try_add(size, alignment);
+        if (!offset.has_value() || tls_layout_.extent() > tls_capacity_ || alignment > thread_tls_align()) {
+          tls_layout_ = before;
+          note(object.path_view());
+          note(": needs static TLS, but threads already exist and the surplus has no room for it");
+          return reloco::unexpected(reloco::error::resource_exhausted);
+        }
+        object.tls_offset = *offset;
+        object.tls_static = true;
       }
     } else {
       object.tls_offset = RELOCO_TRY(tls_layout_.try_add(size, alignment));
@@ -1733,10 +2200,17 @@ private:
       return reloco::unexpected(reloco::error::invalid_argument);
     }
     RELOCO_RETURN_IF_ERROR(try_activate());
-    tls_frozen_ = true;
-    const std::size_t capacity = tls_layout_.extent();
-    std::size_t align = tls_max_align_ > tcb_align ? tls_max_align_ : tcb_align;
-    align = align > word_size ? align : word_size;
+    if (!tls_frozen_) {
+      tls_capacity_ = RELOCO_TRY(reloco::checked_add(tls_layout_.extent(), options_.static_tls_surplus));
+      if (options_.static_tls_surplus != 0U) {
+        // Room for the alignment of objects that may come into the surplus (glibc aligns it so too).
+        tls_max_align_ = tls_max_align_ > surplus_align ? tls_max_align_ : surplus_align;
+      }
+      tls_frozen_ = true;
+    }
+    const std::size_t capacity = tls_capacity_;
+    std::size_t align = thread_tls_align();
+    align = align > tcb_align ? align : tcb_align;
     constexpr bool variant_2 = host_traits::tls == arch::tls_variant::variant_2;
     // Variant II: [static blocks][TCB at tp]. Variant I: [TCB][DTV word on RISC-V][tp: arch TCB, static blocks].
     const std::size_t tcb = variant_2 && tcb_size < 2U * word_size ? 2U * word_size : tcb_size;
@@ -1768,6 +2242,12 @@ private:
     dtv[-3] = base;
     dtv[-2] = total;
     dtv[0] = tls_generation().load(std::memory_order_acquire);
+    // First in the list of threads (DTV words -5 and -4).
+    dtv[-4] = threads_;
+    if (threads_ != 0U) {
+      dtv_of(threads_)[-5] = tp;
+    }
+    threads_ = tp;
     if constexpr (variant_2) {
       *std::bit_cast<unsigned long *>(tp) = tp; // the TCB's self pointer
     }
@@ -1780,14 +2260,48 @@ private:
       if (!object.tls_static) {
         continue;
       }
-      const unsigned long offset = object.tls_offset;
-      const unsigned long address = variant_2 ? tp - offset : tp + offset;
+      const unsigned long address = static_block(tp, object);
       initialize_block(object, address);
       dtv[module] = address;
     }
     RELOCO_END_UNSAFE_BUFFER_USAGE
     RELOCO_END_UNSAFE_CODE
     return tp;
+  }
+
+  /// Alignment of every thread's static TLS area once there is a surplus: up to this, objects fit in it.
+  static constexpr std::size_t surplus_align = 64;
+
+  /// The alignment every thread's static TLS area has.
+  [[nodiscard]] std::size_t thread_tls_align() const noexcept {
+    return tls_max_align_ > word_size ? tls_max_align_ : word_size;
+  }
+
+  /// Address of `object`'s static TLS block in the thread `tp`.
+  [[nodiscard]] static unsigned long static_block(unsigned long tp, const loaded_object &object) noexcept {
+    return host_traits::tls == arch::tls_variant::variant_2 ? tp - object.tls_offset : tp + object.tls_offset;
+  }
+
+  /// Initializes the static blocks the new objects `added` took from the surplus in every thread. Their DTV slots
+  /// stay empty until `__tls_get_addr` sets them (`tls_slow`), as other threads may be reading their DTVs.
+  void initialize_late_static_tls(reloco::span<const object_id> added) noexcept {
+    if (!tls_frozen_) {
+      return;
+    }
+    for (const object_id id : added) {
+      const loaded_object &object = at(id);
+      if (!object.tls_static) {
+        continue;
+      }
+      for (unsigned long tp = threads_; tp != 0U;) {
+        initialize_block(object, static_block(tp, object));
+        RELOCO_BEGIN_UNSAFE_CODE
+        RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+        tp = dtv_of(tp)[-4];
+        RELOCO_END_UNSAFE_BUFFER_USAGE
+        RELOCO_END_UNSAFE_CODE
+      }
+    }
   }
 
   /// Copies the libc part of thread `from`'s TCB (`tcb_size` bytes, minus the words the loader owns) to `to`.
@@ -1883,6 +2397,17 @@ private:
     word_type *const dtv = dtv_of(tp);
     RELOCO_BEGIN_UNSAFE_CODE
     RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    // Out of the list of threads.
+    const unsigned long previous = dtv[-5];
+    const unsigned long next = dtv[-4];
+    if (previous != 0U) {
+      dtv_of(previous)[-4] = next;
+    } else {
+      threads_ = next;
+    }
+    if (next != 0U) {
+      dtv_of(next)[-5] = previous;
+    }
     alloc_.deallocate(std::bit_cast<void *>(dtv[-3]), dtv[-2]);
     RELOCO_END_UNSAFE_BUFFER_USAGE
     RELOCO_END_UNSAFE_CODE
@@ -1909,14 +2434,19 @@ private:
       for (std::size_t index = 0; index <= dtv[-1]; ++index) {
         next[index] = dtv[index];
       }
+      next[-5] = dtv[-5];
+      next[-4] = dtv[-4];
       next[-3] = dtv[-3];
       next[-2] = dtv[-2];
       free_dtv(dtv);
       dtv = next;
       dtv_of(tp) = dtv;
     }
-    if (dtv[module] == 0U) {
-      auto block = try_allocate_dynamic_block(at(tls_modules_[module - 1U]));
+    const loaded_object &object = at(tls_modules_[module - 1U]);
+    if (dtv[module] == 0U && object.tls_static) {
+      dtv[module] = static_block(tp, object); // in the surplus: loaded after this thread was set up
+    } else if (dtv[module] == 0U) {
+      auto block = try_allocate_dynamic_block(object);
       RELOCO_ASSERT(block.has_value(), "__tls_get_addr: out of memory for a TLS block");
       dtv[module] = *block;
     }
@@ -2031,6 +2561,7 @@ private:
     loader &ld = self_of(self);
     const loader_lock_guard<Tag> guard(ld.lock_);
     ld.error_.clear();
+    ld.tls_for_caller_ = true; // a libc thread: TLS variables resolve to the caller's copy
     reloco::result<unsigned long> found = reloco::unexpected(reloco::error::invalid_argument);
     if (handle == 0U) {
       // The caller's own namespace; the base one for code outside any loaded object (the program, libc, ...).
@@ -2044,13 +2575,12 @@ private:
         found = ld.try_lookup_in(*id, name, version);
       }
     }
+    ld.tls_for_caller_ = false;
     if (!found.has_value()) {
       if (found.error() == reloco::error::invalid_argument) {
         ld.note("invalid handle");
       } else if (found.error() == reloco::error::unsupported_operation) {
-        ld.note("thread-local symbol ");
-        ld.note(name);
-        ld.note(" has no address of its own (not supported yet)");
+        ld.note("invalid handle"); // not reached: TLS symbols resolve here
       } else {
         ld.note("undefined symbol ");
         ld.note(name);
@@ -2142,7 +2672,8 @@ private:
     return id.has_value() ? static_cast<long>(ld.at(*id).ns) : -1L;
   }
   static int hook_iterate_phdr(void *self, int (*visit)(const phdr_info &, void *) noexcept, void *data) noexcept {
-    return self_of(self).for_each_phdr([visit, data](const phdr_info &info) noexcept { return visit(info, data); });
+    return self_of(self).for_each_phdr_with(
+        [visit, data](const phdr_info &info) noexcept { return visit(info, data); }, true);
   }
 
   static constexpr loader_hooks hooks_{
@@ -2322,7 +2853,8 @@ private:
         }
         const loaded_object &object = *objects_[index];
         for (const reloco::span<const object_id> edges :
-             {reloco::span<const object_id>(object.needed), reloco::span<const object_id>(object.reldeps)}) {
+             {reloco::span<const object_id>(object.needed), reloco::span<const object_id>(object.filtees),
+              reloco::span<const object_id>(object.reldeps)}) {
           for (const object_id id : edges) {
             if (!at(id).reachable) {
               at(id).reachable = true;
@@ -2381,6 +2913,14 @@ private:
   reloco::value_ref<context_type> ctx_;
   reloco::allocator_ref alloc_{};
   loader_options options_{};
+  bool secure_ = false; ///< Secure mode: `options_.secure`, or the backend says the process is privileged.
+  std::size_t preload_end_ = 0;
+  object_id program_ = no_object; ///< The program (`try_load_program`).
+  reloco::optional<os::preloaded_image> adopting_{}; ///< The kernel-mapped image the open in progress adopts.
+  program_start start_{};          ///< How the program being loaded starts.
+  bool adopting_loader_ = false;   ///< The image being adopted is the loader's own.
+  bool loading_program_ = false;  ///< `try_load_program` is opening the program.
+  bool tls_for_caller_ = false; ///< A lookup for the libc interface: TLS symbols give the calling thread's address. ///< Base scope entries before this index came from `try_preload`.
   loader_lock<Tag> lock_;
   lookup_gate<Tag> gate_; ///< Lazy binding reads lookup state without the lock; changes to it go through here.
   reloco::vector<reloco::unique_ptr<loaded_object>> objects_;
@@ -2399,7 +2939,9 @@ private:
   reloco::sso_vector<unsigned long, 4> tls_assigned_;
   tls::static_tls_layout<arch::host_arch> tls_layout_{};
   std::size_t tls_max_align_ = 1;
-  bool tls_frozen_ = false; ///< Thread TLS exists: the static area can no longer grow.
+  bool tls_frozen_ = false; ///< Thread TLS exists: the static area can no longer grow past `tls_capacity_`.
+  std::size_t tls_capacity_ = 0; ///< Bytes of every thread's static TLS area: the extent at freezing, plus surplus.
+  unsigned long threads_ = 0;    ///< Thread pointer of the newest thread with TLS this loader set up (list head).
   os::cpu_features cpu_{};  ///< For IFUNC resolvers (`os::can_query_cpu_features`).
   active_loader registration_{.hooks = &hooks_, .loader = this}; ///< Published by try_activate.
 };

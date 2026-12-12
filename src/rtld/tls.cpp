@@ -58,22 +58,40 @@ extern "C" void *microlinker_tls_get_addr(microlinker::rtld::tls_index *index) n
       tls_address(microlinker::rtld::read_thread_pointer(), index->module, index->offset + dtv_offset));
 }
 
-#if ULONG_MAX > 0xffffffffU
 extern "C" unsigned long microlinker_tlsdesc_resolve(const unsigned long *descriptor) noexcept {
-  const unsigned long argument = descriptor[1];
+  const unsigned long argument =
+      descriptor[microlinker::rtld::tlsdesc_argument_word<microlinker::arch::host_arch>];
   const unsigned long tp = microlinker::rtld::read_thread_pointer();
   return tls_address(tp, argument >> microlinker::rtld::tlsdesc_module_shift,
                      argument & microlinker::rtld::tlsdesc_offset_mask) -
          tp;
 }
-#endif
 
 RELOCO_END_UNSAFE_BUFFER_USAGE
 RELOCO_END_UNSAFE_CODE
 
-// TLS descriptor resolvers. The descriptor is two words, [resolver][argument]; for a module in static TLS the
-// argument is the variable's offset from the thread pointer, which the resolver returns.
-#if defined(__x86_64__)
+// TLS descriptor resolvers. The descriptor is two words, [resolver][argument] ([argument][resolver] on Arm); for
+// a module in static TLS the argument is the variable's offset from the thread pointer, which the resolver returns.
+#if defined(__i386__)
+__asm__(".text\n"
+        ".globl microlinker_tlsdesc_static\n"
+        ".hidden microlinker_tlsdesc_static\n"
+        ".type microlinker_tlsdesc_static, @function\n"
+        "microlinker_tlsdesc_static:\n"
+        "  movl 4(%eax), %eax\n" // %eax: descriptor address in, offset out
+        "  ret\n"
+        ".size microlinker_tlsdesc_static, . - microlinker_tlsdesc_static\n");
+#elif defined(__arm__)
+__asm__(".text\n"
+        ".arm\n"
+        ".globl microlinker_tlsdesc_static\n"
+        ".hidden microlinker_tlsdesc_static\n"
+        ".type microlinker_tlsdesc_static, %function\n"
+        "microlinker_tlsdesc_static:\n"
+        "  ldr r0, [r0]\n" // r0: descriptor address in, offset out
+        "  bx lr\n"
+        ".size microlinker_tlsdesc_static, . - microlinker_tlsdesc_static\n");
+#elif defined(__x86_64__)
 __asm__(".text\n"
         ".globl microlinker_tlsdesc_static\n"
         ".hidden microlinker_tlsdesc_static\n"
@@ -167,47 +185,97 @@ __asm__(".text\n"
         "  ldp x29, x30, [sp], #160\n"
         "  ret\n"
         ".size microlinker_tlsdesc_dynamic, . - microlinker_tlsdesc_dynamic\n");
-#elif defined(__riscv) && __riscv_xlen == 64
+#elif defined(__i386__)
+// The descriptor call may come with any stack alignment: realign it to 16 for the C++ call.
 __asm__(".text\n"
         ".globl microlinker_tlsdesc_dynamic\n"
         ".hidden microlinker_tlsdesc_dynamic\n"
         ".type microlinker_tlsdesc_dynamic, @function\n"
         "microlinker_tlsdesc_dynamic:\n"
-        "  addi sp, sp, -128\n"
-        "  sd ra, 0(sp)\n"
-        "  sd t0, 8(sp)\n" // the return address of the descriptor call
-        "  sd t1, 16(sp)\n"
-        "  sd t2, 24(sp)\n"
-        "  sd t3, 32(sp)\n"
-        "  sd t4, 40(sp)\n"
-        "  sd t5, 48(sp)\n"
-        "  sd t6, 56(sp)\n"
-        "  sd a1, 64(sp)\n"
-        "  sd a2, 72(sp)\n"
-        "  sd a3, 80(sp)\n"
-        "  sd a4, 88(sp)\n"
-        "  sd a5, 96(sp)\n"
-        "  sd a6, 104(sp)\n"
-        "  sd a7, 112(sp)\n"
+        "  pushl %ebp\n"
+        "  movl %esp, %ebp\n"
+        "  pushl %ecx\n"
+        "  pushl %edx\n"
+        "  andl $-16, %esp\n"
+        "  subl $12, %esp\n"
+        "  pushl %eax\n"
+        "  call microlinker_tlsdesc_resolve\n" // descriptor address in, offset out (%eax)
+        "  movl -8(%ebp), %edx\n"
+        "  movl -4(%ebp), %ecx\n"
+        "  movl %ebp, %esp\n"
+        "  popl %ebp\n"
+        "  ret\n"
+        ".size microlinker_tlsdesc_dynamic, . - microlinker_tlsdesc_dynamic\n");
+#elif defined(__arm__)
+__asm__(".text\n"
+        ".arm\n"
+        ".globl microlinker_tlsdesc_dynamic\n"
+        ".hidden microlinker_tlsdesc_dynamic\n"
+        ".type microlinker_tlsdesc_dynamic, %function\n"
+        "microlinker_tlsdesc_dynamic:\n"
+        "  push {r1-r4, ip, lr}\n" // r4 only keeps the stack 8-byte aligned
+        "  bl microlinker_tlsdesc_resolve\n" // r0: descriptor address in, offset out
+        "  pop {r1-r4, ip, lr}\n"
+        "  bx lr\n"
+        ".size microlinker_tlsdesc_dynamic, . - microlinker_tlsdesc_dynamic\n");
+#elif defined(__riscv)
+#if __riscv_xlen == 64
+#define MICROLINKER_S "sd"
+#define MICROLINKER_L "ld"
+#define MICROLINKER_W(n) #n "*8"
+#else
+#define MICROLINKER_S "sw"
+#define MICROLINKER_L "lw"
+#define MICROLINKER_W(n) #n "*4"
+#endif
+// 15 words, in a 16-byte aligned frame of 16 words.
+#define MICROLINKER_SAVE(reg, n) "  " MICROLINKER_S " " #reg ", " MICROLINKER_W(n) "(sp)\n"
+#define MICROLINKER_LOAD(reg, n) "  " MICROLINKER_L " " #reg ", " MICROLINKER_W(n) "(sp)\n"
+__asm__(".text\n"
+        ".globl microlinker_tlsdesc_dynamic\n"
+        ".hidden microlinker_tlsdesc_dynamic\n"
+        ".type microlinker_tlsdesc_dynamic, @function\n"
+        "microlinker_tlsdesc_dynamic:\n"
+        "  addi sp, sp, -" MICROLINKER_W(16) "\n"
+        MICROLINKER_SAVE(ra, 0)
+        MICROLINKER_SAVE(t0, 1) // the return address of the descriptor call
+        MICROLINKER_SAVE(t1, 2)
+        MICROLINKER_SAVE(t2, 3)
+        MICROLINKER_SAVE(t3, 4)
+        MICROLINKER_SAVE(t4, 5)
+        MICROLINKER_SAVE(t5, 6)
+        MICROLINKER_SAVE(t6, 7)
+        MICROLINKER_SAVE(a1, 8)
+        MICROLINKER_SAVE(a2, 9)
+        MICROLINKER_SAVE(a3, 10)
+        MICROLINKER_SAVE(a4, 11)
+        MICROLINKER_SAVE(a5, 12)
+        MICROLINKER_SAVE(a6, 13)
+        MICROLINKER_SAVE(a7, 14)
         "  call microlinker_tlsdesc_resolve\n" // a0: descriptor address in, offset out
-        "  ld ra, 0(sp)\n"
-        "  ld t0, 8(sp)\n"
-        "  ld t1, 16(sp)\n"
-        "  ld t2, 24(sp)\n"
-        "  ld t3, 32(sp)\n"
-        "  ld t4, 40(sp)\n"
-        "  ld t5, 48(sp)\n"
-        "  ld t6, 56(sp)\n"
-        "  ld a1, 64(sp)\n"
-        "  ld a2, 72(sp)\n"
-        "  ld a3, 80(sp)\n"
-        "  ld a4, 88(sp)\n"
-        "  ld a5, 96(sp)\n"
-        "  ld a6, 104(sp)\n"
-        "  ld a7, 112(sp)\n"
-        "  addi sp, sp, 128\n"
+        MICROLINKER_LOAD(ra, 0)
+        MICROLINKER_LOAD(t0, 1)
+        MICROLINKER_LOAD(t1, 2)
+        MICROLINKER_LOAD(t2, 3)
+        MICROLINKER_LOAD(t3, 4)
+        MICROLINKER_LOAD(t4, 5)
+        MICROLINKER_LOAD(t5, 6)
+        MICROLINKER_LOAD(t6, 7)
+        MICROLINKER_LOAD(a1, 8)
+        MICROLINKER_LOAD(a2, 9)
+        MICROLINKER_LOAD(a3, 10)
+        MICROLINKER_LOAD(a4, 11)
+        MICROLINKER_LOAD(a5, 12)
+        MICROLINKER_LOAD(a6, 13)
+        MICROLINKER_LOAD(a7, 14)
+        "  addi sp, sp, " MICROLINKER_W(16) "\n"
         "  jr t0\n"
         ".size microlinker_tlsdesc_dynamic, . - microlinker_tlsdesc_dynamic\n");
+#undef MICROLINKER_SAVE
+#undef MICROLINKER_LOAD
+#undef MICROLINKER_S
+#undef MICROLINKER_L
+#undef MICROLINKER_W
 #endif
 
 #if defined(__i386__)
