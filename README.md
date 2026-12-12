@@ -315,25 +315,41 @@ only under the lock.
 Loader and libc each own state the other needs, so they talk through a small, versioned C ABI declared in
 `<microlinker/rtld_abi.h>`. libc asks for one table at startup instead of binding to many loose symbols, so a
 libc built against an older version of the table keeps working with a newer loader. Version 1 of the table is
-frozen (members are only appended), and the `ld.so`'s exports carry the symbol version `MICROLINKER_1.0`.
+frozen (members are only appended). The `ld.so`'s exports are versioned:
+- `MICROLINKER_1.0`: the table, the TLS entry points and the debugger rendezvous;
+- `MICROLINKER_1.1`: the `dl*` functions themselves.
 
 | Direction | What | Why |
 |---|---|---|
 | libc → loader | `allocate_tls` / `free_tls` | Only the loader knows the static TLS layout, the TCB shape and the DTV; `pthread_create` cannot build a thread without it |
 | libc → loader | `thread_exit` | Free the exiting thread's dynamic TLS blocks |
 | libc → loader | `fork_prepare` / `fork_parent` / `fork_child` | Called around the `fork` system call (design point 13) |
-| libc → loader | `open` / `close` / `symbol` / `address` / `iterate_phdr` | Behind libc's `dlopen` / `dlmopen`, `dlclose`, `dlsym` / `dlvsym`, `dladdr` and `dl_iterate_phdr` |
+| libc → loader | `open_from` / `close` / `symbol` / `address` / `iterate_phdr` | Behind libc's `dlopen` / `dlmopen`, `dlclose`, `dlsym` / `dlvsym`, `dladdr` and `dl_iterate_phdr`. `open_from` and `symbol` take the caller's address: the caller's namespace (`MICROLINKER_NAMESPACE_CALLER`, glibc's `__LM_ID_CALLER`), its `DT_RPATH` / `DT_RUNPATH` for a bare name, and `RTLD_NEXT`. `open` is `open_from` without a caller |
 | libc → loader | `handle_namespace` / `handle_phdr` / `origin` / `search_path` | Behind `dlinfo` (`RTLD_DI_LINKMAP` needs nothing: handles are `link_map`s) |
 | libc → loader | `is_initial_namespace` | With namespaces there can be several libc instances; only the initial one owns process-wide state (`brk`, `environ`, the main thread, `atexit` at exit) |
 | libc → loader | `getauxval` / `program_name` | Startup facts the loader already parsed (the auxiliary vector, `AT_RANDOM` included) |
 | loader → libc | `rtld_fini` in the ABI register at entry | libc's `exit` calls it to run finalizers in order |
 
-The loader exports only `microlinker_rtld_interface`, the debugger rendezvous and what the psABI requires of it
-(`__tls_get_addr`, and `___tls_get_addr` on i386; TLS descriptor resolvers are reached through relocations). The
-`dl*` functions belong to libc, as in glibc 2.34 and later: libc keeps `dlerror`'s per-thread message and its own
-`RTLD_*` values, and forwards to the table, which writes each failure's message into a buffer the caller passes
-(`MICROLINKER_RTLD_ERROR_SIZE` bytes never truncate) and leaves it empty on success. Handles are the objects'
-`struct link_map`s, as with glibc.
+Under `MICROLINKER_1.0` the loader exports `microlinker_rtld_interface`, the debugger rendezvous and what the
+psABI requires of it: `__tls_get_addr`, and `___tls_get_addr` on i386. TLS descriptor resolvers are reached
+through relocations.
+
+As in glibc 2.34 and later, libc can own the `dl*` functions: it keeps `dlerror`'s per-thread message and its own
+`RTLD_*` values, and forwards to the table. The table writes each failure's message into a buffer the caller
+passes (`MICROLINKER_RTLD_ERROR_SIZE` bytes never truncate) and leaves it empty on success. Handles are the
+objects' `struct link_map`s, as with glibc.
+
+The `ld.so` also exports them itself under `MICROLINKER_1.1`, as FreeBSD's `rtld` does, for programs without libc
+and for a libc that would rather bind to them:
+- `dlopen`, `dlmopen`, `dlclose`, `dlsym`, `dlvsym`, `dlerror`, `dladdr`, `dlinfo` and `dl_iterate_phdr`;
+- glibc's `<dlfcn.h>` values and structures, so its header declares them;
+- written on the same table (`src/rtld/dlfcn.cpp`);
+- the caller is found by return address, so `RTLD_NEXT` and `dlopen`'s caller rules work when they are called
+  directly.
+
+Their `dlerror` message lives in a sixth DTV header word of each thread the loader set up, allocated on the
+thread's first error and freed with its TLS. Threads the loader did not set up share one message. A libc that
+defines these functions comes first in lookup order and wins.
 
 The contract leaves several things out on purpose:
 
@@ -345,7 +361,7 @@ The contract leaves several things out on purpose:
 Because of this, microlinker is not a drop-in for glibc or musl binaries. glibc depends on ld.so's private
 `GLIBC_PRIVATE` ABI, and musl builds its loader into libc. It serves a libc ported to this contract (a homebrew
 libc, picolibc, newlib, an adapted musl) and freestanding programs that use no libc at all. For those, the
-contract is optional.
+contract is optional, and the exported `dl*` functions are there without one.
 
 ## Building
 
@@ -528,13 +544,14 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   kernel's `AT_SECURE` turns on secure mode.
 - The main thread's TLS (with a libc TCB area) is in place before the preinit array runs, then every
   initializer runs, and the program starts with the stack the kernel built.
-- Exports only the ABI names, versioned `MICROLINKER_1.0`; the core is compiled into it with
-  `MICROLINKER_BUILDING_RTLD`.
+- Exports only the ABI names, versioned `MICROLINKER_1.0`, and the `dl*` functions under `MICROLINKER_1.1`
+  (design point 14). The core is compiled into it with `MICROLINKER_BUILDING_RTLD`.
 - Passes `rtld_fini` to the entry point: libc's `exit` runs every loaded object's finalizers through it (the
   program's included, latest initialized first, once).
 - Tested end to end with a program without libc: as the interpreter, run directly, with a preload and with
   `LD_BIND_NOW` (arguments, init order, PLT calls, static and dynamic TLS, `getauxval`, `program_name`,
-  `dlopen(NULL)`, the loader found by file identity, `rtld_fini`, the `MICROLINKER_1.0` version requirement).
+  `dlopen(NULL)`, the loader found by file identity, the exported `dl*` functions with a bare name found through
+  the caller's `DT_RUNPATH`, `rtld_fini`, the version requirements).
 
 ### Loading and unloading
 
@@ -647,8 +664,10 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 
 ### Public API and the libc contract
 
-- In C++: `try_open` / `try_close` / `try_lookup` / `try_lookup_in` / `try_lookup_next` / `try_find_address` /
+- In C++: `try_open` (with an optional opener, `dlopen`'s caller: its paths are searched for a bare name) /
+  `try_close` / `try_lookup` / `try_lookup_in` / `try_lookup_next` / `try_find_address` / `try_find_object` /
   `for_each_phdr`.
+- The `ld.so`'s own `dl*` exports (`MICROLINKER_1.1`, design point 14), with a per-thread `dlerror`.
 - `microlinker_rtld_interface` (`<microlinker/rtld_abi.h>`), all through the one active loader
   (`loader::try_activate`):
   - `open` / `close` / `symbol` / `address` / `iterate_phdr` / `handle_namespace`, behind libc's `dlopen` /
@@ -663,7 +682,9 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   - the rest of `dlinfo`: `handle_phdr` (`RTLD_DI_PHDR`, `RTLD_DI_TLS_MODID`, `RTLD_DI_TLS_DATA`), `origin`
     (`RTLD_DI_ORIGIN`) and `search_path` (`RTLD_DI_SERINFO` / `RTLD_DI_SERINFOSIZE`, the directories in search
     order with glibc's `LA_SER_*` flags, as secure mode and `$ORIGIN` leave them). In C++: `describe`, `origin`,
-    `for_each_search_directory`.
+    `for_each_search_directory`;
+  - `open_from`: `dlopen` and `dlmopen` on behalf of a caller (its namespace, its `DT_RPATH` / `DT_RUNPATH`),
+    as glibc does.
 
 ### Infrastructure
 

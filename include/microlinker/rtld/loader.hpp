@@ -299,6 +299,11 @@ public:
     }
     unload_closing();
     reclaim_retired(true); // no iteration outlives the loader
+    if (shared_error_ != 0U) {
+      RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+      alloc_.deallocate(std::bit_cast<void *>(shared_error_), thread_error_bytes);
+      RELOCO_END_UNSAFE_BUFFER_USAGE
+    }
     const active_loader *expected = &registration_;
     static_cast<void>(active_loader_slot().compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel));
   }
@@ -331,13 +336,36 @@ public:
    * namespace, so each namespace gets its own copy of a library. `new_namespace` starts a fresh one (not with
    * `mode.global`), which ends when its last object is unloaded; the backend limits how many exist at once
    * (`os::namespace_limit`).
+   *
+   * `opener` is the object calling `dlopen`, if known (`find_containing` on the caller's address): a name
+   * without a `/` is then searched as one of its dependencies would be (its `DT_RPATH` if it has no
+   * `DT_RUNPATH`, the library path, its `DT_RUNPATH`, the system path), as glibc's `dlopen` does. Without it
+   * only the library path and the system path are searched.
    * @return The object's id. On failure the loader is unchanged and `last_error()` says why. With `mode.noload`,
    *         an object not loaded yet is `error::not_found`, without a message.
    */
   [[nodiscard]] reloco::result<object_id> try_open(reloco::string_view name RELOCO_COPIES, open_mode mode,
-                                                   namespace_id ns = base_namespace) noexcept {
+                                                   namespace_id ns = base_namespace,
+                                                   object_id opener = no_object) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     error_.clear();
+    // Consumed by the root's search (try_load_root); dependencies are searched from their requester as always.
+    const object_id saved_opener = opener_;
+    opener_ = live(opener) ? opener : no_object;
+    auto opened = try_open_namespaced(name, mode, ns);
+    opener_ = saved_opener; // an initializer's own open nests inside this one
+    return opened;
+  }
+
+  /// The object holding `address` (code or data of a loaded object), e.g. a `dlopen` caller's return address.
+  [[nodiscard]] reloco::result<object_id> try_find_object(unsigned long address) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    return find_containing(address);
+  }
+
+private:
+  [[nodiscard]] reloco::result<object_id> try_open_namespaced(reloco::string_view name, open_mode mode,
+                                                              namespace_id ns) noexcept {
     const bool fresh = ns == new_namespace;
     if (fresh) {
       if (mode.global || mode.noload) {
@@ -355,6 +383,8 @@ public:
     }
     return opened;
   }
+
+public:
 
   /**
    * @brief Loads the preload list (the `LD_PRELOAD` role; the caller reads the environment): names separated by
@@ -1408,6 +1438,11 @@ private:
     }
     if (name.find('/') != reloco::string_view::npos) {
       return try_map_path(name, added);
+    }
+    if (opener_ != no_object) {
+      const object_id opener = opener_;
+      opener_ = no_object; // only the root: its dependencies search from their own requesters
+      return try_search(name, opener, added);
     }
     for (const reloco::string_view list : {secure_ ? reloco::string_view() : options_.library_path,
                                            options_.system_path}) {
@@ -2778,6 +2813,9 @@ private:
       dtv_of(next)[-5] = previous;
     }
     alloc_.deallocate(std::bit_cast<void *>(dtv[-3]), dtv[-2]);
+    if (dtv[-6] != 0U) {
+      alloc_.deallocate(std::bit_cast<void *>(dtv[-6]), thread_error_bytes);
+    }
     RELOCO_END_UNSAFE_BUFFER_USAGE
     RELOCO_END_UNSAFE_CODE
     free_dtv(dtv);
@@ -2803,6 +2841,7 @@ private:
       for (std::size_t index = 0; index <= dtv[-1]; ++index) {
         next[index] = dtv[index];
       }
+      next[-6] = dtv[-6];
       next[-5] = dtv[-5];
       next[-4] = dtv[-4];
       next[-3] = dtv[-3];
@@ -2890,7 +2929,7 @@ private:
   }
 
   // Each libc entry point holds the (recursive) lock across the operation and the copy of its message.
-  static unsigned long hook_open(void *self, long lmid, reloco::string_view name, unsigned mode,
+  static unsigned long hook_open(void *self, long lmid, reloco::string_view name, unsigned mode, unsigned long caller,
                                  reloco::span<char> error) noexcept {
     loader &ld = self_of(self);
     const loader_lock_guard<Tag> guard(ld.lock_);
@@ -2905,6 +2944,14 @@ private:
       ++ld.at(ld.program_).open_count;
       return std::bit_cast<unsigned long>(&ld.at(ld.program_).debug);
     }
+    // The calling object: its paths are searched for a bare name, and MICROLINKER_NAMESPACE_CALLER is its namespace
+    // (the program's when the caller is in no loaded object, as with glibc's __LM_ID_CALLER).
+    auto from = caller != 0U ? ld.find_containing(caller) : reloco::result<object_id>(reloco::unexpected(
+                                                                reloco::error::not_found));
+    const object_id opener = from.has_value() ? *from : no_object;
+    if (lmid == MICROLINKER_NAMESPACE_CALLER) {
+      lmid = from.has_value() ? static_cast<long>(ld.at(*from).ns) : MICROLINKER_NAMESPACE_BASE;
+    }
     // LM_ID_NEWLM is -1; any other negative or oversized id names no namespace.
     namespace_id ns = new_namespace;
     if (lmid != -1L) {
@@ -2917,7 +2964,7 @@ private:
                                     .noload = (mode & MICROLINKER_OPEN_NOLOAD) != 0U,
                                     .deepbind = (mode & MICROLINKER_OPEN_DEEPBIND) != 0U,
                                     .lazy = (mode & MICROLINKER_OPEN_LAZY) != 0U},
-                          ns);
+                          ns, opener);
     if (!id.has_value()) {
       ld.copy_error(error);
       return 0;
@@ -3099,6 +3146,65 @@ private:
         [visit, data](const phdr_info &info) noexcept { return visit(info, data); }, true);
   }
 
+  /// A thread's `dlerror` state: a pending flag, then the NUL-terminated message.
+  static constexpr std::size_t thread_error_bytes = 1U + error_capacity + 1U;
+
+  /// The calling thread's `dlerror` state, allocated on first use (`create`): in its DTV header (`dtv[-6]`) when
+  /// this loader set up its TLS, else in one state shared by every other thread. nullptr if there is none (yet,
+  /// or no memory). Loader lock held.
+  [[nodiscard]] char *thread_error_state(bool create) noexcept {
+    word_type *slot = &shared_error_;
+    const unsigned long tp = read_thread_pointer();
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    for (unsigned long thread = threads_; thread != 0U; thread = dtv_of(thread)[-4]) {
+      if (thread == tp) {
+        slot = &dtv_of(tp)[-6];
+        break;
+      }
+    }
+    if (*slot == 0U && create) {
+      auto block = alloc_.allocate(thread_error_bytes, 1U);
+      if (block.has_value()) {
+        *slot = std::bit_cast<unsigned long>(block->ptr);
+        std::bit_cast<char *>(*slot)[0] = 0; // nothing pending
+      }
+    }
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+    return std::bit_cast<char *>(*slot);
+  }
+
+  static void hook_set_thread_error(void *self, reloco::string_view message) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    char *const state = ld.thread_error_state(true);
+    if (state == nullptr) {
+      return; // out of memory: the error is lost, as glibc loses it when it cannot allocate the message
+    }
+    const std::size_t length = message.size() < error_capacity ? message.size() : error_capacity;
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    for (std::size_t index = 0; index < length; ++index) {
+      state[1U + index] = message[index];
+    }
+    state[1U + length] = '\0';
+    state[0] = 1;
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+  }
+
+  static const char *hook_take_thread_error(void *self) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    char *const state = ld.thread_error_state(false);
+    if (state == nullptr || state[0] == 0) {
+      return nullptr;
+    }
+    state[0] = 0; // reported: the next dlerror says nothing until another error
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    return state + 1;
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+  }
+
   static constexpr loader_hooks hooks_{
       .tls_slow = &hook_tls_slow,
       .allocate_tls = &hook_allocate_tls,
@@ -3117,6 +3223,8 @@ private:
       .handle_namespace = &hook_handle_namespace,
       .handle_phdr = &hook_handle_phdr,
       .origin = &hook_origin,
+      .set_thread_error = &hook_set_thread_error,
+      .take_thread_error = &hook_take_thread_error,
       .search_path = &hook_search_path,
   };
 
@@ -3355,6 +3463,7 @@ private:
   namespace_id loading_ns_ = base_namespace; ///< The namespace `try_load_new` is loading into.
   /// The open program file `try_load_program_file` maps as the root, until it is consumed (or closed).
   reloco::optional<typename traits::file_type> program_file_{};
+  object_id opener_ = no_object; ///< The object calling the open in progress (`try_open`'s `opener`).
   bool loading_program_ = false;  ///< `try_load_program` is opening the program.
   bool tls_for_caller_ = false; ///< A lookup for the libc interface: TLS symbols give the calling thread's address. ///< Base scope entries before this index came from `try_preload`.
   loader_lock<Tag> lock_;
@@ -3383,6 +3492,7 @@ private:
   bool tls_frozen_ = false; ///< Thread TLS exists: the static area can no longer grow past `tls_capacity_`.
   std::size_t tls_capacity_ = 0; ///< Bytes of every thread's static TLS area: the extent at freezing, plus surplus.
   unsigned long threads_ = 0;    ///< Thread pointer of the newest thread with TLS this loader set up (list head).
+  word_type shared_error_ = 0;   ///< `dlerror` state of threads whose TLS this loader did not set up (0: none yet).
   os::cpu_features cpu_{};  ///< For IFUNC resolvers (`os::can_query_cpu_features`).
   active_loader registration_{.hooks = &hooks_, .loader = this}; ///< Published by try_activate.
 };

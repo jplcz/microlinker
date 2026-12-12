@@ -12,6 +12,7 @@
  * holding the address of that thread's block for the module. The DTV pointer sits at `arch_traits::tls_dtv_slot`
  * bytes from the TP, a location shared with libc (`rtld_abi.h`). The DTV itself is microlinker's:
  *
+ *     dtv[-6]  the thread's `dlerror` state for the `ld.so`'s own `dl*` exports, 0 until it first needs one
  *     dtv[-5]  thread pointer of the previous thread the loader set up, 0 for the first
  *     dtv[-4]  thread pointer of the next one, 0 for the last
  *     dtv[-3]  start of the thread's TLS allocation (static blocks and TCB), for freeing it
@@ -48,7 +49,7 @@ struct tls_index {
 };
 
 /** @brief DTV words before `dtv[0]`. */
-inline constexpr std::size_t dtv_header_words = 5;
+inline constexpr std::size_t dtv_header_words = 6;
 
 /**
  * @brief The active loader's entry points. Each takes the loader as its first argument; thread pointers and
@@ -68,8 +69,9 @@ struct RELOCO_COPYABLE loader_hooks {
   void (*fork_prepare)(void *loader) noexcept = nullptr;
   void (*fork_parent)(void *loader) noexcept = nullptr;
   void (*fork_child)(void *loader) noexcept = nullptr;
-  /// `rtld_abi.h` `open` (`mode` is `MICROLINKER_OPEN_*`): the handle, or 0 with the reason in `error`.
-  unsigned long (*open)(void *loader, long lmid, reloco::string_view name, unsigned mode,
+  /// `rtld_abi.h` `open` / `open_from` (`mode` is `MICROLINKER_OPEN_*`; `caller` an address in the calling
+  /// object, 0 if unknown): the handle, or 0 with the reason in `error`.
+  unsigned long (*open)(void *loader, long lmid, reloco::string_view name, unsigned mode, unsigned long caller,
                         reloco::span<char> error) noexcept = nullptr;
   /// `rtld_abi.h` `close`: 0, or -1 with the reason in `error`.
   int (*close)(void *loader, unsigned long handle, reloco::span<char> error) noexcept = nullptr;
@@ -92,6 +94,11 @@ struct RELOCO_COPYABLE loader_hooks {
                      void *data) noexcept = nullptr;
   /// `rtld_abi.h` `origin`: writes the directory to `out` (truncated, NUL-terminated); its length, -1 if no handle.
   long (*origin)(void *loader, unsigned long handle, reloco::span<char> out) noexcept = nullptr;
+  /// `dlerror` for the `ld.so`'s own `dl*` exports (dlfcn.cpp): records `message` as the calling thread's
+  /// pending error (truncated to `MICROLINKER_RTLD_ERROR_SIZE - 1` bytes).
+  void (*set_thread_error)(void *loader, reloco::string_view message) noexcept = nullptr;
+  /// Takes the calling thread's pending error: the message (valid until the thread's next error), or nullptr.
+  const char *(*take_thread_error)(void *loader) noexcept = nullptr;
   /// `rtld_abi.h` `search_path`: `visit(directory, source, data)` per directory; -1 if `handle` is not one.
   int (*search_path)(void *loader, unsigned long handle,
                      int (*visit)(reloco::string_view directory, unsigned source, void *data) noexcept,

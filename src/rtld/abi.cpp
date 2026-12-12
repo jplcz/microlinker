@@ -107,7 +107,21 @@ void *open_object(long lmid, const char *name, unsigned mode, char *error, std::
   }
   // NULL is the program itself, as "" is.
   const reloco::string_view wanted = name == nullptr ? reloco::string_view() : reloco::string_view(name);
-  return std::bit_cast<void *>(loader->hooks->open(loader->loader, lmid, wanted, mode, out));
+  return std::bit_cast<void *>(loader->hooks->open(loader->loader, lmid, wanted, mode, 0UL, out));
+}
+
+void *open_from(long lmid, const char *name, unsigned mode, const void *caller, char *error,
+                std::size_t error_size) noexcept {
+  const reloco::span<char> out = error_buffer(error, error_size);
+  report(out, "");
+  const active_loader *const loader = active();
+  if (loader == nullptr) {
+    report(out, no_loader);
+    return nullptr;
+  }
+  const reloco::string_view wanted = name == nullptr ? reloco::string_view() : reloco::string_view(name);
+  return std::bit_cast<void *>(
+      loader->hooks->open(loader->loader, lmid, wanted, mode, std::bit_cast<unsigned long>(caller), out));
 }
 
 int close_object(void *handle, char *error, std::size_t error_size) noexcept {
@@ -298,6 +312,7 @@ constexpr microlinker_rtld_ops interface_table{
     .handle_phdr = &handle_phdr,
     .origin = &object_origin,
     .search_path = &search_path,
+    .open_from = &open_from,
 };
 
 } // namespace

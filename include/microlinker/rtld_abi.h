@@ -12,7 +12,9 @@
  * Everything else it needs from the loader goes through that table, or through the names the psABI requires the
  * loader to export (`__tls_get_addr`). libc implements `dlopen`, `dlsym`, `dlvsym`, `dlclose`, `dlerror`,
  * `dladdr` and `dl_iterate_phdr` itself on top of the table's dynamic-loading members, as glibc 2.34 and later do:
- * it owns `dlerror`'s per-thread state and its own `RTLD_*` values. Nothing goes the other way except
+ * it owns `dlerror`'s per-thread state and its own `RTLD_*` values. (microlinker-ld.so also exports the `dl*`
+ * functions itself, symbol version `MICROLINKER_1.1`, for programs and libcs that bind to those instead: built on
+ * this table, with glibc's `<dlfcn.h>` values.) Nothing goes the other way except
  * `rtld_fini`, which the loader passes to the program's entry point in the ABI register, for libc's `exit` to
  * call.
  *
@@ -76,6 +78,9 @@ extern "C" {
  *  `handle_namespace` returned. */
 #define MICROLINKER_NAMESPACE_BASE 0L
 #define MICROLINKER_NAMESPACE_NEW (-1L)
+/** `open_from` only: the namespace of the object holding `caller` (glibc's `__LM_ID_CALLER`, what `dlopen`
+ *  uses); the base namespace when no loaded object holds it. */
+#define MICROLINKER_NAMESPACE_CALLER (-2L)
 
 /** `symbol` pseudo-handles: the global scope (`RTLD_DEFAULT`), and the next definition after the caller
  *  (`RTLD_NEXT`). */
@@ -239,6 +244,19 @@ struct microlinker_rtld_ops {
    * `callback`, or -1 if `handle` is not a handle. The callback runs with the loader lock held.
    */
   int (*search_path)(void *handle, int (*callback)(const char *directory, unsigned source, void *data), void *data);
+
+  /* --- Opening on behalf of a caller --------------------------------------------------------------------- */
+
+  /**
+   * `open` as glibc's `dlopen` and `dlmopen` behave: `caller` is an address in the object calling them (their
+   * return address). A `name` without a `/` is searched as one of that object's dependencies would be: its
+   * `DT_RPATH` if it has no `DT_RUNPATH`, `LD_LIBRARY_PATH`, its `DT_RUNPATH`, then the system directories
+   * (`open` searches only the last two). `lmid` may also be `MICROLINKER_NAMESPACE_CALLER`, which `dlopen` passes:
+   * the caller's namespace. A NULL `caller`, or one in no loaded object, makes this `open`, with
+   * `MICROLINKER_NAMESPACE_CALLER` as the base namespace.
+   */
+  void *(*open_from)(long lmid, const char *name, unsigned mode, const void *caller, char *error,
+                     size_t error_size);
 };
 
 /**

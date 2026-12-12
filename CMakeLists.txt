@@ -160,6 +160,7 @@ if(JPLCZ_MICROLINKER_OS STREQUAL "linux")
     add_library(jplcz_microlinker_ldso SHARED
         src/os/linux/ldso/start.cpp
         src/os/linux/ldso/self_relocate.cpp
+        src/rtld/dlfcn.cpp # the dl* exports: in the ld.so only, never in the core library
         src/os/linux/linux_backend.cpp
         ${_jplcz_microlinker_core_sources}
     )

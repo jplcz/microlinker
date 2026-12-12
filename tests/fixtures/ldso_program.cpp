@@ -19,6 +19,15 @@ const char *ldso_order();
 int ldso_dep_value();
 int ldso_dep_bump();
 
+// The ld.so's own dl* exports (MICROLINKER_1.1), with glibc's <dlfcn.h> values.
+void *dlopen(const char *file, int mode);
+void *dlsym(void *handle, const char *name);
+int dlclose(void *handle);
+char *dlerror();
+int dladdr(const void *address, microlinker_symbol_info *info);
+int dlinfo(void *handle, int request, void *arg);
+int dl_iterate_phdr(int (*callback)(microlinker_phdr_info *info, std::size_t size, void *data), void *data);
+
 // Linker-defined: this program's ELF header (its run-time address).
 extern const unsigned char __ehdr_start[] __attribute__((visibility("hidden")));
 void _start();
@@ -72,6 +81,19 @@ namespace {
   __asm__ volatile("ecall" ::"r"(a0), "r"(a7) : "memory");
 #endif
   __builtin_unreachable();
+}
+
+bool contains(const char *text, const char *part) {
+  for (; *text != '\0'; ++text) {
+    std::size_t index = 0;
+    while (part[index] != '\0' && text[index] == part[index]) {
+      ++index;
+    }
+    if (part[index] == '\0') {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool same(const char *text, const char *expected) {
@@ -218,14 +240,52 @@ extern "C" [[noreturn]] void ldso_program_main(unsigned long *sp, void (*rtld_fi
       ops->close(loader, error, sizeof error) != 0) {
     exit_with(11);
   }
-  // 12: rtld_fini runs the finalizers, latest initialized first (the program's, then the dependency's), once.
-  if (rtld_fini == nullptr) {
+  // 12: the ld.so's dl* exports. A bare name is found through the caller's DT_RUNPATH ($ORIGIN), which the
+  // loader's own paths do not include; dlsym on that handle finds its own definition; dlerror reports a failure
+  // once.
+  constexpr int rtld_now = 2;
+  constexpr int rtld_di_lmid = 1;
+  if (dlerror() != nullptr) {
     exit_with(12);
+  }
+  void *const preload = dlopen("libmicrolinker_ldso_preload.so", rtld_now);
+  long lmid = -1;
+  if (preload == nullptr || dlinfo(preload, rtld_di_lmid, &lmid) != 0 || lmid != 0) {
+    exit_with(12);
+  }
+  auto *const preloads_value = reinterpret_cast<int (*)()>(dlsym(preload, "ldso_dep_value"));
+  if (preloads_value == nullptr || preloads_value() != 99 ||
+      dlsym(nullptr, "ldso_dep_bump") != reinterpret_cast<void *>(&ldso_dep_bump) || dlclose(preload) != 0) {
+    exit_with(12);
+  }
+  const char *message = nullptr;
+  if (dlopen("libmicrolinker_no_such_library.so", rtld_now) != nullptr || (message = dlerror()) == nullptr ||
+      !contains(message, "libmicrolinker_no_such_library.so") || dlerror() != nullptr) {
+    exit_with(12);
+  }
+  if (dlopen("libmicrolinker_ldso_preload.so", 0) != nullptr || dlerror() == nullptr) { // no RTLD_NOW or RTLD_LAZY
+    exit_with(12);
+  }
+  int objects = 0;
+  if (dladdr(reinterpret_cast<const void *>(&microlinker_rtld_interface), &info) != 1 ||
+      !ends_with(info.file, "microlinker-ld.so") ||
+      dl_iterate_phdr(
+          [](microlinker_phdr_info *, std::size_t, void *data) -> int {
+            ++*static_cast<int *>(data);
+            return 0;
+          },
+          &objects) != 0 ||
+      objects < 3) {
+    exit_with(12);
+  }
+  // 13: rtld_fini runs the finalizers, latest initialized first (the program's, then the dependency's), once.
+  if (rtld_fini == nullptr) {
+    exit_with(13);
   }
   rtld_fini();
   rtld_fini();
   if (!same(ldso_order(), "pdiPD")) {
-    exit_with(12);
+    exit_with(13);
   }
   exit_with(0);
 }

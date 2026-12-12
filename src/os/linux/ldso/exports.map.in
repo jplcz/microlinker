@@ -7,8 +7,10 @@
  * fills in the architecture's extra names (i386: ___tls_get_addr).
  *
  * Versioned: programs and libc linked against the loader record MICROLINKER_1.0, and the loader checks it like
- * any other version requirement. Version 1.0 is frozen: a new export goes into a new node (MICROLINKER_1.1, which
- * inherits MICROLINKER_1.0); nothing is removed or changed in an existing one. */
+ * any other version requirement. Each node is frozen once released: a new export goes into a new node, which
+ * inherits the previous one; nothing is removed or changed in an existing one.
+ *   MICROLINKER_1.0  the libc interface, the TLS entry points, the debugger rendezvous
+ *   MICROLINKER_1.1  the dl* functions themselves (src/rtld/dlfcn.cpp), with glibc's <dlfcn.h> values */
 MICROLINKER_1.0 {
   global:
     microlinker_rtld_interface;
@@ -19,3 +21,16 @@ MICROLINKER_1.0 {
   local:
     *;
 };
+
+MICROLINKER_1.1 {
+  global:
+    dlopen;
+    dlmopen;
+    dlclose;
+    dlsym;
+    dlvsym;
+    dlerror;
+    dladdr;
+    dlinfo;
+    dl_iterate_phdr;
+} MICROLINKER_1.0;
