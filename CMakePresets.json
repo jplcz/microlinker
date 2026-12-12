@@ -1,0 +1,45 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "gcc",
+      "displayName": "GCC, debug",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_CXX_COMPILER": "g++", "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "clang",
+      "displayName": "Clang 24, debug",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_CXX_COMPILER": "clang++-24", "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "tidy",
+      "displayName": "Clang 24 + reloco-tidy (strict); set RELOCO_TIDY_PLUGIN in the environment",
+      "inherits": "clang",
+      "cacheVariables": {
+        "JPLCZ_MICROLINKER_BUILD_TIDY": "ON",
+        "RELOCO_TIDY_PLUGIN": "$env{RELOCO_TIDY_PLUGIN}"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "gcc", "configurePreset": "gcc" },
+    { "name": "clang", "configurePreset": "clang" },
+    { "name": "tidy", "configurePreset": "tidy", "targets": ["all", "jplcz_microlinker_tidy"] }
+  ],
+  "testPresets": [
+    { "name": "gcc", "configurePreset": "gcc", "output": { "outputOnFailure": true } },
+    { "name": "clang", "configurePreset": "clang", "output": { "outputOnFailure": true } }
+  ]
+}

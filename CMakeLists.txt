@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+cmake_minimum_required(VERSION 3.25)
+project(jplcz_microlinker VERSION 0.1.0 LANGUAGES CXX)
+
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(JPLCZ_MICROLINKER_IS_TOP_LEVEL ON)
+else()
+    set(JPLCZ_MICROLINKER_IS_TOP_LEVEL OFF)
+endif()
+
+# The loader relies on GNU attributes, `__builtin_*`, statement expressions (RELOCO_TRY) and the GNU/LLVM
+# assembler syntax of the per-architecture entry stubs. Nothing else can build it, so this is a hard error
+# (unlike an unsupported optional warning flag, which only ever warns; see reloco CODING_STANDARDS 2.8).
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    message(FATAL_ERROR
+        "jplcz_microlinker: only GCC and Clang are supported (got '${CMAKE_CXX_COMPILER_ID}')")
+endif()
+
+set(JPLCZ_MICROLINKER_DEVELOPMENT_DEFAULT ${JPLCZ_MICROLINKER_IS_TOP_LEVEL})
+
+option(JPLCZ_MICROLINKER_ENABLE_STRICT_WARNINGS
+    "Enable comprehensive GCC and Clang warnings" ${JPLCZ_MICROLINKER_DEVELOPMENT_DEFAULT})
+option(JPLCZ_MICROLINKER_ENABLE_UNSAFE_BUFFER_USAGE
+    "Enable Clang -Wunsafe-buffer-usage diagnostics" ${JPLCZ_MICROLINKER_DEVELOPMENT_DEFAULT})
+option(JPLCZ_MICROLINKER_ENABLE_WERROR
+    "Treat warnings as errors" ${JPLCZ_MICROLINKER_DEVELOPMENT_DEFAULT})
+option(JPLCZ_MICROLINKER_BUILD_TESTS
+    "Build the host test suite (GoogleTest)" ${JPLCZ_MICROLINKER_DEVELOPMENT_DEFAULT})
+option(JPLCZ_MICROLINKER_BUILD_TIDY
+    "Add the jplcz_microlinker_tidy target that runs reloco-tidy (strict profile) over the sources" OFF)
+option(JPLCZ_MICROLINKER_INSTALL
+    "Install headers, libraries and the CMake package" ${JPLCZ_MICROLINKER_IS_TOP_LEVEL})
+
+# The OS backend the loader is built against. "none" builds only the OS-independent core (ELF parsing,
+# architecture traits, the backend contract): a homebrew kernel links jplcz_microlinker and supplies its own
+# os_backend_traits<> specialization. "linux" also builds jplcz_microlinker_os_linux.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_jplcz_microlinker_default_os "linux")
+else()
+    set(_jplcz_microlinker_default_os "none")
+endif()
+set(JPLCZ_MICROLINKER_OS "${_jplcz_microlinker_default_os}" CACHE STRING
+    "Bundled OS backend to build: none or linux")
+set_property(CACHE JPLCZ_MICROLINKER_OS PROPERTY STRINGS none linux)
+if(NOT JPLCZ_MICROLINKER_OS MATCHES "^(none|linux)$")
+    message(FATAL_ERROR "jplcz_microlinker: unknown JPLCZ_MICROLINKER_OS '${JPLCZ_MICROLINKER_OS}'")
+endif()
+
+# Default RELRO policy (microlinker::loader_config::relro); a port can still change it per process.
+set(JPLCZ_MICROLINKER_DEFAULT_RELRO "protect" CACHE STRING
+    "Default handling of PT_GNU_RELRO: off, protect or share (share needs backend support, else protect)")
+set_property(CACHE JPLCZ_MICROLINKER_DEFAULT_RELRO PROPERTY STRINGS off protect share)
+if(NOT JPLCZ_MICROLINKER_DEFAULT_RELRO MATCHES "^(off|protect|share)$")
+    message(FATAL_ERROR "jplcz_microlinker: unknown JPLCZ_MICROLINKER_DEFAULT_RELRO '${JPLCZ_MICROLINKER_DEFAULT_RELRO}'")
+endif()
+
+include(GNUInstallDirs)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+include(MicrolinkerDependencies)
+include(MicrolinkerWarnings)
+
+# --- core library ---------------------------------------------------------------------------------------------
+#
+# OS-independent: no libc calls, no global constructors. Builds freestanding for a custom kernel/userland.
+add_library(jplcz_microlinker STATIC
+    src/elf/elf_file.cpp
+    src/rtld/debug.cpp
+    src/rtld/panic.cpp
+)
+add_library(jplcz_microlinker::microlinker ALIAS jplcz_microlinker)
+set_target_properties(jplcz_microlinker PROPERTIES
+    EXPORT_NAME microlinker
+    # The dynamic loader is itself a position-independent image that relocates itself before running C++ code.
+    POSITION_INDEPENDENT_CODE ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_features(jplcz_microlinker PUBLIC cxx_std_20)
+target_include_directories(jplcz_microlinker PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_link_libraries(jplcz_microlinker
+    PUBLIC jplcz_reloco::reloco jplcz_microfmt::microfmt jplcz_structo::structo
+    PRIVATE $<BUILD_INTERFACE:jplcz_microlinker_warnings>
+)
+# No exceptions or RTTI anywhere in the loader (reloco CODING_STANDARDS 7.1).
+target_compile_options(jplcz_microlinker PRIVATE -fno-exceptions -fno-rtti)
+# The loader cannot link libstdc++/libc (it is what loads them), so libstdc++'s debug-mode assertions, which call
+# into the library, are off in the core; reloco's checks (routed to microlinker_panic) cover the same ground.
+target_compile_definitions(jplcz_microlinker PRIVATE _GLIBCXX_NO_ASSERTIONS)
+
+# reloco and microfmt in freestanding mode: assertion failures go to microlinker_panic (and from there through the
+# installed OS backend) instead of the C library's stdio and abort(). These are PUBLIC and the port header is
+# force-included, because every translation unit that sees reloco's inline code must agree on them (ODR).
+target_compile_definitions(jplcz_microlinker PUBLIC RELOCO_KERNEL=1 MICROFMT_DISABLE_ASSERT_STDIO=1
+    MICROLINKER_DEFAULT_RELRO_MODE=${JPLCZ_MICROLINKER_DEFAULT_RELRO})
+target_compile_options(jplcz_microlinker PUBLIC
+    "$<BUILD_INTERFACE:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/microlinker/detail/reloco_port.hpp>"
+    "$<INSTALL_INTERFACE:SHELL:-include $<INSTALL_PREFIX>/${CMAKE_INSTALL_INCLUDEDIR}/microlinker/detail/reloco_port.hpp>"
+)
+
+# --- bundled OS backends --------------------------------------------------------------------------------------
+if(JPLCZ_MICROLINKER_OS STREQUAL "linux")
+    add_library(jplcz_microlinker_os_linux STATIC
+        src/os/linux/linux_backend.cpp
+    )
+    add_library(jplcz_microlinker::os_linux ALIAS jplcz_microlinker_os_linux)
+    set_target_properties(jplcz_microlinker_os_linux PROPERTIES
+        EXPORT_NAME os_linux
+        POSITION_INDEPENDENT_CODE ON
+        CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(jplcz_microlinker_os_linux
+        PUBLIC jplcz_microlinker
+        PRIVATE $<BUILD_INTERFACE:jplcz_microlinker_warnings>
+    )
+    target_compile_options(jplcz_microlinker_os_linux PRIVATE -fno-exceptions -fno-rtti)
+endif()
+
+# --- header check ---------------------------------------------------------------------------------------------
+#
+# Compiles every public header and instantiates the header-only templates under the project's warnings (and gives
+# reloco-tidy a translation unit that covers them). An object library: it is compiled, never linked.
+if(JPLCZ_MICROLINKER_BUILD_TESTS OR JPLCZ_MICROLINKER_BUILD_TIDY)
+    add_library(jplcz_microlinker_header_check OBJECT tools/header_check.cpp)
+    set_target_properties(jplcz_microlinker_header_check PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_libraries(jplcz_microlinker_header_check PRIVATE jplcz_microlinker jplcz_microlinker_warnings)
+    target_compile_options(jplcz_microlinker_header_check PRIVATE -fno-exceptions -fno-rtti)
+endif()
+
+# --- tests ----------------------------------------------------------------------------------------------------
+if(JPLCZ_MICROLINKER_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+# --- reloco-tidy ----------------------------------------------------------------------------------------------
+if(JPLCZ_MICROLINKER_BUILD_TIDY)
+    include(MicrolinkerTidy)
+endif()
+
+# --- install --------------------------------------------------------------------------------------------------
+if(JPLCZ_MICROLINKER_INSTALL)
+    include(MicrolinkerInstall)
+endif()

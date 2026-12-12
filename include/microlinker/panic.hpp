@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#pragma once
+
+/**
+ * @file panic.hpp
+ * @brief Fatal-error reporting through the OS backend.
+ *
+ * Every assertion failure in the loader, reloco and microfmt ends in `microlinker_panic`
+ * (`<microlinker/detail/reloco_port.hpp>`). Until a backend is installed it traps; after
+ * `install_panic_backend<Tag>(ctx)` it writes one line through `os_backend_traits<Tag>::debug_write` and calls
+ * `os_backend_traits<Tag>::terminate`. Install the backend as early as the loader has a context.
+ */
+
+#include <microlinker/config.hpp>
+#include <microlinker/detail/reloco_port.hpp>
+#include <microlinker/log.hpp>
+#include <microlinker/os/backend.hpp>
+
+#include <microfmt/microfmt.hpp>
+
+#include <reloco/lifetime.hpp>
+#include <reloco/string_view.hpp>
+#include <reloco/value_ref.hpp>
+
+namespace microlinker {
+
+/** @brief What `microlinker_panic` reports. */
+struct RELOCO_POINTER RELOCO_COPYABLE panic_report {
+  reloco::string_view expression{};
+  reloco::string_view file{};
+  int line = 0;
+  reloco::string_view message{};
+};
+
+namespace detail {
+
+// Type-erased panic hook: `context` is the installed backend context. It crosses into the C-string
+// RELOCO_KERNEL_PANIC boundary (src/rtld/panic.cpp) and is stored in atomics, so it is a plain function pointer
+// plus an untyped context pointer, the same shape as microfmt::sink.
+RELOCO_BEGIN_UNSAFE_CODE
+struct RELOCO_POINTER panic_hook {
+  using report_fn = void (*)(void *context, const panic_report &report) noexcept;
+
+  report_fn report = nullptr;
+  void *context = nullptr;
+};
+RELOCO_END_UNSAFE_CODE
+
+/// Replaces the hook `microlinker_panic` uses (src/rtld/panic.cpp).
+void set_panic_hook(panic_hook hook) noexcept;
+
+template <typename Tag> struct backend_panic {
+  using traits = os::os_backend_traits<Tag>;
+  using context_type = typename traits::context_type;
+
+  // The type-erasure boundary: the context was stored from a value_ref<context_type> by install_panic_backend,
+  // so the pointer is non-null, correctly typed and outlives the hook (its documented precondition).
+  RELOCO_BEGIN_UNSAFE_CODE
+  static void report(void *context, const panic_report &report) noexcept {
+    reloco::value_ref<context_type> ctx(*static_cast<context_type *>(context));
+    microfmt::buffer_sink<log::line_capacity> line;
+    const microfmt::sink out = line.as_sink();
+    microfmt::format_to(out, "microlinker: fatal: {} ({}:{})", report.expression, report.file, report.line);
+    if (!report.message.empty()) {
+      microfmt::format_to(out, ": {}", report.message);
+    }
+    out.write("\n");
+    traits::debug_write(ctx, line.view());
+    traits::terminate(ctx, 127);
+  }
+
+  static panic_hook hook(reloco::value_ref<context_type> ctx) noexcept { return panic_hook{&report, ctx.get()}; }
+  RELOCO_END_UNSAFE_CODE
+};
+
+} // namespace detail
+
+/**
+ * @brief Sends fatal errors through backend `Tag`.
+ *
+ * The context is kept by a process-wide hook, so it must have static storage duration (`RELOCO_LT(static)`).
+ */
+template <typename Tag>
+  requires os::os_backend<Tag>
+void install_panic_backend(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx
+                               RELOCO_LT(static)) noexcept {
+  detail::set_panic_hook(detail::backend_panic<Tag>::hook(ctx));
+}
+
+} // namespace microlinker

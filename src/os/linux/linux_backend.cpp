@@ -1,0 +1,363 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#include <microlinker/os/linux.hpp>
+
+#include <reloco/array.hpp>
+#include <reloco/convert.hpp>
+#include <reloco/error_errno.hpp>
+#include <reloco/int_ops.hpp>
+#include <reloco/lifetime.hpp>
+#include <reloco/string_view.hpp>
+
+#include <bit>
+#include <cerrno>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+
+#include <fcntl.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#if defined(__x86_64__)
+#include <asm/prctl.h>
+#elif defined(__arm__)
+#include <asm/unistd.h>
+#endif
+
+namespace microlinker::os {
+namespace {
+
+using traits = os_backend_traits<linux_backend_tag>;
+
+/// Longest path `try_open` accepts, excluding the terminating NUL.
+inline constexpr std::size_t max_path_length = PATH_MAX - 1;
+
+[[nodiscard]] reloco::error last_error() noexcept { return reloco::from_errno(errno); }
+
+[[nodiscard]] int to_prot(memory_protection protection) noexcept {
+  int prot = PROT_NONE;
+  if (protection.read) {
+    prot |= PROT_READ;
+  }
+  if (protection.write) {
+    prot |= PROT_WRITE;
+  }
+  if (protection.execute) {
+    prot |= PROT_EXEC;
+  }
+  return prot;
+}
+
+[[nodiscard]] bool is_power_of_two(std::size_t value) noexcept { return __builtin_popcountll(value) == 1; }
+
+/// Rounds `value` up to `alignment`, a power of two.
+RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::uintptr_t> try_align_up(std::uintptr_t value,
+                                                                          std::uintptr_t alignment) noexcept {
+  const std::uintptr_t mask = RELOCO_TRY(reloco::checked_sub(alignment, std::uintptr_t{1}));
+  const std::uintptr_t bumped = RELOCO_TRY(reloco::checked_add(value, mask));
+  return bumped & ~mask;
+}
+
+// The functions below are the boundary to the C system call wrappers, which take and return raw pointers
+// (CODING_STANDARDS 6.8 allows raw pointers at an extern "C" boundary). Each one converts between integer
+// addresses and pointers right at the call and does nothing else with the pointer.
+RELOCO_BEGIN_UNSAFE_CODE
+
+[[nodiscard]] reloco::result<std::uintptr_t> sys_mmap_anonymous(std::size_t size) noexcept {
+  void *const address = ::mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (address == MAP_FAILED) {
+    return reloco::unexpected(last_error());
+  }
+  return std::bit_cast<std::uintptr_t>(address);
+}
+
+void sys_munmap(std::uintptr_t base, std::size_t size) noexcept {
+  if (size != 0U) {
+    // munmap fails only for arguments the callers already validated; nothing useful can be done about it.
+    static_cast<void>(::munmap(std::bit_cast<void *>(base), size));
+  }
+}
+
+[[nodiscard]] reloco::result<void> sys_mprotect(address_range range, int prot) noexcept {
+  if (::mprotect(std::bit_cast<void *>(range.base), range.size, prot) != 0) {
+    return reloco::unexpected(last_error());
+  }
+  return {};
+}
+
+[[nodiscard]] reloco::result<void> sys_mmap_file(int fd, off_t offset, address_range range, int prot) noexcept {
+  void *const address =
+      ::mmap(std::bit_cast<void *>(range.base), range.size, prot, MAP_PRIVATE | MAP_FIXED, fd, offset);
+  if (address == MAP_FAILED) {
+    return reloco::unexpected(last_error());
+  }
+  return {};
+}
+
+[[nodiscard]] reloco::result<int> sys_open(const reloco::array<char, PATH_MAX> &path) noexcept {
+  for (;;) {
+    const int fd = ::open(path.data(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      return fd;
+    }
+    if (errno != EINTR) {
+      return reloco::unexpected(last_error());
+    }
+  }
+}
+
+[[nodiscard]] reloco::result<std::size_t> sys_pread(int fd, reloco::span<std::byte> out, off_t offset) noexcept {
+  for (;;) {
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const ssize_t count = ::pread(fd, out.unsafe_data(), out.size(), offset);
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    if (count >= 0) {
+      return reloco::try_from<std::size_t>(count);
+    }
+    if (errno != EINTR) {
+      return reloco::unexpected(last_error());
+    }
+  }
+}
+
+[[nodiscard]] reloco::result<std::uint64_t> sys_file_size(int fd) noexcept {
+  struct stat info {};
+  if (::fstat(fd, &info) != 0) {
+    return reloco::unexpected(last_error());
+  }
+  return reloco::try_from<std::uint64_t>(info.st_size);
+}
+
+[[nodiscard]] reloco::result<std::size_t> sys_write_stderr(reloco::string_view text) noexcept {
+  for (;;) {
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const ssize_t count = ::write(STDERR_FILENO, text.unsafe_data(), text.size());
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    if (count >= 0) {
+      return reloco::try_from<std::size_t>(count);
+    }
+    if (errno != EINTR) {
+      return reloco::unexpected(last_error());
+    }
+  }
+}
+
+[[nodiscard]] reloco::result<void> sys_set_thread_pointer(std::uintptr_t address) noexcept {
+#if defined(__x86_64__)
+  if (::syscall(SYS_arch_prctl, ARCH_SET_FS, address) != 0) {
+    return reloco::unexpected(last_error());
+  }
+  return {};
+#elif defined(__aarch64__)
+  __asm__ volatile("msr tpidr_el0, %0" : : "r"(address) : "memory");
+  return {};
+#elif defined(__riscv)
+  __asm__ volatile("mv tp, %0" : : "r"(address) : "memory");
+  return {};
+#elif defined(__arm__)
+  if (::syscall(__ARM_NR_set_tls, address) != 0) {
+    return reloco::unexpected(last_error());
+  }
+  return {};
+#else
+  // 32-bit x86 needs set_thread_area() and a %gs selector reload; not implemented yet.
+  static_cast<void>(address);
+  return reloco::unexpected(reloco::error::unsupported_operation);
+#endif
+}
+
+/// Longest `AT_EXECFN` the backend reads; a missing terminator cannot make it run away.
+constexpr std::size_t max_execfn_length = PATH_MAX;
+
+// AT_EXECFN points at a NUL-terminated string the kernel placed on the initial stack, alive for the whole
+// process; measured once here (bounded) and kept as a string view in the context.
+[[nodiscard]] reloco::string_view execfn_path() noexcept {
+  const unsigned long address = ::getauxval(AT_EXECFN);
+  if (address == 0U) {
+    return {};
+  }
+  const char *const text = std::bit_cast<const char *>(static_cast<std::uintptr_t>(address));
+  std::size_t length = 0;
+  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+  while (length < max_execfn_length && text[length] != '\0') {
+    ++length;
+  }
+  return reloco::string_view(reloco::span<const char>(text, length));
+  RELOCO_END_UNSAFE_BUFFER_USAGE
+}
+
+[[noreturn]] void sys_exit_group(int status) noexcept {
+  for (;;) {
+    static_cast<void>(::syscall(SYS_exit_group, status));
+  }
+}
+
+RELOCO_END_UNSAFE_CODE
+
+} // namespace
+
+reloco::result<traits::context_type> traits::try_create_context() noexcept {
+  const unsigned long page = ::getauxval(AT_PAGESZ);
+  if (page == 0U) {
+    return reloco::unexpected(reloco::error::not_found);
+  }
+  context_type context{};
+  context.page_size = RELOCO_TRY(reloco::try_from<std::size_t>(page));
+  if (!is_power_of_two(context.page_size)) {
+    return reloco::unexpected(reloco::error::invalid_state);
+  }
+
+  const std::uintptr_t phdr = ::getauxval(AT_PHDR);
+  if (phdr != 0U) {
+    context.preloaded[context.preloaded_count] = preloaded_image{
+        .role = image_role::main_executable,
+        .phdr = phdr,
+        .phnum = RELOCO_TRY(reloco::try_from<std::size_t>(::getauxval(AT_PHNUM))),
+        .entry = ::getauxval(AT_ENTRY),
+        .path = execfn_path(),
+    };
+    ++context.preloaded_count;
+  }
+  const std::uintptr_t loader_base = ::getauxval(AT_BASE);
+  if (loader_base != 0U) {
+    context.preloaded[context.preloaded_count] = preloaded_image{.role = image_role::loader, .header = loader_base};
+    ++context.preloaded_count;
+  }
+  const std::uintptr_t vdso = ::getauxval(AT_SYSINFO_EHDR);
+  if (vdso != 0U) {
+    // The vDSO is linked to run where the kernel maps it; it has no relocations to apply.
+    context.preloaded[context.preloaded_count] =
+        preloaded_image{.role = image_role::vdso, .header = vdso, .relocated = true, .path = "linux-vdso.so.1"};
+    ++context.preloaded_count;
+  }
+  return context;
+}
+
+std::size_t traits::preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept {
+  return ctx->preloaded_count;
+}
+
+reloco::result<preloaded_image> traits::try_preloaded_image(reloco::value_ref<const context_type> ctx,
+                                                            std::size_t index) noexcept {
+  if (index >= ctx->preloaded_count) {
+    return reloco::unexpected(reloco::error::out_of_bounds);
+  }
+  return ctx->preloaded[index];
+}
+
+std::size_t traits::page_size(reloco::value_ref<const context_type> ctx) noexcept { return ctx->page_size; }
+
+RELOCO_SAFE_MATH reloco::result<address_range> traits::try_reserve(reloco::value_ref<context_type> ctx,
+                                                                   std::size_t size, std::size_t alignment) noexcept {
+  const std::size_t page = ctx->page_size;
+  if (size == 0U || !is_power_of_two(alignment)) {
+    return reloco::unexpected(reloco::error::invalid_argument);
+  }
+  const std::size_t effective_alignment = alignment < page ? page : alignment;
+  const std::size_t length = RELOCO_TRY(try_align_up(size, page));
+  // Over-reserve by the alignment slack, then trim both ends so the kept range starts aligned.
+  const std::size_t slack = RELOCO_TRY(reloco::checked_sub(effective_alignment, page));
+  const std::size_t reserved = RELOCO_TRY(reloco::checked_add(length, slack));
+  const std::uintptr_t raw = RELOCO_TRY(sys_mmap_anonymous(reserved));
+
+  const std::uintptr_t base = RELOCO_TRY(try_align_up(raw, effective_alignment));
+  const std::size_t head = RELOCO_TRY(reloco::checked_sub(base, raw));
+  const std::size_t tail = RELOCO_TRY(reloco::checked_sub(slack, head));
+  sys_munmap(raw, head);
+  sys_munmap(RELOCO_TRY(reloco::checked_add(base, length)), tail);
+  return address_range{.base = base, .size = length};
+}
+
+reloco::result<void> traits::try_protect(reloco::value_ref<context_type> ctx, address_range range,
+                                         memory_protection protection) noexcept {
+  static_cast<void>(ctx); // The protection change needs no backend state.
+  return sys_mprotect(range, to_prot(protection));
+}
+
+void traits::release(reloco::value_ref<context_type> ctx, address_range range) noexcept {
+  static_cast<void>(ctx); // Unmapping needs no backend state.
+  sys_munmap(range.base, range.size);
+}
+
+reloco::result<traits::file_type> traits::try_open(reloco::value_ref<context_type> ctx,
+                                                   reloco::string_view path) noexcept {
+  static_cast<void>(ctx); // Opening a file needs no backend state.
+  if (path.empty() || path.size() > max_path_length) {
+    return reloco::unexpected(reloco::error::name_too_long);
+  }
+  reloco::array<char, PATH_MAX> terminated{};
+  for (std::size_t index = 0; index < path.size(); ++index) {
+    const char c = path[index];
+    if (c == '\0') {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    terminated[index] = c;
+  }
+  const int fd = RELOCO_TRY(sys_open(terminated));
+  return file_type{.fd = fd};
+}
+
+reloco::result<std::uint64_t> traits::try_file_size(reloco::value_ref<context_type> ctx, file_type file) noexcept {
+  static_cast<void>(ctx); // fstat needs no backend state.
+  return sys_file_size(file.fd);
+}
+
+reloco::result<std::size_t> traits::try_read(reloco::value_ref<context_type> ctx, file_type file,
+                                             std::uint64_t offset, reloco::span<std::byte> out) noexcept {
+  static_cast<void>(ctx); // pread needs no backend state.
+  const off_t file_offset = RELOCO_TRY(reloco::try_from<off_t>(offset));
+  return sys_pread(file.fd, out, file_offset);
+}
+
+void traits::close(reloco::value_ref<context_type> ctx, file_type file) noexcept {
+  static_cast<void>(ctx); // close needs no backend state.
+  // A read-only descriptor has no buffered data to lose, so a failed close needs no handling.
+  static_cast<void>(::close(file.fd));
+}
+
+reloco::result<void> traits::try_map_file(reloco::value_ref<context_type> ctx, file_type file, std::uint64_t offset,
+                                          address_range range, memory_protection protection) noexcept {
+  const std::size_t page = ctx->page_size;
+  const std::size_t mask = page - 1U;
+  if ((offset & mask) != 0U || (range.base & mask) != 0U) {
+    return reloco::unexpected(reloco::error::invalid_argument);
+  }
+  const off_t file_offset = RELOCO_TRY(reloco::try_from<off_t>(offset));
+  return sys_mmap_file(file.fd, file_offset, range, to_prot(protection));
+}
+
+reloco::result<void> traits::try_set_thread_pointer(reloco::value_ref<context_type> ctx,
+                                                    std::uintptr_t address) noexcept {
+  static_cast<void>(ctx); // Installing the thread pointer needs no backend state.
+  return sys_set_thread_pointer(address);
+}
+
+void traits::debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text) noexcept {
+  static_cast<void>(ctx); // Writing to standard error needs no backend state.
+  reloco::string_view rest = text;
+  while (!rest.empty()) {
+    const auto written = sys_write_stderr(rest);
+    if (!written.has_value() || *written == 0U) {
+      return; // Diagnostics are best effort: drop the rest rather than fail the caller.
+    }
+    auto tail = rest.try_substr(*written);
+    if (!tail.has_value()) {
+      return;
+    }
+    rest = *tail;
+  }
+}
+
+void traits::terminate(reloco::value_ref<context_type> ctx, int status) noexcept {
+  static_cast<void>(ctx); // exit_group needs no backend state.
+  sys_exit_group(status);
+}
+
+} // namespace microlinker::os

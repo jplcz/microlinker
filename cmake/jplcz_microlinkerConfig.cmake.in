@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(jplcz_reloco)
+find_dependency(jplcz_microfmt)
+find_dependency(jplcz_structo)
+
+include("${CMAKE_CURRENT_LIST_DIR}/jplcz_microlinkerTargets.cmake")
+check_required_components(jplcz_microlinker)

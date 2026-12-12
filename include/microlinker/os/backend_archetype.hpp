@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#pragma once
+
+/**
+ * @file backend_archetype.hpp
+ * @brief Declarations-only archetype of a complete OS backend (every required and optional operation).
+ *
+ * Copy it as the starting point for a new port: rename the tag, fill in `context_type` and `file_type`, define
+ * the operations, and delete the optional ones the OS does not need. Nothing here is defined, so the archetype
+ * can be checked against the concepts but never called.
+ */
+
+#include <microlinker/os/backend.hpp>
+
+#include <reloco/error.hpp>
+#include <reloco/span.hpp>
+#include <reloco/string_view.hpp>
+#include <reloco/value_ref.hpp>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace microlinker::os {
+
+/** @brief Names the archetype backend. */
+struct archetype_backend_tag {};
+
+template <> struct os_backend_traits<archetype_backend_tag> {
+  /// Backend state, owned by the caller and borrowed by the loader.
+  struct context_type {
+    std::size_t page_size = 0;
+  };
+
+  /// An open file; trivially copyable so that it can be passed by value.
+  struct file_type {
+    std::uint64_t id = 0;
+  };
+
+  /// A kernel image registration (only with image registration).
+  struct image_handle_type {
+    std::uint64_t id = 0;
+  };
+
+  // Required.
+  [[nodiscard]] static std::size_t page_size(reloco::value_ref<const context_type> ctx) noexcept;
+  [[nodiscard]] static reloco::result<address_range> try_reserve(reloco::value_ref<context_type> ctx,
+                                                                 std::size_t size, std::size_t alignment) noexcept;
+  [[nodiscard]] static reloco::result<void> try_protect(reloco::value_ref<context_type> ctx, address_range range,
+                                                        memory_protection protection) noexcept;
+  static void release(reloco::value_ref<context_type> ctx, address_range range) noexcept;
+  [[nodiscard]] static reloco::result<file_type> try_open(reloco::value_ref<context_type> ctx,
+                                                          reloco::string_view path RELOCO_COPIES) noexcept;
+  [[nodiscard]] static reloco::result<std::uint64_t> try_file_size(reloco::value_ref<context_type> ctx,
+                                                                   file_type file) noexcept;
+  [[nodiscard]] static reloco::result<std::size_t> try_read(reloco::value_ref<context_type> ctx, file_type file,
+                                                            std::uint64_t offset,
+                                                            reloco::span<std::byte> out RELOCO_COPIES) noexcept;
+  static void close(reloco::value_ref<context_type> ctx, file_type file) noexcept;
+  [[nodiscard]] static reloco::result<void> try_set_thread_pointer(reloco::value_ref<context_type> ctx,
+                                                                   std::uintptr_t address) noexcept;
+  static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text RELOCO_COPIES) noexcept;
+  [[noreturn]] static void terminate(reloco::value_ref<context_type> ctx, int status) noexcept;
+
+  // Optional.
+  [[nodiscard]] static reloco::result<void> try_map_file(reloco::value_ref<context_type> ctx, file_type file,
+                                                         std::uint64_t offset, address_range range,
+                                                         memory_protection protection) noexcept;
+  [[nodiscard]] static reloco::result<image_handle_type> try_register_image(reloco::value_ref<context_type> ctx,
+                                                                            const image_info &info) noexcept;
+  static void unregister_image(reloco::value_ref<context_type> ctx, image_handle_type handle) noexcept;
+  [[nodiscard]] static std::size_t preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept;
+  [[nodiscard]] static reloco::result<preloaded_image> try_preloaded_image(reloco::value_ref<const context_type> ctx,
+                                                                           std::size_t index) noexcept;
+  [[nodiscard]] static reloco::result<bool> try_attach_shared_relro(reloco::value_ref<context_type> ctx,
+                                                                    const relro_key &key,
+                                                                    address_range range) noexcept;
+  [[nodiscard]] static reloco::result<void> try_publish_shared_relro(reloco::value_ref<context_type> ctx,
+                                                                     const relro_key &key,
+                                                                     address_range range) noexcept;
+};
+
+static_assert(os_backend<archetype_backend_tag>);
+static_assert(can_map_file<archetype_backend_tag>);
+static_assert(can_register_images<archetype_backend_tag>);
+static_assert(can_query_preloaded_images<archetype_backend_tag>);
+static_assert(can_share_relro<archetype_backend_tag>);
+
+} // namespace microlinker::os
