@@ -153,6 +153,50 @@ if(TARGET jplcz_microlinker_os_linux)
         MICROLINKER_FIXTURE_TLS_LIB="$<TARGET_FILE:jplcz_microlinker_fixture_tls_lib>"
         MICROLINKER_FIXTURE_TLS_USER="$<TARGET_FILE:jplcz_microlinker_fixture_tls_user>"
         MICROLINKER_FIXTURE_TLS_DYN="$<TARGET_FILE:jplcz_microlinker_fixture_tls_dyn>")
+    # Object lifetime and scopes (test_lifetime.cpp): scope_a and scope_b both define scope_which; scope_user
+    # references it without needing either; next_top -> scope_a, scope_b; deep_user -> scope_b; nodelete and
+    # noopen carry DF_1_NODELETE and DF_1_NOOPEN.
+    foreach(name scope_a scope_b scope_user next_top deep_user nodelete noopen)
+        _microlinker_fixture(${name} ${name}.cpp .)
+    endforeach()
+    target_link_libraries(jplcz_microlinker_fixture_next_top PRIVATE
+        jplcz_microlinker_fixture_scope_a jplcz_microlinker_fixture_scope_b)
+    # It uses nothing from either: keep the DT_NEEDED entries the toolchain's default --as-needed would drop.
+    target_link_options(jplcz_microlinker_fixture_next_top PRIVATE "LINKER:--no-as-needed")
+    target_link_libraries(jplcz_microlinker_fixture_deep_user PRIVATE jplcz_microlinker_fixture_scope_b)
+    foreach(name next_top deep_user)
+        target_link_options(jplcz_microlinker_fixture_${name} PRIVATE
+            "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    endforeach()
+    target_link_options(jplcz_microlinker_fixture_nodelete PRIVATE "LINKER:-z,nodelete")
+    target_link_options(jplcz_microlinker_fixture_noopen PRIVATE "LINKER:-z,nodlopen")
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_SCOPE_A="$<TARGET_FILE:jplcz_microlinker_fixture_scope_a>"
+        MICROLINKER_FIXTURE_SCOPE_B="$<TARGET_FILE:jplcz_microlinker_fixture_scope_b>"
+        MICROLINKER_FIXTURE_SCOPE_USER="$<TARGET_FILE:jplcz_microlinker_fixture_scope_user>"
+        MICROLINKER_FIXTURE_NEXT_TOP="$<TARGET_FILE:jplcz_microlinker_fixture_next_top>"
+        MICROLINKER_FIXTURE_DEEP_USER="$<TARGET_FILE:jplcz_microlinker_fixture_deep_user>"
+        MICROLINKER_FIXTURE_NODELETE="$<TARGET_FILE:jplcz_microlinker_fixture_nodelete>"
+        MICROLINKER_FIXTURE_NOOPEN="$<TARGET_FILE:jplcz_microlinker_fixture_noopen>")
+    target_sources(jplcz_microlinker_tests PRIVATE test_lifetime.cpp test_namespaces.cpp)
+    set_source_files_properties(test_lifetime.cpp PROPERTIES COMPILE_OPTIONS
+        "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # walks program headers through their raw address
+
+    # Lazy binding (test_lazy.cpp): lazy_user -> lazy_lib, calls through its PLT, linked for lazy binding so the
+    # PLT GOT stays outside RELRO; it also references scope_which and the undefined lazy_nowhere.
+    foreach(name lazy_lib lazy_user)
+        _microlinker_fixture(${name} ${name}.cpp .)
+    endforeach()
+    target_link_libraries(jplcz_microlinker_fixture_lazy_user PRIVATE jplcz_microlinker_fixture_lazy_lib)
+    target_compile_options(jplcz_microlinker_fixture_lazy_user PRIVATE -fplt)
+    target_link_options(jplcz_microlinker_fixture_lazy_user PRIVATE
+        "LINKER:-z,lazy" "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_LAZY_USER="$<TARGET_FILE:jplcz_microlinker_fixture_lazy_user>")
+    target_sources(jplcz_microlinker_tests PRIVATE test_lazy.cpp)
+    set_source_files_properties(test_lazy.cpp PROPERTIES COMPILE_OPTIONS
+        "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage-in-libc-call>") # EXPECT_EXIT expands to fprintf
+
     # Remaining relocations: IFUNC symbols and IRELATIVE (ifunc_user -> ifunc_lib); COPY (copy_exe -> copy_lib),
     # where copy_exe is a position-independent executable that reaches copy_lib's data directly.
     _microlinker_fixture(ifunc_lib ifunc_lib.cpp .)
@@ -160,6 +204,9 @@ if(TARGET jplcz_microlinker_os_linux)
     target_link_libraries(jplcz_microlinker_fixture_ifunc_user PRIVATE jplcz_microlinker_fixture_ifunc_lib)
     target_link_options(jplcz_microlinker_fixture_ifunc_user PRIVATE
         "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
+    # textrel stores a pointer in .text: DT_TEXTREL.
+    _microlinker_fixture(textrel textrel.cpp .)
+    target_link_options(jplcz_microlinker_fixture_textrel PRIVATE "LINKER:-z,notext")
     _microlinker_fixture(copy_lib copy_lib.cpp .)
     add_executable(jplcz_microlinker_fixture_copy_exe fixtures/copy_exe.cpp)
     set_target_properties(jplcz_microlinker_fixture_copy_exe PROPERTIES
@@ -176,7 +223,8 @@ if(TARGET jplcz_microlinker_os_linux)
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
         MICROLINKER_FIXTURE_IFUNC_LIB="$<TARGET_FILE:jplcz_microlinker_fixture_ifunc_lib>"
         MICROLINKER_FIXTURE_IFUNC_USER="$<TARGET_FILE:jplcz_microlinker_fixture_ifunc_user>"
-        MICROLINKER_FIXTURE_COPY_EXE="$<TARGET_FILE:jplcz_microlinker_fixture_copy_exe>")
+        MICROLINKER_FIXTURE_COPY_EXE="$<TARGET_FILE:jplcz_microlinker_fixture_copy_exe>"
+        MICROLINKER_FIXTURE_TEXTREL="$<TARGET_FILE:jplcz_microlinker_fixture_textrel>")
     target_sources(jplcz_microlinker_tests PRIVATE test_relocations.cpp)
     set_source_files_properties(test_relocations.cpp PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # reads the copied data through its raw address

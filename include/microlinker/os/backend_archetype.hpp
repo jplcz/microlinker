@@ -83,6 +83,9 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   static void unregister_image(reloco::value_ref<context_type> ctx, image_handle_type handle) noexcept;
   [[nodiscard]] static std::size_t preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static cpu_features query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept;
+
+  // can_isolate_namespaces
+  static constexpr std::size_t namespace_limit = 16;
   [[nodiscard]] static reloco::result<preloaded_image> try_preloaded_image(reloco::value_ref<const context_type> ctx,
                                                                            std::size_t index) noexcept;
   [[nodiscard]] static reloco::result<bool> try_attach_shared_relro(reloco::value_ref<context_type> ctx,

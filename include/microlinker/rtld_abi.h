@@ -9,10 +9,12 @@
  * @brief DRAFT: the C ABI between microlinker and a C library (README design point 14).
  *
  * A libc ported to microlinker calls `microlinker_rtld_interface()` once at startup and keeps the returned table.
- * Everything else it needs from the loader goes through that table, or through the standard names the ABI
- * requires the loader to export (`__tls_get_addr`, `dlopen`, `dlsym`, `dlclose`, `dladdr`, `dlinfo`, `dlmopen`,
- * `dl_iterate_phdr`). Nothing goes the other way except `rtld_fini`, which the loader passes to the program's entry
- * point in the ABI register, for libc's `exit` to call.
+ * Everything else it needs from the loader goes through that table, or through the names the psABI requires the
+ * loader to export (`__tls_get_addr`). libc implements `dlopen`, `dlsym`, `dlvsym`, `dlclose`, `dlerror`,
+ * `dladdr` and `dl_iterate_phdr` itself on top of the table's dynamic-loading members, as glibc 2.34 and later do:
+ * it owns `dlerror`'s per-thread state and its own `RTLD_*` values. Nothing goes the other way except
+ * `rtld_fini`, which the loader passes to the program's entry point in the ABI register, for libc's `exit` to
+ * call.
  *
  * Versioning: `MICROLINKER_RTLD_ABI_VERSION` is the table layout this header describes. The loader returns a
  * table for any version it supports, or NULL. New members are only ever appended. A libc reads a member only when
@@ -23,8 +25,9 @@
  *
  * This header is plain C so that any libc can include it; it depends only on <stddef.h> and <stdint.h>.
  *
- * Status: draft. The layout may still change until the first release. The loader implements the thread and fork
- * members and `is_initial_namespace`; `getauxval` and `program_name` are not offered yet (`size` ends before them).
+ * Status: draft. The layout may still change until the first release. The loader implements the thread, fork and
+ * dynamic-loading members and `is_initial_namespace`; `getauxval` and `program_name` are not offered yet (`size`
+ * ends before them).
  */
 
 #ifndef MICROLINKER_RTLD_ABI_H
@@ -45,6 +48,49 @@ extern "C" {
 /** True when the loader's table `ops` is long enough to contain `member`. */
 #define MICROLINKER_RTLD_HAS(ops, member)                                                                              \
   ((ops) != NULL && (ops)->size >= offsetof(struct microlinker_rtld_ops, member) + sizeof((ops)->member))
+
+/** `open` mode bits; libc translates its `RTLD_*` flags. Without `MICROLINKER_OPEN_LAZY` binding is immediate
+ *  (`RTLD_NOW`). */
+#define MICROLINKER_OPEN_GLOBAL 0x1u   /* RTLD_GLOBAL */
+#define MICROLINKER_OPEN_NODELETE 0x2u /* RTLD_NODELETE */
+#define MICROLINKER_OPEN_NOLOAD 0x4u   /* RTLD_NOLOAD */
+#define MICROLINKER_OPEN_DEEPBIND 0x8u /* RTLD_DEEPBIND */
+#define MICROLINKER_OPEN_LAZY 0x10u    /* RTLD_LAZY */
+
+/** `open` namespaces: the program's (`LM_ID_BASE`) and a fresh one (`LM_ID_NEWLM`); others are what
+ *  `handle_namespace` returned. */
+#define MICROLINKER_NAMESPACE_BASE 0L
+#define MICROLINKER_NAMESPACE_NEW (-1L)
+
+/** `symbol` pseudo-handles: the global scope (`RTLD_DEFAULT`), and the next definition after the caller
+ *  (`RTLD_NEXT`). */
+#ifdef __cplusplus
+#define MICROLINKER_HANDLE_DEFAULT (static_cast<void *>(nullptr))
+#define MICROLINKER_HANDLE_NEXT (reinterpret_cast<void *>(~static_cast<uintptr_t>(0)))
+#else
+#define MICROLINKER_HANDLE_DEFAULT ((void *)0)
+#define MICROLINKER_HANDLE_NEXT ((void *)-1)
+#endif
+
+/** What `address` reports; the layout of `Dl_info`. The strings live as long as the object stays loaded. */
+struct microlinker_symbol_info {
+  const char *file;   /* path the object was opened from */
+  void *base;         /* lowest mapped address of the object */
+  const char *symbol; /* symbol whose extent holds the address, or NULL */
+  void *address;      /* that symbol's address, or NULL */
+};
+
+/** One object as `iterate_phdr` reports it; the layout of `struct dl_phdr_info`. */
+struct microlinker_phdr_info {
+  uintptr_t addr;          /* load bias */
+  const char *name;        /* path the object was opened from */
+  const void *phdr;        /* its program headers (ElfW(Phdr)), or NULL if they are not mapped */
+  uint16_t phnum;
+  unsigned long long adds; /* objects ever loaded */
+  unsigned long long subs; /* objects ever unloaded */
+  size_t tls_modid;        /* TLS module id, 0 if none */
+  void *tls_data;          /* the calling thread's TLS block of the module if allocated, else NULL */
+};
 
 /** Services the loader offers to the C library. */
 struct microlinker_rtld_ops {
@@ -86,6 +132,46 @@ struct microlinker_rtld_ops {
   void (*fork_parent)(void);
   /** Called in the child after the system call: the loader reinitializes its lock for the child's only thread. */
   void (*fork_child)(void);
+
+  /* --- Dynamic loading ----------------------------------------------------------------------------------- */
+
+  /*
+   * Members that can fail write the reason to `error` (NUL-terminated, truncated to `error_size` bytes, which may
+   * be 0), or an empty string when there is none to report (an `RTLD_NOLOAD` miss). Each takes the loader lock,
+   * so the message belongs to the call that failed even when threads race.
+   */
+
+  /**
+   * Opens `name` (a path, or a file name to search for) in namespace `lmid` with `mode` (`MICROLINKER_OPEN_*`) and
+   * returns its handle, the object's `struct link_map`, or NULL. `dlopen` passes `MICROLINKER_NAMESPACE_BASE`,
+   * `dlmopen` its `lmid`; `MICROLINKER_NAMESPACE_NEW` starts a namespace (not with `MICROLINKER_OPEN_GLOBAL`),
+   * which lasts until its last object is unloaded. Runs the initializers of objects it loads. Every successful
+   * call is matched by one `close`. A NULL `name` (the program itself) fails until the loader runs programs.
+   */
+  void *(*open)(long lmid, const char *name, unsigned mode, char *error, size_t error_size);
+
+  /** Drops one open of `handle`, unloading what nothing keeps loaded any more. Returns 0, or -1. */
+  int (*close)(void *handle, char *error, size_t error_size);
+
+  /**
+   * The address of `name` in the version `version` (NULL: the default version), or NULL. `handle` is one `open`
+   * returned (its search list), `MICROLINKER_HANDLE_DEFAULT` (the global scope of the caller's namespace) or
+   * `MICROLINKER_HANDLE_NEXT`; `caller` is an address in the object calling libc's `dlsym` (its return address).
+   */
+  void *(*symbol)(void *handle, const char *name, const char *version, const void *caller, char *error,
+                  size_t error_size);
+
+  /** Describes the object and symbol holding `address`. Returns 1, or 0 if no loaded object holds it. */
+  int (*address)(const void *address, struct microlinker_symbol_info *info);
+
+  /**
+   * Calls `callback(info, sizeof *info, data)` for each loaded object in load order until it returns non-zero, and
+   * returns that value (0 if it never does). The callback runs with the loader lock held.
+   */
+  int (*iterate_phdr)(int (*callback)(struct microlinker_phdr_info *info, size_t size, void *data), void *data);
+
+  /** The namespace of `handle` (`dlinfo(RTLD_DI_LMID)`), or -1 if it is not a handle. */
+  long (*handle_namespace)(void *handle);
 
   /* --- Process facts ------------------------------------------------------------------------------------- */
 

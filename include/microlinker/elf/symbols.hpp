@@ -93,6 +93,13 @@ struct RELOCO_POINTER version_request {
 };
 
 /**
+ * @brief Number of entries in the dynamic symbol table, from its hash table: `nchain` of `DT_HASH`, or the end of
+ *        the last `DT_GNU_HASH` chain. `error::unsupported_operation` if the image has no hash table.
+ */
+[[nodiscard]] reloco::result<unsigned long> try_symbol_count(const image_view &image RELOCO_COPIES,
+                                                             const dynamic_info &dynamic RELOCO_COPIES) noexcept;
+
+/**
  * @brief Finds the definition of `name` exported by the image, in the version `version` asks for.
  *
  * Only defined, non-local symbols match. `error::not_found` if there is none, `error::unsupported_operation` if

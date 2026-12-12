@@ -27,8 +27,11 @@
 
 #include <microlinker/arch/host.hpp>
 #include <microlinker/config.hpp>
+#include <microlinker/rtld/object_info.hpp>
 
 #include <reloco/lifetime.hpp>
+#include <reloco/span.hpp>
+#include <reloco/string_view.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -63,6 +66,25 @@ struct RELOCO_COPYABLE loader_hooks {
   void (*fork_prepare)(void *loader) noexcept = nullptr;
   void (*fork_parent)(void *loader) noexcept = nullptr;
   void (*fork_child)(void *loader) noexcept = nullptr;
+  /// `rtld_abi.h` `open` (`mode` is `MICROLINKER_OPEN_*`): the handle, or 0 with the reason in `error`.
+  unsigned long (*open)(void *loader, long lmid, reloco::string_view name, unsigned mode,
+                        reloco::span<char> error) noexcept = nullptr;
+  /// `rtld_abi.h` `close`: 0, or -1 with the reason in `error`.
+  int (*close)(void *loader, unsigned long handle, reloco::span<char> error) noexcept = nullptr;
+  /// `rtld_abi.h` `symbol`: the address, or 0 with the reason in `error`. `handle` 0 is the default scope, ~0 next.
+  unsigned long (*symbol)(void *loader, unsigned long handle, reloco::string_view name, reloco::string_view version,
+                          unsigned long caller, reloco::span<char> error) noexcept = nullptr;
+  /// `rtld_abi.h` `address`: whether a loaded object holds `address`, described in `info`.
+  bool (*address)(void *loader, unsigned long address, address_info &info) noexcept = nullptr;
+  /// `rtld_abi.h` `iterate_phdr`: `visit(info, data)` per object until it returns non-zero.
+  int (*iterate_phdr)(void *loader, int (*visit)(const phdr_info &info, void *data) noexcept, void *data) noexcept =
+      nullptr;
+  /// The namespace of the object holding `address`, -1 if none (`is_initial_namespace`).
+  long (*address_namespace)(void *loader, unsigned long address) noexcept = nullptr;
+  /// Lazy binding (`plt.hpp`): binds PLT slot `index` of the object `cookie` names and returns its target.
+  unsigned long (*plt_fixup)(void *loader, unsigned long cookie, unsigned long index) noexcept = nullptr;
+  /// `rtld_abi.h` `handle_namespace`: the namespace of handle `handle`, -1 if it is not one.
+  long (*handle_namespace)(void *loader, unsigned long handle) noexcept = nullptr;
 };
 
 /** @brief A loader's registration as the active loader: its hooks and itself, published as one pointer so a

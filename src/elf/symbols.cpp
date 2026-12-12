@@ -200,6 +200,38 @@ reloco::result<reloco::string_view> try_symbol_name(const image_view &image, con
   return image.try_string(dynamic.strtab.vaddr, dynamic.strtab.size, sym.name);
 }
 
+reloco::result<unsigned long> try_symbol_count(const image_view &image, const dynamic_info &dynamic) noexcept {
+  if (dynamic.gnu_hash != 0U) {
+    const unsigned long table = dynamic.gnu_hash;
+    const std::uint32_t nbuckets = RELOCO_TRY(try_u32(image, table, 0));
+    const std::uint32_t symoffset = RELOCO_TRY(try_u32(image, table, 1));
+    const std::uint32_t bloom_size = RELOCO_TRY(try_u32(image, table, 2));
+    const unsigned long bloom = RELOCO_TRY(try_element(table, 4, 4));
+    const unsigned long buckets = RELOCO_TRY(try_element(bloom, bloom_size, image.word_size()));
+    const unsigned long chains = RELOCO_TRY(try_element(buckets, nbuckets, 4));
+    std::uint32_t last = 0;
+    for (std::uint32_t bucket = 0; bucket < nbuckets; ++bucket) {
+      const std::uint32_t start = RELOCO_TRY(try_u32(image, buckets, bucket));
+      last = start > last ? start : last;
+    }
+    if (last < symoffset) {
+      return symoffset; // every bucket is empty: only the unhashed symbols
+    }
+    // The highest bucket's chain runs to the end of the table; as in lookup, the image bounds stop a bad chain.
+    for (;;) {
+      const std::uint32_t chain_hash = RELOCO_TRY(try_u32(image, chains, last - symoffset));
+      if ((chain_hash & 1U) != 0U) {
+        return static_cast<unsigned long>(last) + 1UL;
+      }
+      last = RELOCO_TRY(reloco::checked_add(last, std::uint32_t{1}));
+    }
+  }
+  if (dynamic.hash != 0U) {
+    return static_cast<unsigned long>(RELOCO_TRY(try_u32(image, dynamic.hash, 1)));
+  }
+  return reloco::unexpected(reloco::error::unsupported_operation);
+}
+
 reloco::result<symbol_match> try_find_symbol(const image_view &image, const dynamic_info &dynamic,
                                              reloco::string_view name, version_request version) noexcept {
   if (dynamic.gnu_hash != 0U) {

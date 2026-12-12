@@ -16,7 +16,9 @@
 
 #include <sys/auxv.h>
 
+#include <array>
 #include <bit>
+#include <cstdio>
 #include <memory>
 #include <string>
 
@@ -64,7 +66,8 @@ TEST_F(Relocations, IfuncReferencesBindToWhatTheResolverPicks) {
   load(MICROLINKER_FIXTURE_IFUNC_USER); // -> ifunc_lib
   const auto calls = function<int_function>("ifunc_resolver_calls");
   ASSERT_NE(calls, nullptr);
-  // Loading ran the resolver twice: for ifunc_lib's own IRELATIVE and for ifunc_user's reference.
+  // Loading ran the resolver twice: for ifunc_lib's own IRELATIVE and once for its exported IFUNC, whose result
+  // is kept (ifunc_user's reference uses it).
   EXPECT_EQ(calls(), 2);
   const auto local = function<int_function>("ifunc_call_local");
   const auto user = function<int_function>("ifunc_user_call");
@@ -72,11 +75,11 @@ TEST_F(Relocations, IfuncReferencesBindToWhatTheResolverPicks) {
   ASSERT_NE(user, nullptr);
   EXPECT_EQ(local(), 42); // through the IRELATIVE slot
   EXPECT_EQ(user(), 43);  // through another object's reference
-  // A lookup of an IFUNC symbol returns the implementation, as dlsym does: one more resolver call.
+  // A lookup of an IFUNC symbol returns the implementation, as dlsym does, from the same kept result.
   const auto value = function<int_function>("ifunc_value");
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value(), 42);
-  EXPECT_EQ(calls(), 3);
+  EXPECT_EQ(calls(), 2);
 }
 
 TEST_F(Relocations, IfuncResolversGetTheCpuFeatures) {
@@ -91,6 +94,40 @@ TEST_F(Relocations, IfuncResolversGetTheCpuFeatures) {
 #else
   GTEST_SKIP() << "x86 resolvers take no arguments";
 #endif
+}
+
+/// The access `/proc/self/maps` lists for the mapping holding `address` ("r-xp", ...), empty if none does.
+std::string access_of(unsigned long address) {
+  std::FILE *maps = std::fopen("/proc/self/maps", "r");
+  if (maps == nullptr) {
+    return {};
+  }
+  std::string found;
+  unsigned long low = 0;
+  unsigned long high = 0;
+  std::array<char, 5> access{};
+  int skipped = 0;
+  while (std::fscanf(maps, "%lx-%lx %4s", &low, &high, access.data()) == 3) {
+    if (address >= low && address < high) {
+      found = access.data();
+      break;
+    }
+    while ((skipped = std::fgetc(maps)) != EOF && skipped != '\n') {
+    }
+  }
+  std::fclose(maps);
+  return found;
+}
+
+TEST_F(Relocations, TextRelocationsWriteIntoTheTextAndLeaveItReadOnly) {
+  load(MICROLINKER_FIXTURE_TEXTREL);
+  EXPECT_EQ(function<int_function>("textrel_read")(), 1234);
+  using slot_function = const int *const *(*)();
+  const unsigned long slot = std::bit_cast<unsigned long>(function<slot_function>("textrel_slot_address")());
+  const std::string access = access_of(slot);
+  ASSERT_EQ(access.size(), 4U);
+  EXPECT_EQ(access[1], '-'); // written while relocating, read-only again
+  EXPECT_EQ(access[2], 'x');
 }
 
 TEST_F(Relocations, CopyRelocationsGiveTheExecutableTheDataAndShareIt) {

@@ -3,10 +3,15 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // The libc interface (rtld_abi.h): a constant table of plain C functions, each forwarding to the active loader
-// (tls.hpp). With no active loader they fail softly: allocate_tls returns NULL, the rest do nothing.
+// (tls.hpp). With no active loader they fail softly: allocate_tls, open and symbol return NULL (with a message),
+// close returns -1, address and iterate_phdr report nothing, the rest do nothing.
 
+#include <microlinker/rtld/object_info.hpp>
 #include <microlinker/rtld/tls.hpp>
 #include <microlinker/rtld_abi.h>
+
+#include <reloco/span.hpp>
+#include <reloco/string_view.hpp>
 
 #include <atomic>
 #include <bit>
@@ -72,9 +77,124 @@ void fork_child() noexcept {
   }
 }
 
+/// The caller's error buffer.
+reloco::span<char> error_buffer(char *error, std::size_t error_size) noexcept {
+  return error == nullptr ? reloco::span<char>() : reloco::span<char>(error, error_size);
+}
+
+/// Writes `text` to `out`, NUL-terminated and truncated.
+void report(reloco::span<char> out, reloco::string_view text) noexcept {
+  if (out.empty()) {
+    return;
+  }
+  const std::size_t length = text.size() < out.size() - 1U ? text.size() : out.size() - 1U;
+  for (std::size_t index = 0; index < length; ++index) {
+    out[index] = text[index];
+  }
+  out[length] = '\0';
+}
+
+constexpr reloco::string_view no_loader = "no active dynamic loader";
+
+void *open_object(long lmid, const char *name, unsigned mode, char *error, std::size_t error_size) noexcept {
+  const reloco::span<char> out = error_buffer(error, error_size);
+  report(out, "");
+  const active_loader *const loader = active();
+  if (loader == nullptr) {
+    report(out, no_loader);
+    return nullptr;
+  }
+  if (name == nullptr) {
+    report(out, "opening the program itself is not supported yet: the loader does not run programs");
+    return nullptr;
+  }
+  return std::bit_cast<void *>(loader->hooks->open(loader->loader, lmid, reloco::string_view(name), mode, out));
+}
+
+int close_object(void *handle, char *error, std::size_t error_size) noexcept {
+  const reloco::span<char> out = error_buffer(error, error_size);
+  report(out, "");
+  const active_loader *const loader = active();
+  if (loader == nullptr) {
+    report(out, no_loader);
+    return -1;
+  }
+  return loader->hooks->close(loader->loader, std::bit_cast<unsigned long>(handle), out);
+}
+
+void *find_symbol(void *handle, const char *name, const char *version, const void *caller, char *error,
+                  std::size_t error_size) noexcept {
+  const reloco::span<char> out = error_buffer(error, error_size);
+  report(out, "");
+  const active_loader *const loader = active();
+  if (loader == nullptr || name == nullptr) {
+    report(out, loader == nullptr ? no_loader : reloco::string_view("no symbol name"));
+    return nullptr;
+  }
+  const reloco::string_view wanted_version = version == nullptr ? reloco::string_view() : reloco::string_view(version);
+  return std::bit_cast<void *>(loader->hooks->symbol(loader->loader, std::bit_cast<unsigned long>(handle),
+                                                     reloco::string_view(name), wanted_version,
+                                                     std::bit_cast<unsigned long>(caller), out));
+}
+
+int describe_address(const void *address, microlinker_symbol_info *info) noexcept {
+  const active_loader *const loader = active();
+  microlinker::rtld::address_info found{};
+  if (loader == nullptr || info == nullptr ||
+      !loader->hooks->address(loader->loader, std::bit_cast<unsigned long>(address), found)) {
+    return 0;
+  }
+  // The views come from NUL-terminated strings (the object's path, its string table).
+  info->file = found.path.data();
+  info->base = std::bit_cast<void *>(found.base);
+  info->symbol = found.symbol.empty() ? nullptr : found.symbol.data();
+  info->address = std::bit_cast<void *>(found.symbol_address);
+  return 1;
+}
+
+using phdr_callback = int (*)(microlinker_phdr_info *, std::size_t, void *);
+
+struct visit_state {
+  phdr_callback callback;
+  void *data;
+};
+
+int visit_object(const microlinker::rtld::phdr_info &object, void *state) noexcept {
+  const auto *const visit = static_cast<const visit_state *>(state);
+  microlinker_phdr_info info{
+      .addr = object.load_bias,
+      .name = object.name.data(),
+      .phdr = std::bit_cast<const void *>(object.phdr),
+      .phnum = static_cast<std::uint16_t>(object.phnum), // e_phnum is 16 bits
+      .adds = object.adds,
+      .subs = object.subs,
+      .tls_modid = object.tls_module,
+      .tls_data = nullptr, // not reported yet
+  };
+  return visit->callback(&info, sizeof info, visit->data);
+}
+
+int iterate_phdr(phdr_callback callback, void *data) noexcept {
+  const active_loader *const loader = active();
+  if (loader == nullptr || callback == nullptr) {
+    return 0;
+  }
+  visit_state state{.callback = callback, .data = data};
+  return loader->hooks->iterate_phdr(loader->loader, &visit_object, &state);
+}
+
+long handle_namespace(void *handle) noexcept {
+  const active_loader *const loader = active();
+  return loader == nullptr ? -1L : loader->hooks->handle_namespace(loader->loader, std::bit_cast<unsigned long>(handle));
+}
+
 int is_initial_namespace(const void *address) noexcept {
-  static_cast<void>(address);
-  return 1; // a single namespace so far
+  const active_loader *const loader = active();
+  if (loader == nullptr) {
+    return 1;
+  }
+  // Code outside every loaded object (the program before it runs under the loader, a static libc) is initial.
+  return loader->hooks->address_namespace(loader->loader, std::bit_cast<unsigned long>(address)) <= 0L ? 1 : 0;
 }
 
 // getauxval and program_name need what the loader receives at startup, which it does not keep yet: `size` ends
@@ -88,6 +208,12 @@ constexpr microlinker_rtld_ops interface_table{
     .fork_prepare = &fork_prepare,
     .fork_parent = &fork_parent,
     .fork_child = &fork_child,
+    .open = &open_object,
+    .close = &close_object,
+    .symbol = &find_symbol,
+    .address = &describe_address,
+    .iterate_phdr = &iterate_phdr,
+    .handle_namespace = &handle_namespace,
     .is_initial_namespace = &is_initial_namespace,
     .getauxval = nullptr,
     .program_name = nullptr,

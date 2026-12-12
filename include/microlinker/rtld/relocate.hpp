@@ -18,8 +18,13 @@
  *
  * Handled: `NONE`, `RELATIVE` (B + A), the word relocation and `GLOB_DAT` (S + A), `JUMP_SLOT` (S), the TLS
  * relocations and descriptors, `COPY` (the definition's initial data, found skipping the image itself) and
- * `IRELATIVE` (the IFUNC resolver at B + A, called). All are bound immediately. `IRELATIVE` runs in a second
- * pass, after every other relocation of the image, so a resolver may use its own image's GOT. Symbols are resolved by the caller's `Resolver`, which owns the lookup scope:
+ * `IRELATIVE` (the IFUNC resolver at B + A, called). `IRELATIVE` runs in a second pass, after every other
+ * relocation of the image, so a resolver may use its own image's GOT.
+ *
+ * With `relocation_context::lazy_plt`, the `JUMP_SLOT`s of `DT_JMPREL` are only moved by the load bias, so they
+ * point into the image's PLT, and the PLT GOT header gets the trampoline and the cookie (`plt.hpp`); the first call
+ * through a slot binds it with `try_bind_lazy_slot`. Everything else is bound immediately. Symbols are resolved by
+ * the caller's `Resolver`, which owns the lookup scope:
  *
  * @code
  * auto resolve = [&](std::uint32_t index, const elf::symbol &sym, rtld::symbol_lookup lookup) noexcept
@@ -29,7 +34,8 @@
  * auto stats = rtld::try_relocate<arch::host_arch>(view, dynamic, image.load_bias, resolve);
  * @endcode
  *
- * Not yet: lazy binding and `DT_TEXTREL`, which fail with `error::unsupported_operation`.
+ * Targets must be writable through the view: for an image with text relocations (`DT_TEXTREL`), the caller opens
+ * its read-only segments first (`try_set_text_writable`).
  */
 
 #include <microlinker/arch/arch.hpp>
@@ -39,6 +45,7 @@
 #include <microlinker/elf/symbols.hpp>
 #include <microlinker/rtld/ifunc.hpp>
 #include <microlinker/rtld/memory.hpp>
+#include <microlinker/rtld/plt.hpp>
 
 #include <reloco/convert.hpp>
 #include <reloco/error.hpp>
@@ -77,6 +84,9 @@ struct RELOCO_COPYABLE relocation_context {
   unsigned long tlsdesc_static = 0;  ///< Address of the static TLS descriptor resolver, 0 if there is none.
   unsigned long tlsdesc_dynamic = 0; ///< Address of the dynamic TLS descriptor resolver, 0 if there is none.
   os::cpu_features cpu{};            ///< Passed to `IRELATIVE` resolvers.
+  bool lazy_plt = false;             ///< Leave `JUMP_SLOT`s for lazy binding (needs `plt_resolver` and a PLT GOT).
+  unsigned long plt_resolver = 0;    ///< The trampoline, stored in the PLT GOT header.
+  unsigned long plt_cookie = 0;      ///< What the trampoline passes back to identify the image.
 };
 
 /** @brief Which definitions a reference may bind to. */
@@ -107,6 +117,7 @@ struct RELOCO_COPYABLE relocation_stats {
   std::size_t symbolic = 0; ///< Relocations that needed a symbol.
   std::size_t copied = 0;   ///< `COPY` relocations.
   std::size_t ifunc = 0;    ///< `IRELATIVE` relocations (resolvers called).
+  std::size_t lazy = 0;     ///< `JUMP_SLOT`s left for lazy binding.
 };
 
 namespace detail {
@@ -280,10 +291,18 @@ template <arch::arch_id Arch, typename Resolver>
 /// The two passes over the relocation tables: `IRELATIVE` waits until everything else in the image is relocated.
 enum class relocation_pass : std::uint8_t { main, ifunc };
 
+/// A `JUMP_SLOT` left for lazy binding: its link-time PLT address, moved by the load bias (REL and RELA alike).
+[[nodiscard]] inline reloco::result<void> try_apply_lazy_slot(const elf::image_view &image, unsigned long load_bias,
+                                                              const relocation &r, relocation_stats &stats) noexcept {
+  const unsigned long stub = RELOCO_TRY(image.try_read_word(r.offset));
+  stats.lazy = RELOCO_TRY(reloco::checked_add(stats.lazy, std::size_t{1}));
+  return image.try_write_word(r.offset, stub + load_bias);
+}
+
 template <arch::arch_id Arch, typename Resolver>
 [[nodiscard]] reloco::result<void> try_apply_table(const elf::image_view &image, const elf::dynamic_info &dynamic,
                                                    unsigned long load_bias, const elf::table_range &table, bool rela,
-                                                   Resolver &resolve, const relocation_context &context,
+                                                   bool plt, Resolver &resolve, const relocation_context &context,
                                                    relocation_pass pass, relocation_stats &stats) noexcept {
   if (!table.present()) {
     return {};
@@ -299,6 +318,8 @@ template <arch::arch_id Arch, typename Resolver>
     }
     if (irelative) {
       RELOCO_RETURN_IF_ERROR(try_apply_irelative(image, load_bias, r, rela, context, stats));
+    } else if (plt && context.lazy_plt && r.type == arch::arch_traits<Arch>::relocations.jump_slot) {
+      RELOCO_RETURN_IF_ERROR(try_apply_lazy_slot(image, load_bias, r, stats));
     } else {
       RELOCO_RETURN_IF_ERROR(try_apply<Arch>(image, dynamic, load_bias, r, rela, resolve, context, stats));
     }
@@ -344,7 +365,7 @@ template <arch::arch_id Arch, typename Resolver>
 /**
  * @brief Applies every dynamic relocation of the image behind `image` (loaded with bias `load_bias`).
  * @return Counts of applied relocations, or the first error: the resolver's, `error::unsupported_operation`
- *         for a relocation type not handled yet (or `DT_TEXTREL`), `error::permission_denied` for a target
+ *         for a relocation type not handled yet, `error::permission_denied` for a target
  *         outside the writable segments, `error::out_of_bounds` for a table or target outside the image.
  */
 template <arch::arch_id Arch, typename Resolver>
@@ -357,20 +378,55 @@ template <arch::arch_id Arch, typename Resolver>
   if (image.file_class() != arch::arch_traits<Arch>::file_class) {
     return reloco::unexpected(reloco::error::unsupported_operation);
   }
-  if (dynamic.textrel) {
-    return reloco::unexpected(reloco::error::unsupported_operation);
-  }
   relocation_stats stats{};
   RELOCO_RETURN_IF_ERROR(detail::try_apply_relr(image, dynamic.relr, load_bias, stats));
+  if (context.lazy_plt && (dynamic.pltgot == 0U || context.plt_resolver == 0U)) {
+    return reloco::unexpected(reloco::error::invalid_argument); // nowhere to put the trampoline
+  }
   for (const detail::relocation_pass pass : {detail::relocation_pass::main, detail::relocation_pass::ifunc}) {
-    RELOCO_RETURN_IF_ERROR(
-        detail::try_apply_table<Arch>(image, dynamic, load_bias, dynamic.rel, false, resolve, context, pass, stats));
-    RELOCO_RETURN_IF_ERROR(
-        detail::try_apply_table<Arch>(image, dynamic, load_bias, dynamic.rela, true, resolve, context, pass, stats));
+    RELOCO_RETURN_IF_ERROR(detail::try_apply_table<Arch>(image, dynamic, load_bias, dynamic.rel, false, false, resolve,
+                                                         context, pass, stats));
+    RELOCO_RETURN_IF_ERROR(detail::try_apply_table<Arch>(image, dynamic, load_bias, dynamic.rela, true, false, resolve,
+                                                         context, pass, stats));
     RELOCO_RETURN_IF_ERROR(detail::try_apply_table<Arch>(image, dynamic, load_bias, dynamic.jmprel,
-                                                         dynamic.jmprel_is_rela, resolve, context, pass, stats));
+                                                         dynamic.jmprel_is_rela, true, resolve, context, pass, stats));
+  }
+  if (stats.lazy != 0U) {
+    constexpr plt_header_slots header = plt_header_of<Arch>;
+    const unsigned long word = image.word_size();
+    RELOCO_RETURN_IF_ERROR(image.try_write_word(dynamic.pltgot + header.resolver * word, context.plt_resolver));
+    RELOCO_RETURN_IF_ERROR(image.try_write_word(dynamic.pltgot + header.cookie * word, context.plt_cookie));
   }
   return stats;
+}
+
+/**
+ * @brief Binds `DT_JMPREL` entry `index`, a `JUMP_SLOT` that `try_relocate` left for lazy binding, as immediate
+ *        binding would have, and returns the slot's new value: the call's target.
+ * @return `error::out_of_bounds` for an index past the table, `error::invalid_argument` if the entry is not a
+ *         `JUMP_SLOT`, or the resolver's error.
+ */
+template <arch::arch_id Arch, typename Resolver>
+  requires symbol_resolver<Resolver>
+[[nodiscard]] reloco::result<unsigned long> try_bind_lazy_slot(const elf::image_view &image RELOCO_COPIES,
+                                                               const elf::dynamic_info &dynamic RELOCO_COPIES,
+                                                               unsigned long load_bias, unsigned long index,
+                                                               Resolver &resolve,
+                                                               relocation_context context RELOCO_COPIES) noexcept {
+  const bool rela = dynamic.jmprel_is_rela;
+  const unsigned long entry_size = static_cast<unsigned long>(image.word_size()) * (rela ? 3U : 2U);
+  if (index >= dynamic.jmprel.size / entry_size) {
+    return reloco::unexpected(reloco::error::out_of_bounds);
+  }
+  const unsigned long at = RELOCO_TRY(detail::try_record_address(dynamic.jmprel, index, entry_size));
+  const detail::relocation r = RELOCO_TRY(detail::try_read_relocation(image, at, rela));
+  if (r.type != arch::arch_traits<Arch>::relocations.jump_slot) {
+    return reloco::unexpected(reloco::error::invalid_argument);
+  }
+  context.lazy_plt = false;
+  relocation_stats stats{};
+  RELOCO_RETURN_IF_ERROR(detail::try_apply<Arch>(image, dynamic, load_bias, r, rela, resolve, context, stats));
+  return image.try_read_word(r.offset);
 }
 
 } // namespace microlinker::rtld

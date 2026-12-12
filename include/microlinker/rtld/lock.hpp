@@ -202,4 +202,95 @@ private:
   reloco::value_ref<loader_lock<Tag>> lock_;
 };
 
+/**
+ * @brief Lets readers that must not take the loader lock (lazy binding) walk the lookup structures, while writers,
+ *        which hold the loader lock, change them.
+ *
+ * A writer brackets each change of reader-visible state with `begin_write` / `end_write`: it waits until no reader
+ * is inside, and readers arriving meanwhile wait for it to finish. The windows are short and run no user code, so
+ * a reader never waits for anything that could wait for it in turn: an initializer that joins a thread which is
+ * binding a function lazily cannot deadlock, as it would with the loader lock. Writers nest (only the lock holder
+ * writes). A reader on the thread that holds the loader lock must not use the gate: it already excludes writers.
+ *
+ * Readers and the writer meet Dekker-style through sequentially consistent operations: a reader announces itself,
+ * then checks for a writer; the writer announces itself, then checks for readers.
+ */
+template <typename Tag>
+  requires os::os_backend<Tag>
+class RELOCO_POINTER lookup_gate {
+public:
+  using traits = os::os_backend_traits<Tag>;
+  using context_type = typename traits::context_type;
+
+  explicit lookup_gate(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND) noexcept : ctx_(ctx) {}
+  lookup_gate(const lookup_gate &) = delete;
+  lookup_gate(lookup_gate &&) = delete;
+  lookup_gate &operator=(const lookup_gate &) = delete;
+  lookup_gate &operator=(lookup_gate &&) = delete;
+  ~lookup_gate() = default;
+
+  void enter_read() noexcept {
+    for (;;) {
+      readers_.fetch_add(1, std::memory_order_seq_cst);
+      if (writing_.load(std::memory_order_seq_cst) == 0U) {
+        return;
+      }
+      leave(); // step back so the writer can proceed, then wait for it to finish
+      traits::wait(ctx_, writing_, 1U);
+    }
+  }
+
+  void exit_read() noexcept { leave(); }
+
+  /// Caller holds the loader lock.
+  void begin_write() noexcept {
+    if (depth_++ != 0U) {
+      return;
+    }
+    writing_.store(1U, std::memory_order_seq_cst);
+    for (std::uint32_t inside = readers_.load(std::memory_order_seq_cst); inside != 0U;
+         inside = readers_.load(std::memory_order_seq_cst)) {
+      traits::wait(ctx_, readers_, inside);
+    }
+  }
+
+  /// Caller holds the loader lock.
+  void end_write() noexcept {
+    RELOCO_ASSERT(depth_ != 0U, "lookup_gate: end_write without begin_write");
+    if (--depth_ != 0U) {
+      return;
+    }
+    writing_.store(0U, std::memory_order_seq_cst);
+    traits::wake_all(ctx_, writing_);
+  }
+
+private:
+  void leave() noexcept {
+    if (readers_.fetch_sub(1, std::memory_order_seq_cst) == 1U && writing_.load(std::memory_order_seq_cst) != 0U) {
+      traits::wake_all(ctx_, readers_); // the last reader out lets the writer in
+    }
+  }
+
+  reloco::value_ref<context_type> ctx_;
+  os::wait_word readers_{0};
+  os::wait_word writing_{0};
+  std::uint32_t depth_ = 0; ///< Nesting of the writer's windows; loader-lock holder only.
+};
+
+/** @brief A writer's window of a `lookup_gate` for a scope. Caller holds the loader lock. */
+template <typename Tag> class RELOCO_POINTER lookup_write_guard {
+public:
+  explicit lookup_write_guard(lookup_gate<Tag> &gate RELOCO_LIFETIMEBOUND) noexcept : gate_(gate) {
+    gate_->begin_write();
+  }
+  lookup_write_guard(const lookup_write_guard &) = delete;
+  lookup_write_guard(lookup_write_guard &&) = delete;
+  lookup_write_guard &operator=(const lookup_write_guard &) = delete;
+  lookup_write_guard &operator=(lookup_write_guard &&) = delete;
+  ~lookup_write_guard() { gate_->end_write(); }
+
+private:
+  reloco::value_ref<lookup_gate<Tag>> gate_;
+};
+
 } // namespace microlinker::rtld

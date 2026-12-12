@@ -259,6 +259,8 @@ bool dynamic_info::bind_now() const noexcept {
   return (flags & df_bind_now) != 0U || (flags_1 & df_1_now) != 0U;
 }
 
+bool dynamic_info::text_relocations() const noexcept { return textrel || (flags & df_textrel) != 0U; }
+
 reloco::result<reloco::string_view> dynamic_info::try_needed(const image_view &image, std::size_t index) const noexcept {
   if (index >= needed_count) {
     return reloco::unexpected(reloco::error::out_of_bounds);

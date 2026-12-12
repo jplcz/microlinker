@@ -51,6 +51,7 @@
  * | `preloaded_image_count(cctx) -> std::size_t` and `try_preloaded_image(cctx, index) -> result<preloaded_image>` | `can_query_preloaded_images` | Images the kernel mapped before the loader ran: the application, the loader itself, preloaded libraries, a vDSO |
  * | `try_attach_shared_relro(ctx, key, range) -> result<bool>` and `try_publish_shared_relro(ctx, key, range) -> result<void>` | `can_share_relro` | Reuse one relocated copy of an image's RELRO pages across processes |
  * | `query_cpu_features(cctx) -> cpu_features` | `can_query_cpu_features` | The CPU's capability bits (Linux `AT_HWCAP` / `AT_HWCAP2`), passed to IFUNC resolvers |
+ * | `static constexpr std::size_t namespace_limit` | `can_isolate_namespaces` | Link-map namespaces (`dlmopen`): how many may exist at once, the base one included. Without it, only the base namespace exists |
  *
  * A complete, declarations-only archetype is `microlinker::os::archetype_backend_tag`
  * (`<microlinker/os/backend_archetype.hpp>`); `<microlinker/os/linux.hpp>` is a working backend.
@@ -256,6 +257,24 @@ concept can_query_cpu_features =
     os_backend<Tag> && requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> cctx) {
       { os_backend_traits<Tag>::query_cpu_features(cctx) } noexcept -> std::same_as<cpu_features>;
     };
+
+/**
+ * @brief The process may hold several copies of one image, in separate link-map namespaces. A kernel that tracks
+ *        images by name (as Haiku's registration does) may not allow that; such a backend leaves it out.
+ */
+template <typename Tag>
+concept can_isolate_namespaces = os_backend<Tag> && requires {
+  { os_backend_traits<Tag>::namespace_limit } -> std::convertible_to<std::size_t>;
+} && (os_backend_traits<Tag>::namespace_limit >= 1U);
+
+/** @brief How many link-map namespaces the backend allows at once: its `namespace_limit`, else 1. */
+template <typename Tag> [[nodiscard]] constexpr std::size_t namespace_limit() noexcept {
+  if constexpr (can_isolate_namespaces<Tag>) {
+    return os_backend_traits<Tag>::namespace_limit;
+  } else {
+    return 1;
+  }
+}
 
 /** @brief The kernel maps images before the loader runs, and the loader can ask which. */
 template <typename Tag>

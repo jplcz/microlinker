@@ -59,7 +59,8 @@ struct mapped_image {
   unsigned long vaddr_base = 0; ///< Link-time address of `reservation.base`.
   unsigned long load_bias = 0;  ///< Run-time address = link-time address + load bias (modulo 2^N).
   unsigned long entry = 0;      ///< Link-time entry point (`e_entry`).
-  unsigned long phdr = 0;       ///< Link-time address of the program headers, 0 if they are not loaded.
+  /// Link-time address of the program headers: `PT_PHDR`, else where a `PT_LOAD` maps them; 0 if not loaded.
+  unsigned long phdr = 0;
   std::size_t phnum = 0;
   elf::table_range dynamic{};   ///< `PT_DYNAMIC`.
   elf::table_range relro{};     ///< `PT_GNU_RELRO`.
@@ -243,6 +244,15 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
     default:
       continue;
     }
+    if (image.phdr == 0U && header.phoff >= phdr.offset) {
+      // No PT_PHDR (usual in shared objects): the headers are in memory if a loaded segment's file bytes hold them.
+      const unsigned long table_bytes = static_cast<unsigned long>(elf.program_header_count()) * header.phentsize;
+      const unsigned long into = header.phoff - phdr.offset;
+      if (into <= phdr.filesz && table_bytes <= phdr.filesz - into) {
+        image.phdr = phdr.vaddr + into;
+        image.phnum = elf.program_header_count();
+      }
+    }
     if (phdr.memsz == 0U) {
       continue;
     }
@@ -300,7 +310,10 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
     }
 
     RELOCO_RETURN_IF_ERROR(image.segments.try_push_back(
-        elf::segment_access{.vaddr = phdr.vaddr, .size = phdr.memsz, .writable = protection.write}));
+        elf::segment_access{.vaddr = phdr.vaddr,
+                            .size = phdr.memsz,
+                            .writable = protection.write,
+                            .flags = static_cast<std::uint8_t>(phdr.flags & (elf::pf_r | elf::pf_w | elf::pf_x))}));
   }
 
   guard.commit();
@@ -358,14 +371,47 @@ template <typename Tag>
   const unsigned long window_start = start > segment.vaddr ? start : segment.vaddr;
   const unsigned long window_end = end < segment_end ? end : segment_end;
   image.segments[holder] =
-      elf::segment_access{.vaddr = window_start, .size = window_end - window_start, .writable = false};
+      elf::segment_access{
+          .vaddr = window_start, .size = window_end - window_start, .writable = false, .flags = segment.flags};
   if (window_start > segment.vaddr) {
-    static_cast<void>(image.segments.try_push_back(
-        elf::segment_access{.vaddr = segment.vaddr, .size = window_start - segment.vaddr, .writable = true}));
+    static_cast<void>(image.segments.try_push_back(elf::segment_access{
+        .vaddr = segment.vaddr, .size = window_start - segment.vaddr, .writable = true, .flags = segment.flags}));
   }
   if (window_end < segment_end) {
-    static_cast<void>(image.segments.try_push_back(
-        elf::segment_access{.vaddr = window_end, .size = segment_end - window_end, .writable = true}));
+    static_cast<void>(image.segments.try_push_back(elf::segment_access{
+        .vaddr = window_end, .size = segment_end - window_end, .writable = true, .flags = segment.flags}));
+  }
+  return {};
+}
+
+/**
+ * @brief Opens (`writable`) or closes the segments without `PF_W` of an image with text relocations
+ *        (`DT_TEXTREL`), around relocating it.
+ *
+ * Opening adds write access to each such segment's pages and keeps its other access, as FreeBSD's rtld does, so an
+ * IFUNC resolver in the image can still run while it is relocated; a backend that refuses writable and executable
+ * pages (W^X) fails it. Closing restores the access the segment's flags give. Call before `try_protect_relro`.
+ */
+template <typename Tag>
+  requires os::os_backend<Tag>
+[[nodiscard]] reloco::result<void>
+try_set_text_writable(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image,
+                      bool writable) noexcept {
+  using traits = os::os_backend_traits<Tag>;
+  const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
+  for (elf::segment_access &segment : image.segments) {
+    if ((segment.flags & elf::pf_w) != 0U || segment.writable == writable) {
+      continue;
+    }
+    const unsigned long start = detail::page_down(segment.vaddr, page);
+    const unsigned long end = RELOCO_TRY(detail::try_page_up(RELOCO_TRY(reloco::checked_add(segment.vaddr, segment.size)), page));
+    os::memory_protection protection = detail::protection_of(segment.flags);
+    protection.write = writable;
+    RELOCO_RETURN_IF_ERROR(traits::try_protect(
+        ctx,
+        os::address_range{.base = image.runtime(start), .size = RELOCO_TRY(reloco::try_from<std::size_t>(end - start))},
+        protection));
+    segment.writable = writable;
   }
   return {};
 }

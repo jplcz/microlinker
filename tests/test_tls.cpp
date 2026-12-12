@@ -308,6 +308,21 @@ TEST_F(Tls, ThreadExitReleasesDynamicBlocks) {
   EXPECT_EQ(run(tp, {"tls_dyn_get"}), std::vector<int>{11});
 }
 
+TEST_F(Tls, ClosingAModuleFreesItsIdAndThreadsDropItsBlocks) {
+  const std::uintptr_t tp = new_thread();
+  ASSERT_NE(tp, 0U);
+  auto first = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN);
+  ASSERT_TRUE(first.has_value()) << str(loader_->last_error());
+  const unsigned long module = loader_->object(*first).tls_module;
+  EXPECT_EQ(run(tp, {"tls_dyn_bump", "tls_dyn_bump"}), (std::vector<int>{12, 13}));
+  ASSERT_TRUE(loader_->try_close(*first).has_value());
+  auto second = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN);
+  ASSERT_TRUE(second.has_value()) << str(loader_->last_error());
+  EXPECT_EQ(loader_->object(*second).tls_module, module); // the freed id, reused
+  // The thread still held the closed module's block in that slot; it starts over from the initialization image.
+  EXPECT_EQ(run(tp, {"tls_dyn_get"}), std::vector<int>{11});
+}
+
 TEST_F(Tls, ForkHooksLeaveTheLoaderUsableInParentAndChild) {
   const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
   ASSERT_TRUE(loader_->try_activate().has_value());

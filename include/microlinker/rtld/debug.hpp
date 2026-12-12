@@ -68,8 +68,12 @@ struct RELOCO_POINTER r_debug_extended {
   r_debug_extended *r_next = nullptr;
 };
 
-/** @brief The rendezvous structure debuggers look up by name. */
+/** @brief The rendezvous structure debuggers look up by name: the base namespace's `r_debug`. */
 MICROLINKER_RTLD_ABI extern r_debug _r_debug; // NOLINT(reloco-mutable-global): ABI-mandated, debugger-visible.
+
+/** @brief The same storage as `_r_debug`, with the `r_next` chain of the other namespaces after it (glibc's name). */
+// NOLINTNEXTLINE(reloco-mutable-global): ABI-mandated, debugger-visible.
+MICROLINKER_RTLD_ABI extern r_debug_extended _r_debug_extended;
 
 /** @brief Called after every change of `_r_debug`; debuggers set a breakpoint on it. */
 MICROLINKER_RTLD_ABI void _dl_debug_state() noexcept;
@@ -82,20 +86,36 @@ namespace microlinker::rtld {
 /** @brief Initializes `_r_debug` for a loader whose own load bias is `loader_base`. */
 void debug_initialize(std::uintptr_t loader_base) noexcept;
 
-/** @brief Announces that the image list is about to change (`state` is `RT_ADD` or `RT_DELETE`). */
+/**
+ * @brief Announces that `list`'s image list is about to change (`state` is `RT_ADD` or `RT_DELETE`). `list` is
+ *        `_r_debug` or a namespace's `base` (`debug_link_namespace`); the one-argument form means `_r_debug`.
+ */
+void debug_begin(r_debug &list, r_debug_state state) noexcept;
 void debug_begin(r_debug_state state) noexcept;
 
-/** @brief Announces that the image list is consistent again. */
+/** @brief Announces that `list`'s image list is consistent again. */
+void debug_end(r_debug &list) noexcept;
 void debug_end() noexcept;
 
 /**
- * @brief Appends `map` to the end of `_r_debug`'s image list. Call between `debug_begin(RT_ADD)` and `debug_end()`.
+ * @brief Appends `map` to the end of `list`'s image list. Call between `debug_begin(RT_ADD)` and `debug_end()`.
  *
  * `map` must stay at the same address until `debug_remove` takes it out again: debuggers follow the raw pointers.
  */
+void debug_append(r_debug &list, link_map &map RELOCO_LT(static)) noexcept;
 void debug_append(link_map &map RELOCO_LT(static)) noexcept;
 
-/** @brief Unlinks `map` from `_r_debug`'s image list. Call between `debug_begin(RT_DELETE)` and `debug_end()`. */
+/** @brief Unlinks `map` from `list`'s image list. Call between `debug_begin(RT_DELETE)` and `debug_end()`. */
+void debug_remove(r_debug &list, link_map &map) noexcept;
 void debug_remove(link_map &map) noexcept;
+
+/**
+ * @brief Chains a new namespace's `ns` after the last one, starting it empty and consistent, and switches the
+ *        protocol to version 2 (glibc's `r_debug_extended`). `ns` must stay put until `debug_unlink_namespace`.
+ */
+void debug_link_namespace(r_debug_extended &ns RELOCO_LT(static)) noexcept;
+
+/** @brief Takes an empty namespace out of the chain again. */
+void debug_unlink_namespace(r_debug_extended &ns) noexcept;
 
 } // namespace microlinker::rtld

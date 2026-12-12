@@ -74,7 +74,7 @@ struct RELOCO_COPYABLE dynamic_info {
   bool has_soname = false;
   bool has_rpath = false;
   bool has_runpath = false;
-  bool textrel = false;
+  bool textrel = false; ///< `DT_TEXTREL` present (see `text_relocations`).
 
   /**
    * @brief Parses the `size` bytes of `PT_DYNAMIC` at `vaddr` in `image`.
@@ -86,6 +86,9 @@ struct RELOCO_COPYABLE dynamic_info {
 
   /** @brief All relocations must be applied before the image runs (`DT_BIND_NOW`, `DF_BIND_NOW`, `DF_1_NOW`). */
   [[nodiscard]] bool bind_now() const noexcept;
+
+  /** @brief `DT_TEXTREL` or `DF_TEXTREL`: relocations may write into segments without `PF_W`. */
+  [[nodiscard]] bool text_relocations() const noexcept;
 
   /** @brief Bytes of one symbol table entry for `file_class`. */
   [[nodiscard]] static std::size_t symbol_size(elf_class file_class) noexcept {

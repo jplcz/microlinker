@@ -133,6 +133,7 @@ inline constexpr unsigned long df_textrel = 0x4;
 inline constexpr unsigned long df_bind_now = 0x8;
 inline constexpr unsigned long df_static_tls = 0x10;
 inline constexpr unsigned long df_1_now = 0x1;
+inline constexpr unsigned long df_1_global = 0x2;
 inline constexpr unsigned long df_1_nodelete = 0x8;
 inline constexpr unsigned long df_1_noopen = 0x40;
 inline constexpr unsigned long df_1_pie = 0x08000000;

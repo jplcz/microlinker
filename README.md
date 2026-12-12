@@ -16,21 +16,9 @@ SPDX-License-Identifier: BSD-2-Clause
 It aims to implement the standard `ld.so` feature set: relocation processing, lazy binding, symbol lookup with
 versioning, TLS, init/fini ordering, link-map namespaces, and the `_r_debug` debugger interface.
 
-> **Status: early.** The pieces below are in place and tested on Linux with GCC and Clang on x86-64, and with
-> Clang under qemu-user on i686, aarch64, armv7 and riscv64:
->
-> - the ELF and dynamic-section parsers;
-> - GNU and SysV hash lookup, with GNU symbol versioning (`DT_VERSYM`/`DT_VERDEF`/`DT_VERNEED`);
-> - mapping a shared object through the backend;
-> - loading a `DT_NEEDED` tree through the search paths into one global scope, with interposition, weak
->   symbols, rollback on failure and `_r_debug` publication;
-> - `RELATIVE`/`RELR`/symbolic, `COPY` and `IRELATIVE` relocation and GNU IFUNC symbols, with immediate binding;
-> - RELRO protection, the `PT_GNU_STACK` policy, and initializers / finalizers in dependency order;
-> - thread-local storage: static and dynamic TLS blocks, `__tls_get_addr`, and TLS descriptors;
-> - the loader lock (threads, signals, fork), the backend-fed allocator, and the freestanding runtime;
-> - the debugger rendezvous, static TLS layout, logging and fatal-error handling.
->
-> Lazy binding, namespaces and the `dl*` API are not implemented yet; see [Roadmap](#roadmap).
+> **Status: early.** What works is listed under [Features](#features), tested on Linux with GCC and Clang on
+> x86-64, and with Clang under qemu-user on i686, aarch64, armv7 and riscv64. Starting as the program's `ld.so` is
+> not implemented yet; see [Roadmap](#roadmap).
 
 ## Design
 
@@ -132,8 +120,11 @@ measured hot paths. In practice:
 
 Images live in **namespaces**: independent symbol scopes, each with its own load order and its own copy of any
 library. A process can therefore run, for example, two libc instances side by side (the `dlmopen` model).
-Namespace support is an OS capability: a kernel that cannot provide it still gets a single default namespace.
-Debuggers see every namespace through the glibc-compatible `r_debug_extended` chain (`r_version` 2).
+Namespace support is an OS capability (`os::can_isolate_namespaces`: the backend's `namespace_limit`, 16 on
+Linux as in glibc): a kernel that cannot provide it, for example one that tracks images by name, still gets a
+single default namespace. Names, dependencies and the global scope are all per namespace; `dlmopen(LM_ID_NEWLM)`
+starts one, and it ends when its last object is unloaded. Debuggers see every namespace through the
+glibc-compatible `r_debug_extended` chain (`r_version` 2).
 
 ### 5. Images the kernel already mapped
 
@@ -243,8 +234,10 @@ registers:
   `long double` overloads;
 - `-mno-implicit-float` where available.
 
-The lazy-binding trampoline will then never have to save vector registers. On x86-64 those registers carry FP
-arguments, which is why glibc's `_dl_runtime_resolve` does an `xsave`. It also keeps the loader usable on
+The lazy-binding trampoline (`rtld/plt.hpp`) therefore saves only general registers. On x86-64 the vector
+registers carry FP arguments, which is why glibc's `_dl_runtime_resolve` does an `xsave`. The one piece of user code
+a binding could run, an IFUNC resolver, runs when its object is loaded instead: each exported IFUNC is resolved once
+and the result kept, so later references and lookups reuse it. It also keeps the loader usable on
 systems that leave the FPU off until a thread first uses it. The SIMD variants of the vendored string functions
 are not used for the same reason.
 
@@ -266,10 +259,17 @@ works before any threading library exists. FreeBSD's rtld, by contrast, has to b
   loader. `fork_parent()` releases it in the parent. `fork_child()` reinitializes it for the child's single
   thread, whose identity differs from the forking thread's.
 
-Code that must work from signal handlers does not take the lock at all. This covers lazy binding, symbol lookup,
-`dl_iterate_phdr` and first TLS access. Such readers walk lists that writers publish with release stores and never
-change in place, and unloading defers freeing until no reader can still see the old list. The loader heap is
-used only under the lock.
+Lazy binding does not take the lock. It reads the scopes through a `lookup_gate` (`rtld/lock.hpp`): readers
+register, and a writer, already holding the lock, brackets each change to what readers see with a short window
+that waits for registered readers to leave and holds new ones back. The windows run no user code and nothing that
+waits for a reader, so a first call on one thread cannot deadlock against an initializer that joins it, which
+taking the loader lock could. A first call made while the thread already holds the lock (from an initializer)
+skips the gate. A binding that must record a new dependency (`reldeps`) binds again under the lock, as glibc does.
+An unresolvable lazy reference prints glibc's `symbol lookup error` line and exits with status 127.
+
+Not yet: a signal handler that makes a first call while its own thread is inside a lazy binding, at the moment a
+writer is waiting, deadlocks. Symbol lookup, `dl_iterate_phdr` and first TLS access still take the lock. The
+loader heap is used only under the lock.
 
 ### 14. The libc contract
 
@@ -282,12 +282,15 @@ so a libc built against an older version of the table keeps working with a newer
 | libc → loader | `allocate_tls` / `free_tls` | Only the loader knows the static TLS layout, the TCB shape and the DTV; `pthread_create` cannot build a thread without it |
 | libc → loader | `thread_exit` | Free the exiting thread's dynamic TLS blocks |
 | libc → loader | `fork_prepare` / `fork_parent` / `fork_child` | Called around the `fork` system call (design point 13) |
-| libc → loader | `is_initial_libc` | With namespaces there can be several libc instances; only the initial one owns process-wide state (`brk`, `environ`, the main thread, `atexit` at exit) |
+| libc → loader | `open` / `close` / `symbol` / `address` / `iterate_phdr` / `handle_namespace` | Behind libc's `dlopen` / `dlmopen`, `dlclose`, `dlsym` / `dlvsym`, `dladdr`, `dl_iterate_phdr` and `dlinfo(RTLD_DI_LMID)` |
+| libc → loader | `is_initial_namespace` | With namespaces there can be several libc instances; only the initial one owns process-wide state (`brk`, `environ`, the main thread, `atexit` at exit) |
 | libc → loader | `auxv` lookup, `AT_RANDOM`, program name | Startup facts the loader already parsed |
 | loader → libc | `rtld_fini` in the ABI register at entry | libc's `exit` calls it to run finalizers in order |
 
-The standard names (`__tls_get_addr`, TLS descriptor resolvers, `dlopen`, `dlsym`, `dlclose`, `dladdr`, `dlinfo`,
-`dlmopen`, `dl_iterate_phdr`) are exported directly, as the ABI requires.
+The loader exports only what the psABI requires of it (`__tls_get_addr`; TLS descriptor resolvers are reached
+through relocations). The `dl*` functions belong to libc, as in glibc 2.34 and later: libc keeps `dlerror`'s
+per-thread message and its own `RTLD_*` values, and forwards to the table, which writes each failure's message
+into a buffer the caller passes. Handles are the objects' `struct link_map`s, as with glibc.
 
 The contract leaves several things out on purpose:
 
@@ -402,47 +405,111 @@ tools/header_check.cpp     header and template coverage for the compiler and rel
 cmake/                     dependencies, warnings, runtime, tidy and install helpers; toolchains/ for cross builds
 ```
 
+## Features
+
+### Loading and unloading
+
+- Mapping a shared object through the backend, refusing objects whose `PT_GNU_STACK` asks for an executable
+  stack (glibc 2.41's default).
+- Loading a `DT_NEEDED` tree breadth first through `DT_RPATH`, the library path, `DT_RUNPATH` and the system
+  path, with `$ORIGIN`; rollback of everything a failed open added.
+- Open counts and unloading. An object stays while it is open, `nodelete` (`DF_1_NODELETE`, `RTLD_NODELETE`), or
+  reachable through `DT_NEEDED` or a symbol binding outside its dependencies (glibc's `l_reldeps`), found by a
+  sweep that never allocates. Finalizers run before unloading, latest initialized first, and may open and close
+  objects. Freed object slots are reused. `DF_1_NOOPEN` refuses `dlopen`.
+- Initializers and finalizers: `DT_INIT` / `DT_INIT_ARRAY` with glibc's `(argc, argv, envp)`, dependencies first;
+  `DT_FINI_ARRAY` / `DT_FINI` in reverse initialization order.
+- RELRO `protect` mode, in memory and in the loader's own image views.
+
+### Relocations
+
+- `RELATIVE`, `RELR`, the word relocation, `GLOB_DAT` and `JUMP_SLOT`, and the TLS relocations.
+- `COPY`: the first definition after the executable, `min` of both sizes, as glibc. Tested on a PIE with a real
+  `COPY` relocation.
+- `IRELATIVE`, in a second pass after the object's other relocations. References to `STT_GNU_IFUNC` definitions,
+  and lookups of them, bind to what the resolver returns; each exported IFUNC is resolved once at load and the
+  result kept. Resolvers get glibc's arguments for each architecture, with `AT_HWCAP` / `AT_HWCAP2` from the
+  backend (`os::can_query_cpu_features`).
+- `DT_TEXTREL` / `DF_TEXTREL`: the read-only segments are made writable through the backend while the object is
+  relocated and restored before RELRO, keeping execute access as FreeBSD's rtld does (a W^X backend refuses the
+  object).
+
+### Lazy binding
+
+- `open_mode::lazy` / `MICROLINKER_OPEN_LAZY` (`RTLD_LAZY`), with `loader_options::allow_lazy` in the
+  `LD_BIND_NOW` role. `DT_BIND_NOW` / `DF_1_NOW` objects, and objects whose lazy slots lie in RELRO, are bound
+  immediately.
+- Trampolines for x86-64, i386, AArch64 (BTI), Arm and RISC-V 64 that save only general registers (design
+  point 12).
+- First calls look symbols up without the loader lock, through `lookup_gate` (design point 13). An unresolvable
+  call prints glibc's `symbol lookup error` line and exits with status 127.
+- Tested on every built architecture with all argument registers, from an initializer, from eight threads while
+  another object loads, with a binding that records a dependency, and with an undefined function that fails only
+  when called.
+
+### Symbol lookup
+
+- GNU and SysV hash tables.
+- The global scope with interposition, then the search lists of the groups an object was opened with
+  (`RTLD_LOCAL`), the other way round with `RTLD_DEEPBIND`. `RTLD_GLOBAL` promotion, also of an object already
+  loaded, and `DF_1_GLOBAL`.
+- Local binding for hidden and protected symbols and `DF_SYMBOLIC`; weak undefined references.
+- Symbol versioning (`DT_VERSYM` / `DT_VERDEF` / `DT_VERNEED`) with glibc's matching rules, `dlvsym`-style
+  lookup, and the load-time check that every required version exists.
+- Link-map namespaces (`dlmopen`), each with its own copies, global scope and debugger list in the
+  `r_debug_extended` chain, up to the backend's limit.
+
+### Thread-local storage
+
+- Module ids, freed on unload and reused lowest first; each thread drops the old owner's block at its next DTV
+  update.
+- A static TLS area frozen at the first thread; per-thread TCB, DTV and blocks from the initialization images.
+- `DTPMOD` / `DTPOFF` / `TPOFF`, and `__tls_get_addr` (with i386's `___tls_get_addr`) with lazily allocated
+  blocks for objects loaded later.
+- TLS descriptors for static and dynamic blocks on x86-64, AArch64 and RISC-V. The dynamic descriptor packs module
+  and offset into its argument word, so it allocates nothing.
+- Tested on every built architecture by running the fixtures' TLS code on a `clone()`d thread that installs its
+  thread pointer through the backend, including a check that the descriptor resolvers preserve registers.
+
+### Public API and the libc contract
+
+- In C++: `try_open` / `try_close` / `try_lookup` / `try_lookup_in` / `try_lookup_next` / `try_find_address` /
+  `for_each_phdr`.
+- `microlinker_rtld_interface` (`<microlinker/rtld_abi.h>`), all through the one active loader
+  (`loader::try_activate`):
+  - `open` / `close` / `symbol` / `address` / `iterate_phdr` / `handle_namespace`, behind libc's `dlopen` /
+    `dlmopen`, `dlclose`, `dlsym` / `dlvsym` (`RTLD_DEFAULT` in the caller's namespace, `RTLD_NEXT`, handles),
+    `dladdr`, `dl_iterate_phdr` and `dlinfo(RTLD_DI_LMID)`;
+  - `allocate_tls` (with `copy_from`), `free_tls`, and `thread_exit`, which frees the exiting thread's dynamic
+    blocks;
+  - the fork hooks, tested with a real `fork`;
+  - `is_initial_namespace`, answered per object.
+
+### Infrastructure
+
+- The ELF and dynamic-section parsers, validating untrusted input once (design point 7).
+- The loader lock (threads, signals, fork), the backend-fed allocator, and the freestanding runtime.
+- The debugger rendezvous, static TLS layout, logging and fatal-error handling.
+
 ## Roadmap
 
-- Loader core: adopt kernel-mapped images, self-relocate the loader at startup, reference counting and
-  unloading of single objects. *(Done: refusing objects whose `PT_GNU_STACK` asks for an executable stack, as
-  glibc 2.41 does by default; mapping a shared object through the backend; loading a
-  `DT_NEEDED` tree breadth first through `DT_RPATH` / library path / `DT_RUNPATH` / system path with `$ORIGIN`.)*
+- Loader core: adopt kernel-mapped images; self-relocate the loader at startup; the preload list; secure mode for
+  setuid programs; `DT_FILTER` / `DT_AUXILIARY`.
 - RELRO: implement `share` (build-ID based key, attach-or-publish after relocation) for backends that offer it;
-  until then it is applied as `protect`. *(Done: `protect`, in memory and in the loader's own image views.)*
-- Relocations: `TEXTREL`; a `__riscv_hwprobe` for RISC-V IFUNC resolvers (passed as null now). *(Done:
-  `RELATIVE`, `RELR`, word / `GLOB_DAT` / `JUMP_SLOT` with immediate binding; the TLS relocations; `COPY` (the
-  first definition after the executable, `min` of both sizes, as glibc); `IRELATIVE` in a second pass after the
-  object's other relocations; references to `STT_GNU_IFUNC` definitions, and lookups of them, bind to what the
-  resolver returns. Resolvers get glibc's arguments for each architecture, with `AT_HWCAP` / `AT_HWCAP2` from the
-  backend (`os::can_query_cpu_features`). Tested on a PIE with a real `COPY` relocation.)*
-- Symbol lookup: local scopes (`RTLD_LOCAL`) and namespaces (`dlmopen` model). *(Done: GNU and SysV hash tables;
-  one global scope with interposition, local binding for hidden / protected / `DF_SYMBOLIC`, weak undefined
-  references; symbol versioning with glibc's matching rules, `dlvsym`-style lookup and the load-time check that
-  every required version exists.)*
-- Lazy binding: per-architecture PLT resolver trampolines, with `DT_BIND_NOW` / `DF_1_NOW` and a policy to force
-  immediate binding.
+  until then it is applied as `protect`.
+- Relocations: a `__riscv_hwprobe` for RISC-V IFUNC resolvers (passed as null now).
+- Lazy binding: riscv32; readers that are safe in signal handlers (design point 13).
 - TLS: surplus static TLS for objects loaded after threads exist (initializing their blocks in every thread
   needs libc's thread list); TLS descriptors on 32-bit targets (i386, arm, riscv32; REL descriptors read their
-  addend from the slot); `TLS_TPOFF32` on i386; releasing modules on unload. *(Done: module ids, a static TLS
-  area frozen at the first thread, per-thread TCB / DTV / blocks from the initialization images, `DTPMOD` /
-  `DTPOFF` / `TPOFF`, `__tls_get_addr` (and i386 `___tls_get_addr`) with lazily allocated blocks for later
-  objects, and TLS descriptors for static and dynamic blocks on x86-64, AArch64 and RISC-V; the dynamic
-  descriptor packs module and offset into its argument word, so it allocates nothing. Tested on every built
-  architecture by running the fixtures' TLS code on a `clone()`d thread that installs its thread pointer through
-  the backend, including a check that the descriptor resolvers preserve registers.)*
-- Initialization: `DT_PREINIT_ARRAY` for the main executable. *(Done: `DT_INIT` / `DT_INIT_ARRAY` with
-  glibc's `(argc, argv, envp)`, dependencies first; `DT_FINI_ARRAY` / `DT_FINI` in reverse initialization
-  order.)*
-- Public API: `dlopen`, `dlsym`, `dlclose`, `dladdr`, `dl_iterate_phdr`, `dlmopen`.
+  addend from the slot); `TLS_TPOFF32` on i386; `dlsym` of a TLS symbol (the calling thread's address) and
+  `dl_iterate_phdr`'s `tls_data`.
+- Initialization: `DT_PREINIT_ARRAY` for the main executable.
+- Public API: `dlinfo` beyond `RTLD_DI_LMID` / `RTLD_DI_LINKMAP`; `dlopen(NULL)` (needs the program, so it comes
+  with startup); `dl_iterate_phdr` without the loader lock (through lazy binding's `lookup_gate`).
 - libc contract: finalize `<microlinker/rtld_abi.h>`; `getauxval` and `program_name` (they need the startup state
   the loader does not keep yet, so the table's `size` ends before them); setting up the main thread's TLS at
-  startup. *(Done: `microlinker_rtld_interface` serves `allocate_tls` (with `copy_from`), `free_tls`,
-  `thread_exit` (frees the exiting thread's dynamic blocks), the fork hooks and `is_initial_namespace`, all
-  through the one active loader (`loader::try_activate`). Tested as a libc would use them, including a real
-  `fork`.)*
-- Loader image: the per-architecture entry stub and a version script exporting only the ABI names. *(Done: the
-  freestanding runtime.)*
+  startup.
+- Loader image: the per-architecture entry stub and a version script exporting only the ABI names.
 
 ### Known gaps
 

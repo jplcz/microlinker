@@ -42,6 +42,7 @@ struct RELOCO_COPYABLE segment_access {
   unsigned long vaddr = 0;
   unsigned long size = 0;
   bool writable = false;
+  std::uint8_t flags = 0; ///< The segment's `PF_*` bits; writable without `PF_W` = opened for text relocations.
 };
 
 /** @brief A borrowed view of a mapped image's memory. */

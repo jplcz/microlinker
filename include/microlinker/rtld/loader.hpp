@@ -8,25 +8,36 @@
  * @file loader.hpp
  * @brief Loading an object with its dependencies, resolving symbols across them, and relocating them.
  *
- * `loader<Tag>::try_load(name)` loads `name` and everything it needs:
+ * `loader<Tag>::try_open(name, mode)` (`dlopen`) loads `name` and everything it needs:
  *
  * 1. **Breadth-first dependency walk.** The object's `DT_NEEDED` entries are resolved in order, then those of
  *    each newly loaded object, so the load order is breadth-first. A name that matches an object already loaded
  *    (by path, `DT_SONAME` or file name) reuses it, so a library needed twice is loaded once. Names without `/` are
  *    searched for as `search.hpp` describes.
- * 2. **Global scope.** Newly loaded objects are appended to one global symbol scope, in load order. A symbol
- *    reference binds to the first definition in that scope (ELF interposition), except that symbols with hidden
- *    or protected visibility, or any symbol of an object linked with `DF_SYMBOLIC`, bind to the referencing
- *    object's own definition first. An undefined weak reference binds to 0. An undefined strong reference fails
- *    the load, and `last_error()` names the symbol and the object that needs it.
+ * 2. **Scopes.** The opened object and its dependencies, breadth first, form its *search list*. A symbol reference
+ *    of an object binds to the first definition in the global scope (ELF interposition), then in the search lists
+ *    of the groups it was loaded with (`RTLD_LOCAL`); with `open_mode::deepbind` the other way round. Symbols with
+ *    hidden or protected visibility, and any symbol of an object linked with `DF_SYMBOLIC`, bind to the
+ *    referencing object's own definition first. An undefined weak reference binds to 0. An undefined strong
+ *    reference fails the load, and `last_error()` names the symbol and the object that needs it. With
+ *    `open_mode::global` the search list then joins the global scope.
  * 3. **Relocation**, dependencies before their dependents (reverse load order), all bound immediately.
- * 4. **Publication** to the debugger (`_r_debug`), if `loader_options::publish_to_debugger`.
+ * 4. **Publication** to the debugger (`_r_debug`), if `loader_options::publish_to_debugger`, then initializers.
  *
  * If any step fails, every object this call loaded is unmapped again, and the loader is left exactly as before.
  *
- * Not yet: link-map namespaces (one global scope for now), local scopes for `dlopen(RTLD_LOCAL)`, reference
- * counting and unloading of single objects, lazy binding.
- * All public operations take the loader lock; lock-free lookup arrives with lazy binding (README design point 13).
+ * **Lifetime.** Each open is matched by a `try_close` (`dlclose`). An object stays loaded while it is open, is
+ * `nodelete`, or is reachable from such an object through `DT_NEEDED` or through a symbol binding to an object
+ * outside its dependencies (glibc's `l_reldeps`). Closing runs the finalizers of everything no longer reachable,
+ * latest initialized first, then unloads it and frees its TLS module id for reuse.
+ *
+ * **Namespaces.** `try_open` takes the namespace to open in (`dlmopen`); each has its own objects, global scope
+ * and debugger list (see `link_namespace`).
+ *
+ * **Lazy binding.** With `open_mode::lazy`, PLT slots are bound on first call (`plt.hpp`). That path does not take
+ * the loader lock: it reads the scopes through `lookup_gate`, which writers enter only for short windows that run
+ * no user code, so a first call cannot deadlock against an initializer that waits for another thread.
+ * All other public operations take the loader lock (README design point 13).
  */
 
 #include <microlinker/arch/host.hpp>
@@ -38,19 +49,24 @@
 #include <microlinker/elf/symbols.hpp>
 #include <microlinker/elf/versions.hpp>
 #include <microlinker/loader_config.hpp>
+#include <microlinker/log.hpp>
 #include <microlinker/os/backend.hpp>
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/ifunc.hpp>
 #include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/map.hpp>
+#include <microlinker/rtld/object_info.hpp>
+#include <microlinker/rtld/plt.hpp>
 #include <microlinker/rtld/memory.hpp>
 #include <microlinker/rtld/relocate.hpp>
 #include <microlinker/rtld/search.hpp>
 #include <microlinker/rtld/tls.hpp>
+#include <microlinker/rtld_abi.h>
 #include <microlinker/tls/static_tls.hpp>
 
 #include <reloco/allocator.hpp>
 #include <reloco/array.hpp>
+#include <reloco/convert.hpp>
 #include <reloco/detail/assert.hpp>
 #include <reloco/error.hpp>
 #include <reloco/inline_string.hpp>
@@ -70,11 +86,6 @@
 
 namespace microlinker::rtld {
 
-/** @brief Index of a loaded object in its loader. */
-using object_id = std::uint32_t;
-
-/** @brief An `object_id` naming no object. */
-inline constexpr object_id no_object = ~object_id{0};
 
 /** @brief What initializers receive, as with glibc: `void init(int argc, char **argv, char **envp)`. Borrowed. */
 struct RELOCO_POINTER init_arguments {
@@ -89,6 +100,15 @@ struct RELOCO_POINTER builtin_symbol {
   unsigned long address = 0;
 };
 
+/** @brief How `loader::try_open` opens an object: the `dlopen` mode bits. */
+struct RELOCO_COPYABLE open_mode {
+  bool global = false;   ///< `RTLD_GLOBAL`: the object's search list joins the global scope.
+  bool nodelete = false; ///< `RTLD_NODELETE`: never unload the object.
+  bool noload = false;   ///< `RTLD_NOLOAD`: only reopen an object already loaded.
+  bool deepbind = false; ///< `RTLD_DEEPBIND`: the new objects search their own group before the global scope.
+  bool lazy = false;     ///< `RTLD_LAZY`: bind the new objects' PLT slots on first call (see `loader_options`).
+};
+
 /** @brief Run-time policy of a `loader`. The strings are borrowed for the loader's lifetime. */
 struct RELOCO_POINTER loader_options {
   reloco::string_view library_path{}; ///< Colon-separated; the `LD_LIBRARY_PATH` role (the caller reads the environment).
@@ -97,13 +117,17 @@ struct RELOCO_POINTER loader_options {
   relro_mode relro = relro_mode::MICROLINKER_DEFAULT_RELRO_MODE; ///< `share` is applied as `protect` for now.
   init_arguments arguments{};         ///< Passed to every initializer.
   reloco::span<const builtin_symbol> builtins{}; ///< Searched after the global scope (`__tls_get_addr`, ...).
+  /// Honour `open_mode::lazy`. False binds everything immediately (the `LD_BIND_NOW` role). Objects linked with
+  /// `DT_BIND_NOW` / `DF_1_NOW`, or whose PLT GOT is in RELRO, are always bound immediately.
+  bool allow_lazy = true;
 };
 
 /** @brief One loaded object. Its address is stable while it is loaded: debuggers hold pointers to `debug`. */
 class RELOCO_OWNER loaded_object {
 public:
   loaded_object(mapped_image &&mapped, reloco::allocator_ref alloc) noexcept
-      : image(std::move(mapped)), path(alloc), needed(alloc) {}
+      : image(std::move(mapped)), path(alloc), needed(alloc), reldeps(alloc), local_scopes(alloc),
+        search_list(alloc), ifuncs(alloc) {}
   loaded_object(const loaded_object &) = delete;
   loaded_object(loaded_object &&) = delete;
   loaded_object &operator=(const loaded_object &) = delete;
@@ -144,6 +168,34 @@ public:
                           .tls_static = tls_static};
   }
   std::uint32_t init_sequence = 0; ///< Order in which initializers ran; finalizers run in the reverse order.
+  std::uint32_t open_count = 0;    ///< Opens (`try_open`) not yet matched by a `try_close`.
+  /// The root whose open loaded it, `no_object` for a root: `RTLD_NEXT` searches that root's search list.
+  object_id loaded_by = no_object;
+  object_id id = no_object;         ///< Its own id (lazy binding starts from the object).
+  namespace_id ns = base_namespace; ///< The namespace it was loaded into.
+  std::size_t lazy_slots = 0;       ///< `JUMP_SLOT`s left for lazy binding.
+  bool ifuncs_ready = false;        ///< `ifuncs` holds every exported IFUNC: no resolver runs after loading.
+  bool committed = false; ///< Its open succeeded: it is in the load order and may be unloaded.
+  bool nodelete = false;  ///< Never unloaded: `DF_1_NODELETE` or `open_mode::nodelete`.
+  bool global = false;    ///< In the global scope.
+  bool deepbind = false;  ///< Its references search its local scopes before the global scope.
+  bool closing = false;   ///< Being unloaded: name matching no longer finds it.
+  bool reachable = false; ///< Scratch mark of the unloading sweep.
+  /// Objects outside `needed` that its references bound to: they stay loaded while it does (glibc's `l_reldeps`).
+  reloco::sso_vector<object_id, 2> reldeps;
+  /// Roots whose search lists its references search after the global scope (`RTLD_LOCAL` groups).
+  reloco::sso_vector<object_id, 2> local_scopes;
+  /// Itself and its dependencies, breadth first: what `try_lookup_in` searches. Built when it is opened.
+  reloco::vector<object_id> search_list;
+
+  /// An exported IFUNC symbol and the implementation its resolver picked.
+  struct RELOCO_COPYABLE ifunc_value {
+    std::uint32_t index = 0;
+    unsigned long address = 0;
+  };
+  /// Its exported IFUNCs, resolved once after it was relocated, so lazy binding never runs a resolver (user code
+  /// that might touch the vector registers the trampoline does not save).
+  reloco::vector<ifunc_value> ifuncs;
 };
 
 /** @brief Loads objects and their dependencies into one global scope. */
@@ -159,8 +211,8 @@ public:
 
   loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
          loader_options options) noexcept
-      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), objects_(alloc), scope_(alloc),
-        tls_modules_(alloc) {
+      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), gate_(ctx), objects_(alloc), base_space_(alloc),
+        namespaces_(alloc), tls_modules_(alloc), tls_assigned_(alloc) {
     if constexpr (os::can_query_cpu_features<Tag>) {
       cpu_ = traits::query_cpu_features(reloco::value_ref<const context_type>(*ctx_));
     }
@@ -173,8 +225,13 @@ public:
   /** @brief Runs every finalizer (reverse initialization order), then unmaps everything. Free thread TLS first. */
   ~loader() {
     const loader_lock_guard<Tag> guard(lock_);
-    run_finalizers();
-    unload_from(0);
+    run_finalizers(false);
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (objects_[index]) {
+        objects_[index]->closing = true;
+      }
+    }
+    unload_closing();
     const active_loader *expected = &registration_;
     static_cast<void>(active_loader_slot().compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel));
   }
@@ -196,65 +253,264 @@ public:
   }
 
   /**
-   * @brief Loads `name` (a path, or a file name to search for) with its dependencies, relocates them, publishes
-   *        them to the debugger and runs their initializers, dependencies first.
+   * @brief Opens `name` (`dlopen`): a path, or a file name to search for. Loads it with its dependencies if needed,
+   *        relocates them, publishes them to the debugger and runs their initializers, dependencies first.
    *
-   * Initializers run with the loader lock held, which is recursive: an initializer may load further objects.
-   * @return The object's id. If it was already loaded, its existing id. On failure the loader is unchanged and
-   *         `last_error()` says why.
+   * Every successful open must be matched by one `try_close`. Opening an object already loaded counts another open,
+   * and with `mode.global` (or `DF_1_GLOBAL` on the object) moves its search list into the global scope.
+   * Initializers run with the loader lock held, which is recursive: an initializer may open and close objects.
+   *
+   * `ns` is the namespace to open it in (`dlmopen`): names, dependencies and the global scope are all per
+   * namespace, so each namespace gets its own copy of a library. `new_namespace` starts a fresh one (not with
+   * `mode.global`), which ends when its last object is unloaded; the backend limits how many exist at once
+   * (`os::namespace_limit`).
+   * @return The object's id. On failure the loader is unchanged and `last_error()` says why. With `mode.noload`,
+   *         an object not loaded yet is `error::not_found`, without a message.
    */
-  [[nodiscard]] reloco::result<object_id> try_load(reloco::string_view name RELOCO_COPIES) noexcept {
+  [[nodiscard]] reloco::result<object_id> try_open(reloco::string_view name RELOCO_COPIES, open_mode mode,
+                                                   namespace_id ns = base_namespace) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     error_.clear();
-    auto existing = find_loaded(name);
-    if (existing.has_value()) {
-      return *existing;
+    const bool fresh = ns == new_namespace;
+    if (fresh) {
+      if (mode.global || mode.noload) {
+        note(mode.global ? "a new namespace cannot be opened global" : "");
+        return reloco::unexpected(mode.global ? reloco::error::invalid_argument : reloco::error::not_found);
+      }
+      ns = RELOCO_TRY(try_create_namespace());
+    } else if (!namespace_live(ns)) {
+      note("invalid namespace");
+      return reloco::unexpected(reloco::error::invalid_argument);
     }
-    const std::size_t first_new = objects_.size();
-    const std::size_t scope_before = scope_.size();
+    auto opened = try_open_in(name, mode, ns);
+    if (!opened.has_value() && fresh) {
+      drop_namespace(ns);
+    }
+    return opened;
+  }
+
+  /** @brief `try_open(name, {.global = true})`: how a program's own dependencies are loaded. */
+  [[nodiscard]] reloco::result<object_id> try_load(reloco::string_view name RELOCO_COPIES) noexcept {
+    return try_open(name, open_mode{.global = true});
+  }
+
+  /** @brief The namespace object `id` belongs to. Checked tier: `id` must name a loaded object. */
+  [[nodiscard]] namespace_id namespace_of(object_id id) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    RELOCO_ASSERT(live(id), "loader: not a loaded object");
+    return at(id).ns;
+  }
+
+private:
+  [[nodiscard]] reloco::result<object_id> try_open_in(reloco::string_view name, open_mode mode,
+                                                      namespace_id ns) noexcept {
+    auto existing = find_loaded(name, ns);
+    if (existing.has_value()) {
+      return try_reopen(*existing, mode);
+    }
+    if (mode.noload) {
+      return reloco::unexpected(reloco::error::not_found);
+    }
     const std::size_t tls_modules_before = tls_modules_.size();
     const tls::static_tls_layout<arch::host_arch> tls_layout_before(tls_layout_);
     const std::size_t tls_align_before = tls_max_align_;
+    reloco::sso_vector<object_id, 8> added(alloc_);
     reloco::sso_vector<object_id, 8> init_order(alloc_);
-    auto loaded = try_load_new(name);
+    auto loaded = try_load_new(name, added, ns);
     if (loaded.has_value()) {
-      // Ordered before anything is published, so a failure here still rolls back cleanly.
-      auto ordered = try_init_order(*loaded, first_new, init_order);
-      if (!ordered.has_value()) {
-        loaded = reloco::unexpected(ordered.error());
+      auto linked = try_link(*loaded, added, mode, init_order);
+      if (!linked.has_value()) {
+        loaded = reloco::unexpected(linked.error());
       }
     }
     if (!loaded.has_value()) {
-      unload_from(first_new);
-      scope_.truncate(scope_before);
-      tls_modules_.truncate(tls_modules_before);
+      for (const object_id id : reloco::span<const object_id>(added)) {
+        release_tls_module(at(id));
+      }
+      trim_tls_modules(tls_modules_before);
       tls_layout_ = tls::static_tls_layout<arch::host_arch>(tls_layout_before);
       tls_max_align_ = tls_align_before;
+      discard(added);
       return reloco::unexpected(loaded.error());
     }
-    if (tls_modules_.size() != tls_modules_before) {
-      tls_generation().fetch_add(1, std::memory_order_acq_rel);
-    }
-    publish(first_new);
+    commit(*loaded, added, mode);
     for (const object_id id : reloco::span<const object_id>(init_order)) {
       run_initializers(at(id));
     }
     return *loaded;
   }
 
-  /** @brief Run-time address of the first default-version definition of `symbol` in the global scope (`dlsym`). */
-  [[nodiscard]] reloco::result<unsigned long> try_lookup(reloco::string_view symbol RELOCO_COPIES) noexcept {
+public:
+
+  /**
+   * @brief Drops one open of `id` (`dlclose`), then unloads every object nothing keeps loaded any more, running
+   *        their finalizers first (latest initialized first).
+   * @return `error::invalid_argument` (with a message) if `id` is not an open object.
+   */
+  [[nodiscard]] reloco::result<void> try_close(object_id id) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
-    return address_of(try_lookup_scope(symbol, elf::version_request{}));
+    error_.clear();
+    if (!live(id) || at(id).open_count == 0U) {
+      note("invalid handle");
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    --at(id).open_count;
+    collect();
+    return {};
   }
 
-  /** @brief Run-time address of the first definition of `symbol` in version `version` (`dlvsym`). */
+  /**
+   * @brief Run-time address of the first definition of `symbol` in namespace `ns`'s global scope
+   *        (`dlsym(RTLD_DEFAULT)`). An empty `version` asks for the default version, another the definition in
+   *        exactly that version (`dlvsym`).
+   */
   [[nodiscard]] reloco::result<unsigned long> try_lookup(reloco::string_view symbol RELOCO_COPIES,
-                                                         reloco::string_view version RELOCO_COPIES) noexcept {
+                                                         reloco::string_view version RELOCO_COPIES = {},
+                                                         namespace_id ns = base_namespace) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
-    return address_of(
-        try_lookup_scope(symbol, elf::version_request{.name = version, .hash = elf::sysv_hash(version)}));
+    if (!namespace_live(ns)) {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    const elf::version_request request = request_of(version);
+    auto found = try_find_in(reloco::span<const object_id>(space(ns).scope), symbol, request, no_object);
+    if (!found.has_value() && found.error() == reloco::error::not_found) {
+      found = try_find_builtin(symbol);
+    }
+    return address_of(found);
   }
+
+  /** @brief Like `try_lookup`, in `handle`'s search list: the object, then its dependencies (`dlsym(handle)`). */
+  [[nodiscard]] reloco::result<unsigned long> try_lookup_in(object_id handle, reloco::string_view symbol RELOCO_COPIES,
+                                                            reloco::string_view version RELOCO_COPIES = {}) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    if (!live(handle)) {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    reloco::vector<object_id> built(alloc_);
+    const reloco::span<const object_id> order = RELOCO_TRY(try_search_order(handle, built));
+    auto found = try_find_in(order, symbol, request_of(version), no_object);
+    if (!found.has_value() && found.error() == reloco::error::not_found) {
+      found = try_find_builtin(symbol);
+    }
+    return address_of(found);
+  }
+
+  /**
+   * @brief Like `try_lookup`, for the next definition after the object holding `caller` (`dlsym(RTLD_NEXT)`): in
+   *        the search list of the root that object was loaded with, after the object itself.
+   * @return `error::invalid_argument` if `caller` is in no loaded object.
+   */
+  [[nodiscard]] reloco::result<unsigned long> try_lookup_next(unsigned long caller,
+                                                              reloco::string_view symbol RELOCO_COPIES,
+                                                              reloco::string_view version RELOCO_COPIES = {}) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    const object_id from = RELOCO_TRY(find_containing(caller));
+    const object_id root = at(from).loaded_by == no_object ? from : at(from).loaded_by;
+    reloco::vector<object_id> built(alloc_);
+    const reloco::span<const object_id> order = RELOCO_TRY(try_search_order(root, built));
+    std::size_t position = 0;
+    while (position < order.size() && order[position] != from) {
+      ++position;
+    }
+    const std::size_t after = position < order.size() ? position + 1U : order.size();
+    auto found = try_find_in(order.subspan(after), symbol, request_of(version), no_object);
+    if (!found.has_value() && found.error() == reloco::error::not_found) {
+      found = try_find_builtin(symbol);
+    }
+    return address_of(found);
+  }
+
+  /**
+   * @brief The object holding `address`, and the symbol whose extent holds it (`dladdr`): a defined, non-TLS
+   *        symbol with `value <= address < value + size`, or exactly `address` when its size is 0; the highest such.
+   * @return `error::not_found` if no loaded object holds `address`. Valid until the object is unloaded.
+   */
+  [[nodiscard]] reloco::result<address_info> try_find_address(unsigned long address) & noexcept RELOCO_LIFETIMEBOUND {
+    const loader_lock_guard<Tag> guard(lock_);
+    const object_id id = RELOCO_TRY(find_containing(address));
+    const loaded_object &object = at(id);
+    address_info info{.object = id, .path = object.path_view(), .base = object.image.reservation.base};
+    const elf::image_view view = object.view();
+    auto count = elf::try_symbol_count(view, object.dynamic);
+    if (!count.has_value()) {
+      return info; // no hash table: the object, without a symbol
+    }
+    bool found = false;
+    elf::symbol best{};
+    for (unsigned long index = 1; index < *count; ++index) {
+      auto sym = elf::try_read_symbol(view, object.dynamic, index);
+      if (!sym.has_value()) {
+        break;
+      }
+      if (!sym->defined() || sym->shndx == elf::shn_abs || sym->value == 0U || sym->type() == elf::stt_tls) {
+        continue;
+      }
+      const unsigned long start = object.image.runtime(sym->value);
+      const bool inside = address >= start && (sym->size == 0U ? address == start : address - start < sym->size);
+      if (inside && (!found || sym->value > best.value)) {
+        best = *sym;
+        found = true;
+      }
+    }
+    if (found) {
+      auto name = elf::try_symbol_name(view, object.dynamic, best);
+      if (name.has_value()) {
+        info.symbol = *name;
+        info.symbol_address = object.image.runtime(best.value);
+      }
+    }
+    return info;
+  }
+  reloco::result<address_info> try_find_address(unsigned long address) && = delete;
+
+  /**
+   * @brief Calls `fn(const phdr_info &)` for each loaded object (`dl_iterate_phdr`), namespace by namespace, each in
+   *        load order, until it returns non-zero, and returns that value (0 if it never does). `fn` runs with the
+   *        loader lock held.
+   */
+  template <typename Fn> int for_each_phdr(const Fn &fn) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    // By index, re-reading the sizes: `fn` may open or close objects.
+    for (namespace_id ns = 0; ns <= namespaces_.size(); ++ns) {
+      if (!namespace_live(ns)) {
+        continue;
+      }
+      const int result = for_each_phdr_in(ns, fn);
+      if (result != 0) {
+        return result;
+      }
+    }
+    return 0;
+  }
+
+  /** @brief Ids of namespace `ns`'s global scope, in lookup order. Valid until the next open or close. */
+  [[nodiscard]] reloco::span<const object_id> scope(namespace_id ns = base_namespace) const & noexcept
+      RELOCO_LIFETIMEBOUND {
+    return namespace_live(ns) ? reloco::span<const object_id>(space(ns).scope) : reloco::span<const object_id>();
+  }
+  reloco::span<const object_id> scope(namespace_id ns = base_namespace) const && = delete;
+
+private:
+  template <typename Fn> int for_each_phdr_in(namespace_id ns, const Fn &fn) noexcept {
+    for (std::size_t index = 0; namespace_live(ns) && index < space(ns).load_order.size(); ++index) {
+      const loaded_object &object = at(space(ns).load_order[index]);
+      const bool mapped = object.image.phdr != 0U;
+      const phdr_info info{.load_bias = object.image.load_bias,
+                           .name = object.path_view(),
+                           .phdr = mapped ? object.image.runtime(object.image.phdr) : 0UL,
+                           .phnum = mapped ? object.image.phnum : 0U,
+                           .adds = adds_,
+                           .subs = subs_,
+                           .tls_module = object.tls_module};
+      const int result = fn(info);
+      if (result != 0) {
+        return result;
+      }
+    }
+    return 0;
+  }
+
+public:
 
   /**
    * @brief Allocates and initializes one thread's TLS: the static blocks, a TCB of `tcb_size` bytes for libc
@@ -294,22 +550,29 @@ public:
     release_dynamic_tls_locked(thread_pointer);
   }
 
+  /** @brief Number of loaded objects. */
   [[nodiscard]] std::size_t object_count() noexcept {
     const loader_lock_guard<Tag> guard(lock_);
-    return objects_.size();
+    std::size_t count = 0;
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      count += objects_[index] ? 1U : 0U;
+    }
+    return count;
   }
 
-  /** @brief Object `id`. Checked tier: `id` must have come from this loader. */
+  /** @brief Whether `id` names a loaded object. */
+  [[nodiscard]] bool is_loaded(object_id id) noexcept {
+    const loader_lock_guard<Tag> guard(lock_);
+    return live(id);
+  }
+
+  /** @brief Object `id`. Checked tier: `id` must name a loaded object of this loader. */
   [[nodiscard]] const loaded_object &object(object_id id) const & noexcept RELOCO_LIFETIMEBOUND {
+    RELOCO_ASSERT(live(id), "loader: not a loaded object");
     return *objects_[id];
   }
   const loaded_object &object(object_id id) const && = delete;
 
-  /** @brief Ids of the global scope, in lookup order. Valid until the next `try_load`. */
-  [[nodiscard]] reloco::span<const object_id> scope() const & noexcept RELOCO_LIFETIMEBOUND {
-    return reloco::span<const object_id>(scope_);
-  }
-  reloco::span<const object_id> scope() const && = delete;
 
   /** @brief Why the last failed operation failed, or empty. */
   [[nodiscard]] reloco::string_view last_error() const & noexcept RELOCO_LIFETIMEBOUND { return error_.view(); }
@@ -323,6 +586,9 @@ private:
     RELOCO_ASSERT(index < std::size_t{UINT32_MAX}, "loader: object index out of range");
     return static_cast<object_id>(index & 0xffffffffU);
   }
+
+  /// Whether `id` names a loaded object. A slot is empty after its object was unloaded, until a load reuses it.
+  [[nodiscard]] bool live(object_id id) const noexcept { return id < objects_.size() && objects_[id]; }
 
   /// Object `id`. Every object is boxed and keeps its address while it is loaded, however `objects_` grows.
   [[nodiscard]] loaded_object &at(object_id id) const & noexcept RELOCO_LIFETIMEBOUND { return *objects_[id]; }
@@ -346,22 +612,47 @@ private:
     return file_name_of(path) == name;
   }
 
-  [[nodiscard]] reloco::result<object_id> find_loaded(reloco::string_view name) const noexcept {
+  [[nodiscard]] reloco::result<object_id> find_loaded(reloco::string_view name, namespace_id ns) const noexcept {
     for (std::size_t index = 0; index < objects_.size(); ++index) {
-      if (matches(*objects_[index], name)) {
+      // An object being unloaded is gone as far as names go: opening it again loads a fresh copy.
+      if (objects_[index] && objects_[index]->ns == ns && !objects_[index]->closing &&
+          matches(*objects_[index], name)) {
         return id_of(index);
       }
     }
     return reloco::unexpected(reloco::error::not_found);
   }
 
-  /// Opens and maps `path`, and appends it to `objects_` (not yet to the scope).
-  [[nodiscard]] reloco::result<object_id> try_map_path(reloco::string_view path) noexcept {
-    if (objects_.size() >= std::size_t{UINT32_MAX}) {
-      return reloco::unexpected(reloco::error::capacity_exceeded);
+  /// The loaded object whose mapping holds `address`.
+  [[nodiscard]] reloco::result<object_id> find_containing(unsigned long address) const noexcept {
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (objects_[index]) {
+        const os::address_range &range = objects_[index]->image.reservation;
+        if (address >= range.base && address - range.base < range.size) {
+          return id_of(index);
+        }
+      }
     }
-    // Reserve the slot first, so that once the object is mapped, storing it cannot fail.
-    RELOCO_RETURN_IF_ERROR(objects_.try_reserve(objects_.size() + 1U));
+    return reloco::unexpected(reloco::error::not_found);
+  }
+
+  /// Opens and maps `path`, stores it in a free slot of `objects_` (not yet in any scope) and appends its id to
+  /// `added`.
+  [[nodiscard]] reloco::result<object_id> try_map_path(reloco::string_view path,
+                                                       reloco::sso_vector<object_id, 8> &added) noexcept {
+    std::size_t slot = 0;
+    while (slot < objects_.size() && objects_[slot]) {
+      ++slot;
+    }
+    if (slot == objects_.size()) {
+      if (objects_.size() >= std::size_t{UINT32_MAX}) {
+        return reloco::unexpected(reloco::error::capacity_exceeded);
+      }
+      // Reserve first, so that once the object is mapped, storing it cannot fail. Growing may move the table.
+      const lookup_write_guard<Tag> writing(gate_);
+      RELOCO_RETURN_IF_ERROR(objects_.try_reserve(objects_.size() + 1U));
+    }
+    RELOCO_RETURN_IF_ERROR(added.try_reserve(added.size() + 1U));
     const typename traits::file_type file = RELOCO_TRY(traits::try_open(ctx_, path));
     auto mapped = try_map_file(file);
     traits::close(ctx_, file); // the mapping keeps the pages
@@ -389,8 +680,15 @@ private:
       unmap_image<Tag>(ctx_, object->image);
       return reloco::unexpected(stored.error());
     }
-    RELOCO_RETURN_IF_ERROR(objects_.try_push_back(std::move(object))); // capacity reserved above: cannot fail
-    return id_of(objects_.size() - 1U);
+    object->id = id_of(slot);
+    const lookup_write_guard<Tag> writing(gate_);
+    if (slot == objects_.size()) {
+      RELOCO_RETURN_IF_ERROR(objects_.try_push_back(std::move(object))); // capacity reserved above: cannot fail
+    } else {
+      objects_[slot] = std::move(object);
+    }
+    RELOCO_RETURN_IF_ERROR(added.try_push_back(id_of(slot))); // reserved above
+    return id_of(slot);
   }
 
   [[nodiscard]] reloco::result<mapped_image> try_map_file(typename traits::file_type file) noexcept {
@@ -446,7 +744,8 @@ private:
 
   /// Tries each entry of `list` (colon-separated) as the directory of `name`.
   [[nodiscard]] reloco::result<object_id> try_search_list(reloco::string_view list, reloco::string_view origin,
-                                                          reloco::string_view name) noexcept {
+                                                          reloco::string_view name,
+                                                          reloco::sso_vector<object_id, 8> &added) noexcept {
     path_buffer candidate{};
     reloco::string_view entry{};
     bool more = !list.empty();
@@ -454,7 +753,7 @@ private:
       if (!try_build_candidate(entry, origin, name, candidate).has_value()) {
         continue; // unsupported token or too long: skip the entry, as glibc does
       }
-      auto loaded = try_map_path(candidate.view());
+      auto loaded = try_map_path(candidate.view(), added);
       if (loaded.has_value() || !skippable(loaded.error())) {
         return loaded;
       }
@@ -463,9 +762,10 @@ private:
   }
 
   /// Finds `name` for `requester` (search.hpp order) and maps it.
-  [[nodiscard]] reloco::result<object_id> try_search(reloco::string_view name, object_id requester) noexcept {
+  [[nodiscard]] reloco::result<object_id> try_search(reloco::string_view name, object_id requester,
+                                                     reloco::sso_vector<object_id, 8> &added) noexcept {
     if (name.find('/') != reloco::string_view::npos) {
-      return try_map_path(name);
+      return try_map_path(name, added);
     }
     const loaded_object &from = at(requester);
     const elf::image_view view = from.view();
@@ -479,7 +779,7 @@ private:
         options_.system_path,
     };
     for (const reloco::string_view list : lists) {
-      auto loaded = try_search_list(list, origin, name);
+      auto loaded = try_search_list(list, origin, name, added);
       if (loaded.has_value() || loaded.error() != reloco::error::not_found) {
         return loaded;
       }
@@ -488,12 +788,13 @@ private:
   }
 
   /// The root: a path is opened as given; a bare name is searched in the loader's own lists only.
-  [[nodiscard]] reloco::result<object_id> try_load_root(reloco::string_view name) noexcept {
+  [[nodiscard]] reloco::result<object_id> try_load_root(reloco::string_view name,
+                                                        reloco::sso_vector<object_id, 8> &added) noexcept {
     if (name.find('/') != reloco::string_view::npos) {
-      return try_map_path(name);
+      return try_map_path(name, added);
     }
     for (const reloco::string_view list : {options_.library_path, options_.system_path}) {
-      auto loaded = try_search_list(list, ".", name);
+      auto loaded = try_search_list(list, ".", name, added);
       if (loaded.has_value() || loaded.error() != reloco::error::not_found) {
         return loaded;
       }
@@ -501,24 +802,30 @@ private:
     return reloco::unexpected(reloco::error::not_found);
   }
 
-  [[nodiscard]] reloco::result<object_id> try_load_new(reloco::string_view name) noexcept {
-    const std::size_t first_new = objects_.size();
-    auto root = try_load_root(name);
+  /// Maps `name` and its missing dependencies (their ids go to `added`, in load order), checks their versions and
+  /// gives them TLS modules. Nothing is relocated or in a scope yet.
+  [[nodiscard]] reloco::result<object_id> try_load_new(reloco::string_view name, reloco::sso_vector<object_id, 8> &added,
+                                                       namespace_id ns) noexcept {
+    auto root = try_load_root(name, added);
     if (!root.has_value()) {
       note("cannot load ");
       note(name);
       return root;
     }
-    // Breadth-first: objects_ grows while it is walked; each new object's needs are resolved in turn.
-    for (std::size_t index = first_new; index < objects_.size(); ++index) {
-      const auto requester = id_of(index);
+    at(*root).ns = ns;
+    // Breadth-first: `added` grows while it is walked; each new object's needs are resolved in turn.
+    for (std::size_t index = 0; index < added.size(); ++index) {
+      const object_id requester = added[index];
       loaded_object &object = at(requester);
       const std::size_t count = object.dynamic.needed_count;
       for (std::size_t slot = 0; slot < count; ++slot) {
         const reloco::string_view needed = RELOCO_TRY(object.dynamic.try_needed(object.view(), slot));
-        auto dependency = find_loaded(needed);
+        auto dependency = find_loaded(needed, ns);
         if (!dependency.has_value()) {
-          dependency = try_search(needed, requester);
+          dependency = try_search(needed, requester, added);
+          if (dependency.has_value()) {
+            at(*dependency).ns = ns; // before the next name match
+          }
         }
         if (!dependency.has_value()) {
           note("cannot load ");
@@ -531,19 +838,48 @@ private:
         RELOCO_RETURN_IF_ERROR(object.needed.try_push_back(*dependency));
       }
     }
-    for (std::size_t index = first_new; index < objects_.size(); ++index) {
-      RELOCO_RETURN_IF_ERROR(try_check_versions(at(id_of(index))));
+    for (const object_id id : reloco::span<const object_id>(added)) {
+      RELOCO_RETURN_IF_ERROR(try_check_versions(at(id)));
     }
-    for (std::size_t index = first_new; index < objects_.size(); ++index) {
-      RELOCO_RETURN_IF_ERROR(try_assign_tls(id_of(index)));
+    for (const object_id id : reloco::span<const object_id>(added)) {
+      RELOCO_RETURN_IF_ERROR(try_assign_tls(id));
     }
-    for (std::size_t index = first_new; index < objects_.size(); ++index) {
-      RELOCO_RETURN_IF_ERROR(scope_.try_push_back(id_of(index)));
+    return *root;
+  }
+
+  /**
+   * Links the objects `try_load_new` loaded for `root`: builds the root's search list, makes it the new objects'
+   * local scope, relocates them (dependencies first), protects their RELRO and orders their initializers. Also
+   * reserves everything `commit` needs, so the open cannot fail after this.
+   */
+  [[nodiscard]] reloco::result<void> try_link(object_id root, reloco::span<const object_id> added, open_mode mode,
+                                              reloco::sso_vector<object_id, 8> &init_order) noexcept {
+    loaded_object &top = at(root);
+    RELOCO_RETURN_IF_ERROR(try_check_openable(top));
+    RELOCO_RETURN_IF_ERROR(try_build_search_list(root, top.search_list));
+    const reloco::span<const object_id> group(top.search_list);
+    {
+      const lookup_write_guard<Tag> writing(gate_); // reserving may move lists lazy binding reads
+      link_namespace &space_of_root = space(top.ns);
+      RELOCO_RETURN_IF_ERROR(space_of_root.scope.try_reserve(space_of_root.scope.size() + group.size()));
+      RELOCO_RETURN_IF_ERROR(space_of_root.load_order.try_reserve(space_of_root.load_order.size() + added.size()));
+      for (const object_id id : group) {
+        loaded_object &object = at(id);
+        RELOCO_RETURN_IF_ERROR(object.local_scopes.try_reserve(object.local_scopes.size() + 1U));
+      }
+    }
+    for (const object_id id : added) {
+      loaded_object &object = at(id);
+      object.loaded_by = id == root ? no_object : root;
+      object.deepbind = mode.deepbind;
+      RELOCO_RETURN_IF_ERROR(object.local_scopes.try_push_back(root)); // reserved above
     }
     // Dependencies first: they come later in breadth-first order.
-    for (std::size_t index = objects_.size(); index > first_new; --index) {
-      const object_id id = id_of(index - 1U);
-      RELOCO_RETURN_IF_ERROR(try_relocate_object(id));
+    // The trampoline reaches the active loader: if another one is active, bind immediately instead.
+    const bool lazy = mode.lazy && options_.allow_lazy && has_lazy_binding && try_activate().has_value();
+    for (std::size_t index = added.size(); index > 0U; --index) {
+      const object_id id = added[index - 1U];
+      RELOCO_RETURN_IF_ERROR(try_relocate_text_aware(id, lazy && can_bind_lazily(at(id))));
       if (options_.relro != relro_mode::off) {
         auto protected_relro = try_protect_relro<Tag>(ctx_, at(id).image);
         if (!protected_relro.has_value()) {
@@ -553,7 +889,132 @@ private:
         }
       }
     }
-    return *root;
+    // Ordered before anything is published, so a failure here still rolls back cleanly.
+    return try_init_order(root, added, init_order);
+  }
+
+  /// `DF_1_NOOPEN` objects may be loaded as dependencies, never opened by name.
+  [[nodiscard]] reloco::result<void> try_check_openable(const loaded_object &object) noexcept {
+    if ((object.dynamic.flags_1 & elf::df_1_noopen) != 0U) {
+      note(object.path_view());
+      note(": cannot be opened (DF_1_NOOPEN)");
+      return reloco::unexpected(reloco::error::permission_denied);
+    }
+    return {};
+  }
+
+  /// Whether opening `object` with `mode` puts its search list into the global scope.
+  [[nodiscard]] static bool opens_global(const loaded_object &object, open_mode mode) noexcept {
+    return mode.global || (object.dynamic.flags_1 & elf::df_1_global) != 0U;
+  }
+
+  /// Makes a linked open visible: load order, global scope, local scopes of existing members, debugger. Everything
+  /// it stores was reserved by `try_link`, so it cannot fail.
+  void commit(object_id root, reloco::span<const object_id> added, open_mode mode) noexcept {
+    const lookup_write_guard<Tag> writing(gate_);
+    loaded_object &top = at(root);
+    top.open_count = 1;
+    bool new_tls = false;
+    for (const object_id id : added) {
+      loaded_object &object = at(id);
+      object.committed = true;
+      object.nodelete = (object.dynamic.flags_1 & elf::df_1_nodelete) != 0U;
+      new_tls = new_tls || object.tls_module != 0U;
+      static_cast<void>(space(top.ns).load_order.try_push_back(id)); // reserved
+      ++adds_;
+    }
+    top.nodelete = top.nodelete || mode.nodelete;
+    // Existing objects of the group also search it from now on (glibc extends their scope the same way).
+    for (const object_id id : reloco::span<const object_id>(top.search_list)) {
+      loaded_object &object = at(id);
+      if (!contains(reloco::span<const object_id>(object.local_scopes), root)) {
+        static_cast<void>(object.local_scopes.try_push_back(root)); // reserved
+      }
+    }
+    if (opens_global(top, mode)) {
+      promote(root);
+    }
+    if (new_tls) {
+      tls_generation().fetch_add(1, std::memory_order_acq_rel);
+    }
+    publish(added);
+  }
+
+  /// Another open of the loaded object `id`.
+  [[nodiscard]] reloco::result<object_id> try_reopen(object_id id, open_mode mode) noexcept {
+    loaded_object &object = at(id);
+    RELOCO_RETURN_IF_ERROR(try_check_openable(object));
+    if (object.open_count == UINT32_MAX) {
+      return reloco::unexpected(reloco::error::capacity_exceeded);
+    }
+    if (object.search_list.empty()) {
+      RELOCO_RETURN_IF_ERROR(try_build_search_list(id, object.search_list)); // so far only a dependency
+    }
+    if (opens_global(object, mode)) {
+      const lookup_write_guard<Tag> writing(gate_);
+      link_namespace &home = space(object.ns);
+      RELOCO_RETURN_IF_ERROR(home.scope.try_reserve(home.scope.size() + object.search_list.size()));
+      promote(id);
+    }
+    ++object.open_count;
+    object.nodelete = object.nodelete || mode.nodelete;
+    return id;
+  }
+
+  /// Appends the members of `root`'s search list that are not global yet to the global scope (room reserved).
+  void promote(object_id root) noexcept {
+    link_namespace &home = space(at(root).ns);
+    for (const object_id id : reloco::span<const object_id>(at(root).search_list)) {
+      loaded_object &object = at(id);
+      if (!object.global) {
+        object.global = true;
+        static_cast<void>(home.scope.try_push_back(id)); // reserved by the caller
+      }
+    }
+  }
+
+  /// `root` and its dependencies, breadth first, each once.
+  [[nodiscard]] reloco::result<void> try_build_search_list(object_id root, reloco::vector<object_id> &list) noexcept {
+    list.clear();
+    RELOCO_RETURN_IF_ERROR(list.try_push_back(root));
+    for (std::size_t index = 0; index < list.size(); ++index) {
+      const loaded_object &object = at(list[index]);
+      for (const object_id dependency : reloco::span<const object_id>(object.needed)) {
+        if (!contains(reloco::span<const object_id>(list), dependency)) {
+          RELOCO_RETURN_IF_ERROR(list.try_push_back(dependency));
+        }
+      }
+    }
+    return {};
+  }
+
+  /// `id`'s search list: its own once opened, else built into `scratch`.
+  [[nodiscard]] reloco::result<reloco::span<const object_id>>
+  try_search_order(object_id id, reloco::vector<object_id> &scratch RELOCO_LIFETIMEBOUND) noexcept {
+    const loaded_object &object = at(id);
+    if (!object.search_list.empty()) {
+      return reloco::span<const object_id>(object.search_list);
+    }
+    RELOCO_RETURN_IF_ERROR(try_build_search_list(id, scratch));
+    return reloco::span<const object_id>(scratch);
+  }
+
+  /// Unmaps the objects of a failed open (never published or committed) and frees their slots.
+  void discard(reloco::span<const object_id> added) noexcept {
+    const lookup_write_guard<Tag> writing(gate_);
+    for (std::size_t index = added.size(); index > 0U; --index) {
+      const object_id id = added[index - 1U];
+      unmap_image<Tag>(ctx_, at(id).image);
+      objects_[id].reset();
+    }
+    trim_slots();
+  }
+
+  /// Drops empty slots at the end of `objects_`.
+  void trim_slots() noexcept {
+    while (!objects_.empty() && !objects_[objects_.size() - 1U]) {
+      objects_.pop_back();
+    }
   }
 
   /// Every non-weak `DT_VERNEED` version of `object` must be defined by the dependency it names.
@@ -587,18 +1048,45 @@ private:
     return elf::try_for_each_version_requirement(object.view(), object.dynamic, check);
   }
 
-  [[nodiscard]] reloco::result<void> try_relocate_object(object_id id) noexcept {
-    const loaded_object &object = at(id);
-    auto resolve = [this, id](std::uint32_t index, const elf::symbol &sym,
-                              symbol_lookup lookup) noexcept -> reloco::result<symbol_binding> {
-      return try_resolve(id, index, sym, lookup);
-    };
+  /// What relocating `object` needs beyond symbols.
+  [[nodiscard]] relocation_context context_for(const loaded_object &object) const noexcept {
     relocation_context context{.tls_self = object.binding_of(elf::symbol{.info = elf::stt_tls}), .cpu = cpu_};
     if constexpr (has_tlsdesc_static) {
       context.tlsdesc_static = std::bit_cast<unsigned long>(&microlinker_tlsdesc_static);
     }
     if constexpr (has_tlsdesc_dynamic) {
       context.tlsdesc_dynamic = std::bit_cast<unsigned long>(&microlinker_tlsdesc_dynamic);
+    }
+    return context;
+  }
+
+  /// Whether `object` may leave its PLT slots for later: it does not insist on immediate binding, and the slots
+  /// after its PLT GOT header are outside RELRO (read-only before the first call). The header itself may be in
+  /// RELRO, as linkers place it with `-z relro -z lazy`: it is written once, before RELRO is protected.
+  [[nodiscard]] static bool can_bind_lazily(const loaded_object &object) noexcept {
+    const elf::dynamic_info &dynamic = object.dynamic;
+    if (dynamic.bind_now() || dynamic.pltgot == 0U || !dynamic.jmprel.present()) {
+      return false;
+    }
+    const elf::table_range &relro = object.image.relro;
+    const unsigned long word = sizeof(unsigned long);
+    const unsigned long first = dynamic.pltgot + plt_header_of<arch::host_arch>.words * word;
+    const unsigned long entry_size = word * (dynamic.jmprel_is_rela ? 3U : 2U);
+    const unsigned long end = first + dynamic.jmprel.size / entry_size * word;
+    return relro.size == 0U || end <= relro.vaddr || first >= relro.vaddr + relro.size;
+  }
+
+  [[nodiscard]] reloco::result<void> try_relocate_object(object_id id, bool lazy) noexcept {
+    loaded_object &object = at(id);
+    auto resolve = [this, id](std::uint32_t index, const elf::symbol &sym,
+                              symbol_lookup lookup) noexcept -> reloco::result<symbol_binding> {
+      return try_resolve(id, index, sym, lookup, resolve_mode::load);
+    };
+    relocation_context context = context_for(object);
+    if constexpr (has_lazy_binding) {
+      context.lazy_plt = lazy;
+      context.plt_resolver = std::bit_cast<unsigned long>(&microlinker_plt_resolve);
+      context.plt_cookie = std::bit_cast<unsigned long>(&object); // boxed: stays put while loaded
     }
     auto applied =
         try_relocate<arch::host_arch>(object.view(), object.dynamic, object.image.load_bias, resolve, context);
@@ -609,35 +1097,101 @@ private:
       }
       return reloco::unexpected(applied.error());
     }
+    object.lazy_slots = applied->lazy;
     return {};
   }
 
-  /// The address a public lookup returns: TLS variables have none without a thread (that is `__tls_get_addr`).
-  [[nodiscard]] static reloco::result<unsigned long> address_of(reloco::result<symbol_binding> binding) noexcept {
-    if (!binding.has_value()) {
-      return reloco::unexpected(binding.error());
+  /// Relocates `id` and resolves its IFUNCs, with its read-only segments opened for that time if it has text
+  /// relocations (`DT_TEXTREL`); a failure leaves them open, which does not matter: the object is discarded.
+  [[nodiscard]] reloco::result<void> try_relocate_text_aware(object_id id, bool lazy) noexcept {
+    loaded_object &object = at(id);
+    const bool text = object.dynamic.text_relocations();
+    if (text) {
+      auto opened = try_set_text_writable<Tag>(ctx_, object.image, true);
+      if (!opened.has_value()) {
+        note("cannot make the text of ");
+        note(object.path_view());
+        note(" writable for its text relocations");
+        return reloco::unexpected(opened.error());
+      }
     }
-    if (binding->tls_module != 0U && binding->address == 0U) {
-      return reloco::unexpected(reloco::error::unsupported_operation);
+    RELOCO_RETURN_IF_ERROR(try_relocate_object(id, lazy));
+    RELOCO_RETURN_IF_ERROR(try_resolve_ifuncs(object));
+    if (text) {
+      RELOCO_RETURN_IF_ERROR(try_set_text_writable<Tag>(ctx_, object.image, false));
     }
-    return binding->address;
+    return {};
   }
 
-  /// What `sym`, defined by `object`, binds to: for an IFUNC, the implementation its resolver picks.
-  [[nodiscard]] symbol_binding bind(const loaded_object &object, const elf::symbol &sym) const noexcept {
+  /// Runs the resolver of each exported IFUNC of the relocated `object` once and keeps the result.
+  [[nodiscard]] reloco::result<void> try_resolve_ifuncs(loaded_object &object) noexcept {
+    const elf::image_view view = object.view();
+    auto count = elf::try_symbol_count(view, object.dynamic);
+    if (count.has_value()) {
+      for (unsigned long index = 1; index < *count; ++index) {
+        const elf::symbol sym = RELOCO_TRY(elf::try_read_symbol(view, object.dynamic, index));
+        if (sym.type() == elf::stt_gnu_ifunc && sym.defined() && sym.binding() != elf::stb_local) {
+          const unsigned long address = call_ifunc_resolver(object.image.runtime(sym.value), cpu_);
+          RELOCO_RETURN_IF_ERROR(object.ifuncs.try_push_back(
+              loaded_object::ifunc_value{.index = static_cast<std::uint32_t>(index & 0xffffffffU), .address = address}));
+        }
+      }
+    } else if (count.error() != reloco::error::unsupported_operation) {
+      return reloco::unexpected(count.error());
+    }
+    object.ifuncs_ready = true;
+    return {};
+  }
+
+  /// A definition found by a lookup, and the object that has it (`no_object` for a builtin).
+  struct RELOCO_COPYABLE definition {
+    symbol_binding binding{};
+    object_id object = no_object;
+  };
+
+  /// The version request of a public lookup: the default version if `version` is empty.
+  [[nodiscard]] static elf::version_request request_of(reloco::string_view version) noexcept {
+    if (version.empty()) {
+      return elf::version_request{};
+    }
+    return elf::version_request{.name = version, .hash = elf::sysv_hash(version)};
+  }
+
+  /// The address a public lookup returns: TLS variables have none without a thread (that is `__tls_get_addr`).
+  [[nodiscard]] static reloco::result<unsigned long> address_of(const reloco::result<definition> &found) noexcept {
+    if (!found.has_value()) {
+      return reloco::unexpected(found.error());
+    }
+    if (found->binding.tls_module != 0U && found->binding.address == 0U) {
+      return reloco::unexpected(reloco::error::unsupported_operation);
+    }
+    return found->binding.address;
+  }
+
+  /// What `sym` (symbol `index`), defined by `object`, binds to: for an IFUNC, the implementation its resolver picks
+  /// (cached once the object is loaded; only references made while it is being relocated call the resolver).
+  [[nodiscard]] symbol_binding bind(const loaded_object &object, std::uint32_t index,
+                                    const elf::symbol &sym) const noexcept {
     symbol_binding binding = object.binding_of(sym);
     if (sym.type() == elf::stt_gnu_ifunc && sym.defined()) {
+      if (object.ifuncs_ready) {
+        for (const loaded_object::ifunc_value &cached : reloco::span<const loaded_object::ifunc_value>(object.ifuncs)) {
+          if (cached.index == index) {
+            binding.address = cached.address;
+            return binding;
+          }
+        }
+      }
       binding.address = call_ifunc_resolver(binding.address, cpu_);
     }
     return binding;
   }
 
-  /// The first definition of `name` in `version` in the global scope (skipping object `skip`, for `COPY`), then
-  /// among the builtins.
-  [[nodiscard]] reloco::result<symbol_binding> try_lookup_scope(reloco::string_view name,
-                                                                const elf::version_request &version,
-                                                                object_id skip = no_object) noexcept {
-    for (const object_id id : reloco::span<const object_id>(scope_)) {
+  /// The first definition of `name` in `version` among the objects `ids`, skipping object `skip` (for `COPY`).
+  [[nodiscard]] reloco::result<definition> try_find_in(reloco::span<const object_id> ids, reloco::string_view name,
+                                                       const elf::version_request &version,
+                                                       object_id skip) const noexcept {
+    for (const object_id id : ids) {
       if (id == skip) {
         continue;
       }
@@ -649,14 +1203,64 @@ private:
         }
         return reloco::unexpected(match.error());
       }
-      return bind(object, match->sym);
+      return definition{.binding = bind(object, match->index, match->sym), .object = id};
     }
+    return reloco::unexpected(reloco::error::not_found);
+  }
+
+  /// `name` among the loader's own symbols, searched after every object.
+  [[nodiscard]] reloco::result<definition> try_find_builtin(reloco::string_view name) const noexcept {
     for (const builtin_symbol &builtin : options_.builtins) {
       if (builtin.name == name) {
-        return symbol_binding{.address = builtin.address, .value = builtin.address};
+        return definition{.binding = symbol_binding{.address = builtin.address, .value = builtin.address}};
       }
     }
     return reloco::unexpected(reloco::error::not_found);
+  }
+
+  /// `name` in the search lists of `from`'s local scopes, in order.
+  [[nodiscard]] reloco::result<definition> try_find_local(const loaded_object &from, reloco::string_view name,
+                                                          const elf::version_request &version,
+                                                          object_id skip) const noexcept {
+    for (const object_id root : reloco::span<const object_id>(from.local_scopes)) {
+      auto found = try_find_in(reloco::span<const object_id>(at(root).search_list), name, version, skip);
+      if (found.has_value() || found.error() != reloco::error::not_found) {
+        return found;
+      }
+    }
+    return reloco::unexpected(reloco::error::not_found);
+  }
+
+  /// What a reference of `requester` binds to: the global scope then its local scopes (the other way round with
+  /// `deepbind`), then the builtins. Skips object `skip` (for `COPY`).
+  [[nodiscard]] reloco::result<definition> try_find_for(object_id requester, reloco::string_view name,
+                                                        const elf::version_request &version,
+                                                        object_id skip) const noexcept {
+    const loaded_object &from = at(requester);
+    const reloco::span<const object_id> global(space(from.ns).scope);
+    auto found = from.deepbind ? try_find_local(from, name, version, skip) : try_find_in(global, name, version, skip);
+    if (found.has_value() || found.error() != reloco::error::not_found) {
+      return found;
+    }
+    found = from.deepbind ? try_find_in(global, name, version, skip) : try_find_local(from, name, version, skip);
+    if (found.has_value() || found.error() != reloco::error::not_found) {
+      return found;
+    }
+    return try_find_builtin(name);
+  }
+
+  /// Records that `requester` bound a symbol of `target`, so `target` stays loaded while `requester` is.
+  [[nodiscard]] reloco::result<void> try_note_binding(object_id requester, object_id target) noexcept {
+    if (target == no_object || target == requester) {
+      return {};
+    }
+    loaded_object &from = at(requester);
+    if (at(target).nodelete || contains(reloco::span<const object_id>(from.needed), target) ||
+        contains(reloco::span<const object_id>(from.reldeps), target)) {
+      return {};
+    }
+    const lookup_write_guard<Tag> writing(gate_); // lazy binding reads `reldeps` (needs_note)
+    return from.reldeps.try_push_back(target);
   }
 
   /**
@@ -694,25 +1298,50 @@ private:
     return elf::version_request{};
   }
 
-  /// Binds reference `index` of `requester`, to `sym` (README: global scope with interposition). A `COPY`
-  /// lookup skips `requester`, whose own definition is the copy's destination.
+  /// Who binds: loading (under the lock, reporting errors), or lazy binding without the lock (read only: a
+  /// binding that needs a new `reldeps` entry fails with `error::try_again`) or with it (silent).
+  enum class resolve_mode : std::uint8_t { load, lazy_reader, lazy_locked };
+
+  /// Whether a binding of `requester` to `target` must be recorded in `requester.reldeps`.
+  [[nodiscard]] bool needs_note(object_id requester, object_id target) const noexcept {
+    if (target == no_object || target == requester) {
+      return false;
+    }
+    const loaded_object &from = at(requester);
+    return !at(target).nodelete && !contains(reloco::span<const object_id>(from.needed), target) &&
+           !contains(reloco::span<const object_id>(from.reldeps), target);
+  }
+
+  /// Binds reference `index` of `requester`, to `sym` (see the file comment for the scopes). A `COPY` lookup skips
+  /// `requester`, whose own definition is the copy's destination.
   [[nodiscard]] reloco::result<symbol_binding> try_resolve(object_id requester, std::uint32_t index,
-                                                           const elf::symbol &sym, symbol_lookup lookup) noexcept {
+                                                           const elf::symbol &sym, symbol_lookup lookup,
+                                                           resolve_mode mode) noexcept {
     const loaded_object &from = at(requester);
     const std::uint8_t visibility = sym.other & 3U; // STV_DEFAULT = 0
     const bool symbolic = (from.dynamic.flags & elf::df_symbolic) != 0U;
     const bool copy = lookup == symbol_lookup::copy;
     if (!copy && sym.defined() && (sym.binding() == elf::stb_local || visibility != 0U || symbolic)) {
-      return bind(from, sym);
+      return bind(from, index, sym);
     }
     const reloco::string_view name = RELOCO_TRY(elf::try_symbol_name(from.view(), from.dynamic, sym));
     const elf::version_request version = RELOCO_TRY(try_requested_version(from, index));
-    auto found = try_lookup_scope(name, version, copy ? requester : no_object);
-    if (found.has_value() || found.error() != reloco::error::not_found) {
-      return found;
+    auto found = try_find_for(requester, name, version, copy ? requester : no_object);
+    if (found.has_value()) {
+      if (mode == resolve_mode::lazy_reader && needs_note(requester, found->object)) {
+        return reloco::unexpected(reloco::error::try_again); // only the lock holder may record it
+      }
+      RELOCO_RETURN_IF_ERROR(try_note_binding(requester, found->object));
+      return found->binding;
+    }
+    if (found.error() != reloco::error::not_found) {
+      return reloco::unexpected(found.error());
     }
     if (sym.binding() == elf::stb_weak) {
       return symbol_binding{};
+    }
+    if (mode != resolve_mode::load) {
+      return reloco::unexpected(reloco::error::not_found); // reported by lazy_binding_failed
     }
     note("undefined symbol ");
     note(name);
@@ -726,23 +1355,24 @@ private:
     return reloco::unexpected(reloco::error::not_found);
   }
 
-  void publish(std::size_t first_new) noexcept {
-    if (!options_.publish_to_debugger || first_new == objects_.size()) {
+  void publish(reloco::span<const object_id> added) noexcept {
+    if (!options_.publish_to_debugger || added.empty()) {
       return;
     }
-    debug_begin(RT_ADD);
-    for (std::size_t index = first_new; index < objects_.size(); ++index) {
-      loaded_object &object = at(id_of(index));
+    r_debug &list = debug_list(at(added[0]).ns); // one open fills one namespace
+    debug_begin(list, RT_ADD);
+    for (const object_id id : added) {
+      loaded_object &object = at(id);
       // link_map is the debugger ABI: raw pointers into the object, which stays put while it is loaded.
       RELOCO_BEGIN_UNSAFE_CODE
       object.debug.l_addr = object.image.load_bias;
       object.debug.l_name = object.path.data(); // never empty, so this is the string's own NUL-terminated buffer
       object.debug.l_ld = std::bit_cast<void *>(object.image.runtime(object.dynamic.dynamic_vaddr));
       RELOCO_END_UNSAFE_CODE
-      debug_append(object.debug);
+      debug_append(list, object.debug);
       object.published = true;
     }
-    debug_end();
+    debug_end(list);
   }
 
   /// Whether `id` is already in `ids`.
@@ -756,17 +1386,17 @@ private:
   }
 
   /**
-   * Initialization order of the objects this load added (ids from `first_new` on): a depth-first post-order from
+   * Initialization order of the objects this load added (`added`): a depth-first post-order from
    * `root` along `DT_NEEDED`, so every object comes after its dependencies, siblings in `DT_NEEDED` order. A
    * dependency cycle is broken where the walk first meets it, as in glibc.
    */
-  [[nodiscard]] reloco::result<void> try_init_order(object_id root, std::size_t first_new,
+  [[nodiscard]] reloco::result<void> try_init_order(object_id root, reloco::span<const object_id> added,
                                                     reloco::sso_vector<object_id, 8> &order) noexcept {
     struct RELOCO_COPYABLE frame {
       object_id id = 0;
       std::size_t next = 0;
     };
-    if (root < first_new) {
+    if (!contains(added, root)) {
       return {};
     }
     reloco::sso_vector<frame, 8> stack(alloc_);
@@ -782,7 +1412,7 @@ private:
         for (const frame &entry : reloco::span<const frame>(stack)) {
           on_stack = on_stack || entry.id == child;
         }
-        if (child >= first_new && !on_stack && !contains(reloco::span<const object_id>(order), child)) {
+        if (contains(added, child) && !on_stack && !contains(reloco::span<const object_id>(order), child)) {
           RELOCO_RETURN_IF_ERROR(stack.try_push_back(frame{.id = child, .next = 0}));
         }
         continue;
@@ -819,8 +1449,9 @@ private:
     for_each_table_entry(object, object.dynamic.init_array, false, call);
   }
 
-  /// Runs every initialized object's `DT_FINI_ARRAY` (in reverse), then `DT_FINI`, latest initialized first.
-  void run_finalizers() noexcept {
+  /// Runs `DT_FINI_ARRAY` (in reverse), then `DT_FINI`, of every initialized object (only those `closing` if
+  /// `only_closing`), latest initialized first.
+  void run_finalizers(bool only_closing) noexcept {
     using fini_function = void (*)();
     const auto call = [](unsigned long address) noexcept {
       RELOCO_BEGIN_UNSAFE_CODE
@@ -831,8 +1462,12 @@ private:
       // Finalizers may load objects; pick the latest initialized one each round rather than a precomputed list.
       loaded_object *latest = nullptr;
       for (std::size_t index = 0; index < objects_.size(); ++index) {
-        loaded_object &candidate = at(id_of(index));
-        if (candidate.initialized && (latest == nullptr || candidate.init_sequence > latest->init_sequence)) {
+        if (!objects_[index]) {
+          continue;
+        }
+        loaded_object &candidate = *objects_[index];
+        if (candidate.initialized && (!only_closing || candidate.closing) &&
+            (latest == nullptr || candidate.init_sequence > latest->init_sequence)) {
           latest = &candidate;
         }
       }
@@ -898,9 +1533,36 @@ private:
       object.tls_static = true;
       tls_max_align_ = alignment > tls_max_align_ ? alignment : tls_max_align_;
     }
-    RELOCO_RETURN_IF_ERROR(tls_modules_.try_push_back(id));
-    object.tls_module = tls_modules_.size();
+    std::size_t slot = 0; // the lowest free module id, as glibc reuses them
+    while (slot < tls_modules_.size() && tls_modules_[slot] != no_object) {
+      ++slot;
+    }
+    if (slot == tls_modules_.size()) {
+      RELOCO_RETURN_IF_ERROR(tls_assigned_.try_reserve(slot + 1U));
+      RELOCO_RETURN_IF_ERROR(tls_modules_.try_push_back(id));
+      RELOCO_RETURN_IF_ERROR(tls_assigned_.try_push_back(0UL)); // reserved
+    }
+    tls_modules_[slot] = id;
+    // The generation the open's commit moves to: DTVs from before it may still hold a previous owner's block.
+    tls_assigned_[slot] = tls_generation().load(std::memory_order_acquire) + 1U;
+    object.tls_module = slot + 1U;
     return {};
+  }
+
+  /// Frees `object`'s module id (its blocks in threads are freed when each thread next updates its DTV).
+  void release_tls_module(loaded_object &object) noexcept {
+    if (object.tls_module != 0U) {
+      tls_modules_[object.tls_module - 1U] = no_object;
+      object.tls_module = 0;
+    }
+  }
+
+  /// Drops free module ids at the end, down to `floor` ids.
+  void trim_tls_modules(std::size_t floor) noexcept {
+    while (tls_modules_.size() > floor && tls_modules_[tls_modules_.size() - 1U] == no_object) {
+      tls_modules_.pop_back();
+      tls_assigned_.pop_back();
+    }
   }
 
   /// Rounds `value` up to `align` (a power of two).
@@ -1023,6 +1685,9 @@ private:
     }
     dtv_of(tp) = dtv;
     for (std::size_t module = 1; module <= tls_modules_.size(); ++module) {
+      if (tls_modules_[module - 1U] == no_object) {
+        continue;
+      }
       const loaded_object &object = at(tls_modules_[module - 1U]);
       if (!object.tls_static) {
         continue;
@@ -1055,21 +1720,74 @@ private:
     RELOCO_END_UNSAFE_CODE
   }
 
-  void release_dynamic_tls_locked(unsigned long tp) noexcept {
-    word_type *const dtv = dtv_of(tp);
+  /// Whether `address` lies in the static TLS allocation of the thread whose DTV is `dtv`.
+  [[nodiscard]] static bool in_static_area(const word_type *dtv, unsigned long address) noexcept {
+    // dtv[-3] / dtv[-2]: the thread allocation's start and size (the DTV header, see tls.hpp).
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    return address - dtv[-3] < dtv[-2];
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+  }
+
+  /**
+   * Allocates and initializes a dynamic TLS block for `object`. Two words before the block record the allocation
+   * (its start and size), so the block can be freed after its module is gone.
+   */
+  [[nodiscard]] reloco::result<unsigned long> try_allocate_dynamic_block(const loaded_object &object) noexcept {
+    const std::size_t size = RELOCO_TRY(reloco::try_from<std::size_t>(object.image.tls.memsz));
+    const std::size_t declared = RELOCO_TRY(reloco::try_from<std::size_t>(object.image.tls.align));
+    const std::size_t align = declared > word_size ? declared : word_size;
+    const std::size_t header = align > 2U * word_size ? align : 2U * word_size; // both powers of two
+    const std::size_t total = RELOCO_TRY(reloco::checked_add(header, size));
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const reloco::mem_block block = RELOCO_TRY(alloc_.allocate(total, align));
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    const unsigned long address = std::bit_cast<unsigned long>(block.ptr) + header;
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    auto *const words = std::bit_cast<word_type *>(address);
+    words[-2] = std::bit_cast<unsigned long>(block.ptr);
+    words[-1] = total;
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+    initialize_block(object, address);
+    return address;
+  }
+
+  /// Frees a block from `try_allocate_dynamic_block`.
+  void free_dynamic_block(unsigned long address) noexcept {
+    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    const auto *const words = std::bit_cast<const word_type *>(address);
+    alloc_.deallocate(std::bit_cast<void *>(words[-2]), words[-1]);
+    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_END_UNSAFE_CODE
+  }
+
+  /// Frees the dynamic blocks in DTV slots `1..dtv[-1]` for which `stale(module)` holds, and clears those slots.
+  template <typename Stale> void release_dynamic_blocks(word_type *dtv, const Stale &stale) noexcept {
     RELOCO_BEGIN_UNSAFE_CODE
     RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
     const std::size_t slots = dtv[-1];
-    for (std::size_t module = 1; module <= slots && module <= tls_modules_.size(); ++module) {
-      const loaded_object &object = at(tls_modules_[module - 1U]);
-      if (!object.tls_static && dtv[module] != 0U) {
-        const std::size_t size = static_cast<std::size_t>(object.image.tls.memsz);
-        alloc_.deallocate(std::bit_cast<void *>(dtv[module]), size == 0U ? 1U : size);
+    for (std::size_t module = 1; module <= slots; ++module) {
+      if (dtv[module] != 0U && stale(module)) {
+        if (!in_static_area(dtv, dtv[module])) {
+          free_dynamic_block(dtv[module]);
+        }
         dtv[module] = 0;
       }
     }
     RELOCO_END_UNSAFE_BUFFER_USAGE
     RELOCO_END_UNSAFE_CODE
+  }
+
+  void release_dynamic_tls_locked(unsigned long tp) noexcept {
+    word_type *const dtv = dtv_of(tp);
+    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    // Only dynamic blocks: the static ones live in the thread's allocation until free_thread_tls.
+    release_dynamic_blocks(dtv, [dtv](std::size_t module) noexcept { return !in_static_area(dtv, dtv[module]); });
+    RELOCO_END_UNSAFE_BUFFER_USAGE
   }
 
   void free_thread_tls_locked(unsigned long tp) noexcept {
@@ -1086,10 +1804,16 @@ private:
   /// `__tls_get_addr`'s slow path: grow the DTV, allocate a dynamic block, bring the generation up to date.
   void *tls_slow(unsigned long tp, unsigned long module, unsigned long offset) & noexcept RELOCO_LIFETIMEBOUND {
     const loader_lock_guard<Tag> guard(lock_);
-    RELOCO_ASSERT(module != 0U && module <= tls_modules_.size(), "__tls_get_addr: unknown TLS module");
+    RELOCO_ASSERT(module != 0U && module <= tls_modules_.size() && tls_modules_[module - 1U] != no_object,
+                  "__tls_get_addr: unknown TLS module");
     word_type *dtv = dtv_of(tp);
     RELOCO_BEGIN_UNSAFE_CODE
     RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    // Blocks of modules unloaded (or whose id was reassigned) since this DTV was last brought up to date.
+    const unsigned long seen = dtv[0];
+    release_dynamic_blocks(dtv, [this, seen](std::size_t slot) noexcept {
+      return slot > tls_modules_.size() || tls_modules_[slot - 1U] == no_object || tls_assigned_[slot - 1U] > seen;
+    });
     if (module > dtv[-1]) {
       auto grown = try_allocate_dtv(tls_modules_.size() + 8U);
       RELOCO_ASSERT(grown.has_value(), "__tls_get_addr: out of memory for the DTV");
@@ -1104,13 +1828,9 @@ private:
       dtv_of(tp) = dtv;
     }
     if (dtv[module] == 0U) {
-      const loaded_object &object = at(tls_modules_[module - 1U]);
-      const std::size_t size = static_cast<std::size_t>(object.image.tls.memsz);
-      const std::size_t align = object.image.tls.align == 0U ? 1U : static_cast<std::size_t>(object.image.tls.align);
-      auto block = alloc_.allocate(size == 0U ? 1U : size, align);
+      auto block = try_allocate_dynamic_block(at(tls_modules_[module - 1U]));
       RELOCO_ASSERT(block.has_value(), "__tls_get_addr: out of memory for a TLS block");
-      dtv[module] = std::bit_cast<unsigned long>(block->ptr);
-      initialize_block(object, dtv[module]);
+      dtv[module] = *block;
     }
     dtv[0] = tls_generation().load(std::memory_order_acquire);
     return std::bit_cast<void *>(dtv[module] + offset);
@@ -1145,6 +1865,184 @@ private:
     self_of(self).lock_.fork_child();
   }
 
+  /// Copies `error_` (or, if it is empty and `fallback` is not, `fallback`) into `out`, NUL-terminated, truncated.
+  void copy_error(reloco::span<char> out, reloco::string_view fallback = {}) const noexcept {
+    const reloco::string_view text = error_.empty() ? fallback : error_.view();
+    if (out.empty()) {
+      return;
+    }
+    const std::size_t length = text.size() < out.size() - 1U ? text.size() : out.size() - 1U;
+    for (std::size_t index = 0; index < length; ++index) {
+      out[index] = text[index];
+    }
+    out[length] = '\0';
+  }
+
+  /// The object whose handle (`link_map`) is `handle`.
+  [[nodiscard]] reloco::result<object_id> find_handle(unsigned long handle) const noexcept {
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (objects_[index] && std::bit_cast<unsigned long>(&objects_[index]->debug) == handle) {
+        return id_of(index);
+      }
+    }
+    return reloco::unexpected(reloco::error::invalid_argument);
+  }
+
+  // Each libc entry point holds the (recursive) lock across the operation and the copy of its message.
+  static unsigned long hook_open(void *self, long lmid, reloco::string_view name, unsigned mode,
+                                 reloco::span<char> error) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    // LM_ID_NEWLM is -1; any other negative or oversized id names no namespace.
+    namespace_id ns = new_namespace;
+    if (lmid != -1L) {
+      auto converted = reloco::try_from<namespace_id>(lmid);
+      ns = converted.has_value() && *converted != new_namespace ? *converted : new_namespace - 1U;
+    }
+    auto id = ld.try_open(name,
+                          open_mode{.global = (mode & MICROLINKER_OPEN_GLOBAL) != 0U,
+                                    .nodelete = (mode & MICROLINKER_OPEN_NODELETE) != 0U,
+                                    .noload = (mode & MICROLINKER_OPEN_NOLOAD) != 0U,
+                                    .deepbind = (mode & MICROLINKER_OPEN_DEEPBIND) != 0U,
+                                    .lazy = (mode & MICROLINKER_OPEN_LAZY) != 0U},
+                          ns);
+    if (!id.has_value()) {
+      ld.copy_error(error);
+      return 0;
+    }
+    return std::bit_cast<unsigned long>(&ld.at(*id).debug);
+  }
+  static int hook_close(void *self, unsigned long handle, reloco::span<char> error) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    auto id = ld.find_handle(handle);
+    auto closed = id.has_value() ? ld.try_close(*id) : reloco::result<void>(reloco::unexpected(id.error()));
+    if (!closed.has_value()) {
+      ld.copy_error(error, "invalid handle");
+      return -1;
+    }
+    return 0;
+  }
+  static unsigned long hook_symbol(void *self, unsigned long handle, reloco::string_view name,
+                                   reloco::string_view version, unsigned long caller,
+                                   reloco::span<char> error) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    ld.error_.clear();
+    reloco::result<unsigned long> found = reloco::unexpected(reloco::error::invalid_argument);
+    if (handle == 0U) {
+      // The caller's own namespace; the base one for code outside any loaded object (the program, libc, ...).
+      auto from = ld.find_containing(caller);
+      found = ld.try_lookup(name, version, from.has_value() ? ld.at(*from).ns : base_namespace);
+    } else if (handle == ~0UL) {
+      found = ld.try_lookup_next(caller, name, version);
+    } else {
+      auto id = ld.find_handle(handle);
+      if (id.has_value()) {
+        found = ld.try_lookup_in(*id, name, version);
+      }
+    }
+    if (!found.has_value()) {
+      if (found.error() == reloco::error::invalid_argument) {
+        ld.note("invalid handle");
+      } else if (found.error() == reloco::error::unsupported_operation) {
+        ld.note("thread-local symbol ");
+        ld.note(name);
+        ld.note(" has no address of its own (not supported yet)");
+      } else {
+        ld.note("undefined symbol ");
+        ld.note(name);
+      }
+      ld.copy_error(error);
+      return 0;
+    }
+    return *found;
+  }
+  static bool hook_address(void *self, unsigned long address, address_info &info) noexcept {
+    auto found = self_of(self).try_find_address(address);
+    if (!found.has_value()) {
+      return false;
+    }
+    info = *found;
+    return true;
+  }
+  /// Binds PLT slot `index` of the object `cookie` names (its address, stored by `try_relocate_object`).
+  [[nodiscard]] reloco::result<unsigned long> try_bind_lazy(unsigned long cookie, unsigned long index,
+                                                            resolve_mode mode) noexcept {
+    // The cookie is the object's own address, which the PLT GOT header got from this loader; calling through a
+    // PLT of the object means it is loaded.
+    RELOCO_BEGIN_UNSAFE_CODE
+    const loaded_object &object = *std::bit_cast<const loaded_object *>(cookie);
+    RELOCO_END_UNSAFE_CODE
+    const object_id requester = object.id;
+    auto resolve = [this, requester, mode](std::uint32_t symbol, const elf::symbol &sym,
+                                           symbol_lookup lookup) noexcept -> reloco::result<symbol_binding> {
+      return try_resolve(requester, symbol, sym, lookup, mode);
+    };
+    return try_bind_lazy_slot<arch::host_arch>(object.view(), object.dynamic, object.image.load_bias, index, resolve,
+                                               context_for(object));
+  }
+
+  /// A PLT slot that cannot be bound: there is no caller to report to, so report it as glibc does and terminate.
+  [[noreturn]] void lazy_binding_failed(unsigned long cookie, unsigned long index) noexcept {
+    RELOCO_BEGIN_UNSAFE_CODE
+    const loaded_object &object = *std::bit_cast<const loaded_object *>(cookie);
+    RELOCO_END_UNSAFE_CODE
+    reloco::string_view name = "?";
+    const elf::image_view view = object.view();
+    const bool rela = object.dynamic.jmprel_is_rela;
+    const unsigned long entry_size = view.word_size() * (rela ? 3UL : 2UL);
+    auto at_entry = detail::try_record_address(object.dynamic.jmprel, index, entry_size);
+    auto entry = at_entry.has_value() ? detail::try_read_relocation(view, *at_entry, rela)
+                                      : reloco::result<detail::relocation>(reloco::unexpected(at_entry.error()));
+    if (entry.has_value()) {
+      auto sym = elf::try_read_symbol(view, object.dynamic, entry->symbol);
+      auto text = sym.has_value() ? elf::try_symbol_name(view, object.dynamic, *sym)
+                                  : reloco::result<reloco::string_view>(reloco::unexpected(sym.error()));
+      name = text.has_value() ? *text : name;
+    }
+    microfmt::buffer_sink<log::line_capacity> line;
+    const microfmt::sink out = line.as_sink();
+    microfmt::format_to(out, "microlinker: symbol lookup error: {}: undefined symbol: {}\n", object.path_view(), name);
+    traits::debug_write(ctx_, line.view());
+    traits::terminate(ctx_, 127);
+  }
+
+  static unsigned long hook_plt_fixup(void *self, unsigned long cookie, unsigned long index) noexcept {
+    loader &ld = self_of(self);
+    reloco::result<unsigned long> bound = reloco::unexpected(reloco::error::try_again);
+    if (!ld.lock_.held_by_current_thread()) { // the lock holder (an initializer, say) already excludes writers
+      ld.gate_.enter_read();
+      bound = ld.try_bind_lazy(cookie, index, resolve_mode::lazy_reader);
+      ld.gate_.exit_read();
+    }
+    if (!bound.has_value() && bound.error() == reloco::error::try_again) {
+      // The binding needs bookkeeping only the lock holder may do (a new `reldeps` entry): bind again under it.
+      const loader_lock_guard<Tag> guard(ld.lock_);
+      bound = ld.try_bind_lazy(cookie, index, resolve_mode::lazy_locked);
+    }
+    if (!bound.has_value()) {
+      ld.lazy_binding_failed(cookie, index);
+    }
+    return *bound;
+  }
+
+  static long hook_address_namespace(void *self, unsigned long address) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    auto id = ld.find_containing(address);
+    return id.has_value() ? static_cast<long>(ld.at(*id).ns) : -1L;
+  }
+  static long hook_handle_namespace(void *self, unsigned long handle) noexcept {
+    loader &ld = self_of(self);
+    const loader_lock_guard<Tag> guard(ld.lock_);
+    auto id = ld.find_handle(handle);
+    return id.has_value() ? static_cast<long>(ld.at(*id).ns) : -1L;
+  }
+  static int hook_iterate_phdr(void *self, int (*visit)(const phdr_info &, void *) noexcept, void *data) noexcept {
+    return self_of(self).for_each_phdr([visit, data](const phdr_info &info) noexcept { return visit(info, data); });
+  }
+
   static constexpr loader_hooks hooks_{
       .tls_slow = &hook_tls_slow,
       .allocate_tls = &hook_allocate_tls,
@@ -1153,40 +2051,249 @@ private:
       .fork_prepare = &hook_fork_prepare,
       .fork_parent = &hook_fork_parent,
       .fork_child = &hook_fork_child,
+      .open = &hook_open,
+      .close = &hook_close,
+      .symbol = &hook_symbol,
+      .address = &hook_address,
+      .iterate_phdr = &hook_iterate_phdr,
+      .address_namespace = &hook_address_namespace,
+      .plt_fixup = &hook_plt_fixup,
+      .handle_namespace = &hook_handle_namespace,
   };
 
-  /// Unpublishes, unmaps and forgets objects `first` onwards, last loaded first.
-  void unload_from(std::size_t first) noexcept {
-    bool any_published = false;
-    for (std::size_t index = first; index < objects_.size(); ++index) {
-      any_published = any_published || objects_[index]->published;
+  /// Takes namespace `ns`'s closing objects out of its debugger list, as one change.
+  void unpublish_closing(namespace_id ns) noexcept {
+    bool any = false;
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      any = any || (objects_[index] && objects_[index]->ns == ns && objects_[index]->closing &&
+                    objects_[index]->published);
     }
-    if (any_published) {
-      debug_begin(RT_DELETE);
+    if (!any) {
+      return;
     }
-    for (std::size_t index = objects_.size(); index > first; --index) {
-      loaded_object &object = at(id_of(index - 1U));
-      if (object.published) {
-        debug_remove(object.debug);
-        object.published = false;
+    r_debug &list = debug_list(ns);
+    debug_begin(list, RT_DELETE);
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (objects_[index] && objects_[index]->ns == ns && objects_[index]->closing && objects_[index]->published) {
+        debug_remove(list, objects_[index]->debug);
+        objects_[index]->published = false;
       }
+    }
+    debug_end(list);
+  }
+
+  /// One link-map namespace: its global scope, its load order and its debugger list. Boxed (except the base one,
+  /// which the loader holds), so `debug` keeps its address while debuggers follow the chain.
+  class RELOCO_OWNER link_namespace {
+  public:
+    explicit link_namespace(reloco::allocator_ref alloc) noexcept : scope(alloc), load_order(alloc) {}
+    link_namespace(const link_namespace &) = delete;
+    link_namespace(link_namespace &&) = delete;
+    link_namespace &operator=(const link_namespace &) = delete;
+    link_namespace &operator=(link_namespace &&) = delete;
+    ~link_namespace() = default;
+
+    r_debug_extended debug{};                    ///< Unused in the base namespace, whose list is `_r_debug`.
+    reloco::sso_vector<object_id, 8> scope;      ///< The global scope, in lookup order.
+    reloco::sso_vector<object_id, 8> load_order; ///< Committed objects in load order (`for_each_phdr`).
+    bool chained = false;                        ///< `debug` is in the debugger's namespace chain.
+  };
+
+  [[nodiscard]] bool namespace_live(namespace_id ns) const noexcept {
+    return ns == base_namespace || (ns <= namespaces_.size() && namespaces_[ns - 1U]);
+  }
+
+  /// Namespace `ns`, which must be live.
+  [[nodiscard]] link_namespace &space(namespace_id ns) & noexcept RELOCO_LIFETIMEBOUND {
+    return ns == base_namespace ? base_space_ : *namespaces_[ns - 1U];
+  }
+  [[nodiscard]] const link_namespace &space(namespace_id ns) const & noexcept RELOCO_LIFETIMEBOUND {
+    return ns == base_namespace ? base_space_ : *namespaces_[ns - 1U];
+  }
+  link_namespace &space(namespace_id ns) && = delete;
+
+  /// The debugger list of namespace `ns`.
+  [[nodiscard]] r_debug &debug_list(namespace_id ns) & noexcept RELOCO_LIFETIMEBOUND {
+    return ns == base_namespace ? _r_debug : space(ns).debug.base;
+  }
+
+  /// Starts an empty namespace in the lowest free id, within the backend's limit.
+  [[nodiscard]] reloco::result<namespace_id> try_create_namespace() noexcept {
+    std::size_t slot = 0;
+    std::size_t live_count = 1; // the base namespace
+    for (std::size_t index = 0; index < namespaces_.size(); ++index) {
+      if (namespaces_[index]) {
+        ++live_count;
+      } else if (slot == 0U) {
+        slot = index + 1U;
+      }
+    }
+    if (live_count >= os::namespace_limit<Tag>()) {
+      note("no more namespaces available");
+      return reloco::unexpected(reloco::error::resource_exhausted);
+    }
+    if (slot == 0U) {
+      const lookup_write_guard<Tag> writing(gate_);
+      RELOCO_RETURN_IF_ERROR(namespaces_.try_reserve(namespaces_.size() + 1U));
+    }
+    auto created = reloco::unique_ptr<link_namespace>::try_allocate(alloc_, alloc_);
+    if (!created.has_value()) {
+      return reloco::unexpected(created.error());
+    }
+    {
+      const lookup_write_guard<Tag> writing(gate_);
+      if (slot == 0U) {
+        RELOCO_RETURN_IF_ERROR(namespaces_.try_push_back(std::move(*created))); // reserved
+        slot = namespaces_.size();
+      } else {
+        namespaces_[slot - 1U] = std::move(*created);
+      }
+    }
+    const auto ns = static_cast<namespace_id>(slot & 0xffffffffU); // at most namespace_limit, far below 2^32
+    if (options_.publish_to_debugger) {
+      debug_link_namespace(space(ns).debug);
+      space(ns).chained = true;
+    }
+    return ns;
+  }
+
+  /// Ends the empty namespace `ns`.
+  void drop_namespace(namespace_id ns) noexcept {
+    if (ns == base_namespace || !namespace_live(ns)) {
+      return;
+    }
+    if (space(ns).chained) {
+      debug_unlink_namespace(space(ns).debug);
+    }
+    const lookup_write_guard<Tag> writing(gate_);
+    namespaces_[ns - 1U].reset();
+    while (!namespaces_.empty() && !namespaces_[namespaces_.size() - 1U]) {
+      namespaces_.pop_back();
+    }
+  }
+
+  /**
+   * Unloads every object nothing keeps loaded: not open, not `nodelete`, and not reachable from such an object
+   * through `needed` or `reldeps`. Their finalizers run first, latest initialized first; a finalizer that closes
+   * objects itself only schedules another sweep.
+   */
+  void collect() noexcept {
+    if (collecting_) {
+      collect_again_ = true;
+      return;
+    }
+    collecting_ = true;
+    do {
+      collect_again_ = false;
+      mark_reachable();
+      bool any = false;
+      for (std::size_t index = 0; index < objects_.size(); ++index) {
+        if (objects_[index] && !objects_[index]->reachable) {
+          objects_[index]->closing = true;
+          any = true;
+        }
+      }
+      if (!any) {
+        break;
+      }
+      run_finalizers(true);
+      unload_closing();
+    } while (collect_again_);
+    collecting_ = false;
+  }
+
+  /// Sets `reachable` on every object that must stay loaded. Iterates to a fixed point instead of keeping a work
+  /// list, so the sweep never allocates and cannot fail.
+  void mark_reachable() noexcept {
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (objects_[index]) {
+        loaded_object &object = *objects_[index];
+        object.reachable = !object.committed || object.open_count != 0U || object.nodelete;
+      }
+    }
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (std::size_t index = 0; index < objects_.size(); ++index) {
+        if (!objects_[index] || !objects_[index]->reachable) {
+          continue;
+        }
+        const loaded_object &object = *objects_[index];
+        for (const reloco::span<const object_id> edges :
+             {reloco::span<const object_id>(object.needed), reloco::span<const object_id>(object.reldeps)}) {
+          for (const object_id id : edges) {
+            if (!at(id).reachable) {
+              at(id).reachable = true;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Unpublishes, unmaps and forgets every `closing` object, after removing it from the scopes of the rest.
+  void unload_closing() noexcept {
+    const lookup_write_guard<Tag> writing(gate_);
+    const auto survives = [this](object_id id) noexcept { return !at(id).closing; };
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (objects_[index] && !objects_[index]->closing) {
+        loaded_object &object = *objects_[index];
+        object.local_scopes.retain(survives);
+        if (object.loaded_by != no_object && at(object.loaded_by).closing) {
+          object.loaded_by = no_object;
+        }
+      }
+    }
+    for (namespace_id ns = 0; ns <= namespaces_.size(); ++ns) {
+      if (namespace_live(ns)) {
+        space(ns).scope.retain(survives);
+        space(ns).load_order.retain(survives);
+        unpublish_closing(ns);
+      }
+    }
+    bool released_tls = false;
+    for (std::size_t index = objects_.size(); index > 0U; --index) {
+      const object_id id = id_of(index - 1U);
+      if (!live(id) || !at(id).closing) {
+        continue;
+      }
+      loaded_object &object = at(id);
+      released_tls = released_tls || object.tls_module != 0U;
+      release_tls_module(object);
       unmap_image<Tag>(ctx_, object.image);
+      objects_[id].reset();
+      ++subs_;
     }
-    if (any_published) {
-      debug_end();
+    trim_slots();
+    for (namespace_id ns = 1; ns <= namespaces_.size(); ++ns) {
+      if (namespace_live(ns) && space(ns).load_order.empty()) {
+        drop_namespace(ns); // its last object is gone
+      }
     }
-    objects_.truncate(first);
+    if (released_tls) {
+      // Every thread's DTV is out of date now: its next TLS access frees the unloaded modules' blocks.
+      tls_generation().fetch_add(1, std::memory_order_acq_rel);
+    }
   }
 
   reloco::value_ref<context_type> ctx_;
   reloco::allocator_ref alloc_{};
   loader_options options_{};
   loader_lock<Tag> lock_;
+  lookup_gate<Tag> gate_; ///< Lazy binding reads lookup state without the lock; changes to it go through here.
   reloco::vector<reloco::unique_ptr<loaded_object>> objects_;
-  reloco::sso_vector<object_id, 8> scope_;
   reloco::inline_string<error_capacity> error_{};
   std::uint32_t init_counter_ = 0;
-  reloco::sso_vector<object_id, 4> tls_modules_; ///< Module id m is tls_modules_[m - 1].
+  link_namespace base_space_;                                 ///< The base namespace.
+  reloco::vector<reloco::unique_ptr<link_namespace>> namespaces_; ///< Namespace n is namespaces_[n - 1]; null when free.
+  std::uint64_t adds_ = 0;
+  std::uint64_t subs_ = 0;
+  bool collecting_ = false;    ///< `collect` is running (a finalizer may close objects).
+  bool collect_again_ = false; ///< A close inside `collect` asks for another sweep.
+  reloco::sso_vector<object_id, 4> tls_modules_; ///< Module id m is tls_modules_[m - 1]; `no_object` when free.
+  /// Generation at which each module id was last assigned: a DTV older than that holds a previous owner's block.
+  reloco::sso_vector<unsigned long, 4> tls_assigned_;
   tls::static_tls_layout<arch::host_arch> tls_layout_{};
   std::size_t tls_max_align_ = 1;
   bool tls_frozen_ = false; ///< Thread TLS exists: the static area can no longer grow.

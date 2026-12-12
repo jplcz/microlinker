@@ -7,19 +7,21 @@
 #include <reloco/detail/assert.hpp>
 
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 
 extern "C" {
 
-// Constant-initialized: debuggers may read it before the loader runs any code.
+// Constant-initialized: debuggers may read it before the loader runs any code. `_r_debug` names its first
+// member, as in glibc, so a version-2 debugger finds `r_next` right after it.
 // NOLINTNEXTLINE(reloco-mutable-global): ABI-mandated, debugger-visible rendezvous structure.
-constinit r_debug _r_debug{
-    .r_version = 0,
-    .r_map = nullptr,
-    .r_brk = 0,
-    .r_state = RT_CONSISTENT,
-    .r_ldbase = 0,
+constinit r_debug_extended _r_debug_extended{
+    .base = {.r_version = 0, .r_map = nullptr, .r_brk = 0, .r_state = RT_CONSISTENT, .r_ldbase = 0},
+    .r_next = nullptr,
 };
+static_assert(offsetof(r_debug_extended, base) == 0);
+// NOLINTNEXTLINE(reloco-mutable-global): the same storage under the name debuggers look up.
+extern r_debug _r_debug __attribute__((alias("_r_debug_extended")));
 
 // noinline + the empty asm keep a real, callable function at a stable address for the debugger's breakpoint.
 __attribute__((noinline, used)) void _dl_debug_state() noexcept { __asm__ volatile("" ::: "memory"); }
@@ -34,30 +36,35 @@ void debug_initialize(std::uintptr_t loader_base) noexcept {
   _r_debug.r_brk = std::bit_cast<std::uintptr_t>(&_dl_debug_state);
   _r_debug.r_state = RT_CONSISTENT;
   _r_debug.r_ldbase = loader_base;
+  _r_debug_extended.r_next = nullptr;
 }
 
-void debug_begin(r_debug_state state) noexcept {
+void debug_begin(r_debug &list, r_debug_state state) noexcept {
   RELOCO_ASSERT(state != RT_CONSISTENT, "debug_begin: use debug_end to mark the list consistent");
-  _r_debug.r_state = state;
+  list.r_state = state;
   _dl_debug_state();
 }
 
-void debug_end() noexcept {
-  _r_debug.r_state = RT_CONSISTENT;
+void debug_begin(r_debug_state state) noexcept { debug_begin(_r_debug, state); }
+
+void debug_end(r_debug &list) noexcept {
+  list.r_state = RT_CONSISTENT;
   _dl_debug_state();
 }
+
+void debug_end() noexcept { debug_end(_r_debug); }
 
 // The image list is the debugger ABI: an intrusive doubly linked list of raw pointers that debuggers walk.
 RELOCO_BEGIN_UNSAFE_CODE
 
-void debug_append(link_map &map) noexcept {
+void debug_append(r_debug &list, link_map &map) noexcept {
   map.l_next = nullptr;
   map.l_prev = nullptr;
-  if (_r_debug.r_map == nullptr) {
-    _r_debug.r_map = &map;
+  if (list.r_map == nullptr) {
+    list.r_map = &map;
     return;
   }
-  link_map *tail = _r_debug.r_map;
+  link_map *tail = list.r_map;
   while (tail->l_next != nullptr) {
     tail = tail->l_next;
   }
@@ -65,17 +72,48 @@ void debug_append(link_map &map) noexcept {
   map.l_prev = tail;
 }
 
-void debug_remove(link_map &map) noexcept {
+void debug_append(link_map &map) noexcept { debug_append(_r_debug, map); }
+
+void debug_remove(r_debug &list, link_map &map) noexcept {
   if (map.l_prev != nullptr) {
     map.l_prev->l_next = map.l_next;
-  } else if (_r_debug.r_map == &map) {
-    _r_debug.r_map = map.l_next;
+  } else if (list.r_map == &map) {
+    list.r_map = map.l_next;
   }
   if (map.l_next != nullptr) {
     map.l_next->l_prev = map.l_prev;
   }
   map.l_next = nullptr;
   map.l_prev = nullptr;
+}
+
+void debug_remove(link_map &map) noexcept { debug_remove(_r_debug, map); }
+
+void debug_link_namespace(r_debug_extended &ns) noexcept {
+  ns.base = r_debug{.r_version = 2,
+                    .r_map = nullptr,
+                    .r_brk = std::bit_cast<std::uintptr_t>(&_dl_debug_state),
+                    .r_state = RT_CONSISTENT,
+                    .r_ldbase = _r_debug.r_ldbase};
+  ns.r_next = nullptr;
+  r_debug_extended *tail = &_r_debug_extended;
+  while (tail->r_next != nullptr) {
+    tail = tail->r_next;
+  }
+  tail->r_next = &ns;
+  _r_debug.r_version = 2; // never lowered again: a debugger may have cached it
+  _dl_debug_state();
+}
+
+void debug_unlink_namespace(r_debug_extended &ns) noexcept {
+  for (r_debug_extended *previous = &_r_debug_extended; previous->r_next != nullptr; previous = previous->r_next) {
+    if (previous->r_next == &ns) {
+      previous->r_next = ns.r_next;
+      break;
+    }
+  }
+  ns.r_next = nullptr;
+  _dl_debug_state();
 }
 
 RELOCO_END_UNSAFE_CODE
