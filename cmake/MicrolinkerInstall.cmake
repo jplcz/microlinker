@@ -8,6 +8,8 @@ set(JPLCZ_MICROLINKER_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/jplcz_micr
     "Install destination for the jplcz_microlinker CMake package (relative to CMAKE_INSTALL_PREFIX)")
 
 set(_jplcz_microlinker_install_targets jplcz_microlinker)
+list(APPEND _jplcz_microlinker_install_targets jplcz_microlinker_runtime)
+set_target_properties(jplcz_microlinker_runtime PROPERTIES EXPORT_NAME runtime)
 if(TARGET jplcz_microlinker_os_linux)
     list(APPEND _jplcz_microlinker_install_targets jplcz_microlinker_os_linux)
 endif()

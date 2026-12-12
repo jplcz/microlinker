@@ -10,23 +10,34 @@
 #include <microlinker/arch/host.hpp>
 #include <microlinker/config.hpp>
 #include <microlinker/elf/constants.hpp>
+#include <microlinker/elf/dynamic.hpp>
 #include <microlinker/elf/elf_file.hpp>
+#include <microlinker/elf/image_view.hpp>
+#include <microlinker/elf/symbols.hpp>
 #include <microlinker/loader_config.hpp>
 #include <microlinker/log.hpp>
 #include <microlinker/os/backend.hpp>
 #include <microlinker/os/backend_archetype.hpp>
 #include <microlinker/panic.hpp>
+#include <microlinker/rtld/allocator.hpp>
 #include <microlinker/rtld/debug.hpp>
+#include <microlinker/rtld/lock.hpp>
+#include <microlinker/rtld/map.hpp>
+#include <microlinker/rtld/memory.hpp>
+#include <microlinker/rtld/relocate.hpp>
+#include <microlinker/rtld_abi.h>
 #include <microlinker/tls/static_tls.hpp>
 
 #if defined(__linux__)
 #include <microlinker/os/linux.hpp>
 #endif
 
+#include <reloco/allocator.hpp>
 #include <reloco/error.hpp>
 #include <reloco/value_ref.hpp>
 
 #include <cstddef>
+#include <cstdint>
 
 template class microlinker::tls::static_tls_layout<microlinker::arch::arch_id::x86>;
 template class microlinker::tls::static_tls_layout<microlinker::arch::arch_id::x86_64>;
@@ -36,6 +47,8 @@ template class microlinker::tls::static_tls_layout<microlinker::arch::arch_id::r
 template class microlinker::tls::static_tls_layout<microlinker::arch::arch_id::riscv64>;
 
 template class microlinker::log::logger<microlinker::os::archetype_backend_tag>;
+template class microlinker::rtld::loader_lock<microlinker::os::archetype_backend_tag>;
+template class microlinker::rtld::loader_heap<microlinker::os::archetype_backend_tag>;
 
 namespace microlinker::header_check {
 
@@ -48,6 +61,25 @@ void instantiate(reloco::value_ref<os::os_backend_traits<os::archetype_backend_t
   logger.warn("{:#x}", 0x10U);
   logger.error("{}", true);
   install_panic_backend<os::archetype_backend_tag>(ctx);
+}
+
+/// Instantiates the mapper and the relocator against the archetype backend.
+reloco::result<std::size_t> instantiate_loader(
+    reloco::value_ref<os::os_backend_traits<os::archetype_backend_tag>::context_type> ctx,
+    os::os_backend_traits<os::archetype_backend_tag>::file_type file, const elf::elf_file &elf) noexcept {
+  rtld::loader_lock<os::archetype_backend_tag> lock(ctx);
+  const rtld::loader_lock_guard<os::archetype_backend_tag> guard(lock);
+  rtld::loader_heap<os::archetype_backend_tag> heap(ctx);
+  const rtld::mapped_image image = RELOCO_TRY(rtld::try_map_image<os::archetype_backend_tag>(ctx, file, elf, heap.ref()));
+  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+  const elf::image_view view = rtld::unsafe_image_view(image);
+  RELOCO_END_UNSAFE_BUFFER_USAGE
+  const elf::dynamic_info dynamic = RELOCO_TRY(elf::dynamic_info::try_parse(view, image.dynamic.vaddr, image.dynamic.size));
+  auto resolve = [](std::uint32_t, const elf::symbol &) noexcept -> reloco::result<std::uint64_t> { return 0; };
+  const rtld::relocation_stats stats =
+      RELOCO_TRY(rtld::try_relocate<arch::host_arch>(view, dynamic, image.load_bias, resolve));
+  rtld::unmap_image<os::archetype_backend_tag>(ctx, image);
+  return stats.relative;
 }
 
 } // namespace microlinker::header_check

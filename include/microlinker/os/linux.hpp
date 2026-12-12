@@ -49,8 +49,13 @@ template <> struct os_backend_traits<linux_backend_tag> {
   };
 
   /// An open file descriptor.
-  struct file_type {
+  struct RELOCO_COPYABLE file_type {
     int fd = -1;
+  };
+
+  /// The kernel signal set (`rt_sigprocmask`, 64 signals) saved by `block_signals`.
+  struct RELOCO_COPYABLE signal_mask_type {
+    std::uint64_t bits = 0;
   };
 
   /** @brief A context for the running process. */
@@ -79,6 +84,17 @@ template <> struct os_backend_traits<linux_backend_tag> {
   static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text RELOCO_COPIES) noexcept;
   [[noreturn]] static void terminate(reloco::value_ref<context_type> ctx, int status) noexcept;
 
+  /// Private futexes (`FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE`).
+  static void wait(reloco::value_ref<context_type> ctx, const wait_word &word, std::uint32_t expected) noexcept;
+  static void wake_one(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept;
+  static void wake_all(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept;
+  /// The kernel thread id (`gettid`); it changes in a forked child.
+  [[nodiscard]] static std::uintptr_t current_thread(reloco::value_ref<const context_type> ctx) noexcept;
+
+  /// Blocks every signal except the synchronous fault signals (SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS).
+  [[nodiscard]] static signal_mask_type block_signals(reloco::value_ref<context_type> ctx) noexcept;
+  static void restore_signals(reloco::value_ref<context_type> ctx, signal_mask_type saved) noexcept;
+
   [[nodiscard]] static std::size_t preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static reloco::result<preloaded_image> try_preloaded_image(reloco::value_ref<const context_type> ctx,
                                                                            std::size_t index) noexcept;
@@ -89,5 +105,6 @@ static_assert(can_map_file<linux_backend_tag>);
 static_assert(!can_register_images<linux_backend_tag>);
 static_assert(can_query_preloaded_images<linux_backend_tag>);
 static_assert(!can_share_relro<linux_backend_tag>);
+static_assert(can_mask_signals<linux_backend_tag>);
 
 } // namespace microlinker::os

@@ -1,0 +1,101 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#pragma once
+
+/**
+ * @file dynamic.hpp
+ * @brief Validated summary of an image's `PT_DYNAMIC` section.
+ *
+ * `dynamic_info::try_parse` walks the dynamic section once and keeps only what the loader needs later, as
+ * link-time virtual addresses and sizes (0 = absent). Every table it records is checked to lie inside the image,
+ * and every entry size to match the class, so later stages index the tables without re-validating them.
+ * Variable-length data (`DT_NEEDED`, strings) stays in the image and is read on demand through `image_view`;
+ * nothing is copied.
+ */
+
+#include <microlinker/config.hpp>
+#include <microlinker/elf/image_view.hpp>
+
+#include <reloco/error.hpp>
+#include <reloco/lifetime.hpp>
+#include <reloco/string_view.hpp>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace microlinker::elf {
+
+/** @brief A table in the image: link-time address and size in bytes (`size == 0`: absent). */
+struct RELOCO_COPYABLE table_range {
+  std::uint64_t vaddr = 0;
+  std::uint64_t size = 0;
+
+  [[nodiscard]] bool present() const noexcept { return size != 0U; }
+};
+
+/** @brief What the loader needs from `PT_DYNAMIC`. */
+struct RELOCO_COPYABLE dynamic_info {
+  std::uint64_t dynamic_vaddr = 0; ///< Where the section itself is.
+  std::uint64_t dynamic_size = 0;
+
+  table_range strtab{};
+  std::uint64_t symtab = 0;   ///< `DT_SYMTAB`; its length comes from the hash table.
+  std::uint64_t hash = 0;     ///< `DT_HASH` (SysV), 0 if absent.
+  std::uint64_t gnu_hash = 0; ///< `DT_GNU_HASH`, 0 if absent.
+
+  table_range rela{};
+  table_range rel{};
+  table_range relr{};
+  table_range jmprel{};       ///< PLT relocations; `jmprel_is_rela` says which format.
+  bool jmprel_is_rela = false;
+  std::uint64_t pltgot = 0;
+
+  std::uint64_t init = 0;
+  std::uint64_t fini = 0;
+  table_range init_array{};
+  table_range fini_array{};
+  table_range preinit_array{};
+
+  std::uint64_t versym = 0;
+  std::uint64_t verdef = 0;
+  std::uint64_t verdefnum = 0;
+  std::uint64_t verneed = 0;
+  std::uint64_t verneednum = 0;
+
+  std::uint64_t flags = 0;   ///< `DT_FLAGS`.
+  std::uint64_t flags_1 = 0; ///< `DT_FLAGS_1`.
+
+  std::uint64_t soname = 0;   ///< String table offset; valid when `has_soname`.
+  std::uint64_t runpath = 0;  ///< String table offset; valid when `has_runpath` (`DT_RUNPATH`, else `DT_RPATH`).
+  std::size_t needed_count = 0;
+  bool has_soname = false;
+  bool has_runpath = false;
+  bool textrel = false;
+
+  /**
+   * @brief Parses the `size` bytes of `PT_DYNAMIC` at `vaddr` in `image`.
+   * @return The summary, or `error::out_of_bounds` (a table outside the image, no string table for names),
+   *         `error::invalid_argument` (an entry size that does not match the class, a malformed `DT_PLTREL`).
+   */
+  [[nodiscard]] static reloco::result<dynamic_info> try_parse(const image_view &image RELOCO_COPIES,
+                                                              std::uint64_t vaddr, std::uint64_t size) noexcept;
+
+  /** @brief All relocations must be applied before the image runs (`DT_BIND_NOW`, `DF_BIND_NOW`, `DF_1_NOW`). */
+  [[nodiscard]] bool bind_now() const noexcept;
+
+  /** @brief Bytes of one symbol table entry for `file_class`. */
+  [[nodiscard]] static std::size_t symbol_size(elf_class file_class) noexcept {
+    return file_class == elf_class::elf64 ? 24U : 16U;
+  }
+
+  /** @brief The `index`-th `DT_NEEDED` name, in dynamic-section order. */
+  [[nodiscard]] reloco::result<reloco::string_view> try_needed(const image_view &image RELOCO_COPIES,
+                                                               std::size_t index) const noexcept;
+
+  /** @brief `DT_SONAME`, or `error::not_found`. */
+  [[nodiscard]] reloco::result<reloco::string_view> try_soname(const image_view &image RELOCO_COPIES) const noexcept;
+};
+
+} // namespace microlinker::elf

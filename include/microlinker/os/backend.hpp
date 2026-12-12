@@ -63,6 +63,7 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include <atomic>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -144,7 +145,22 @@ struct RELOCO_POINTER RELOCO_COPYABLE relro_key {
  */
 template <typename Tag> struct os_backend_traits;
 
-/** @brief The mandatory part of the backend contract. */
+/**
+ * @brief The word the loader's locks block on (`wait` / `wake_one` / `wake_all`).
+ *
+ * The loader builds its own locks from atomics in its own memory and asks the backend only to block and wake
+ * threads on such a word, the way a Linux futex, a FreeBSD `_umtx_op`, a Haiku semaphore pool or an RTOS event
+ * group keyed by address can. A backend for a system without threads may implement `wait` as an immediate return
+ * and the wakes as no-ops: callers always re-check the word.
+ */
+using wait_word = std::atomic<std::uint32_t>;
+
+/**
+ * @brief The mandatory part of the backend contract.
+ *
+ * `file_type` (and `signal_mask_type`, `image_handle_type` where present) are small handles passed by value: mark
+ * them `RELOCO_COPYABLE`.
+ */
 template <typename Tag>
 concept os_backend =
     requires {
@@ -155,7 +171,8 @@ concept os_backend =
              reloco::value_ref<const typename os_backend_traits<Tag>::context_type> cctx,
              typename os_backend_traits<Tag>::file_type file, std::size_t size, std::uint64_t offset,
              address_range range, memory_protection protection, reloco::string_view path,
-             reloco::span<std::byte> out, std::uintptr_t address, int status) {
+             reloco::span<std::byte> out, std::uintptr_t address, int status, const wait_word &word,
+             std::uint32_t expected) {
       { os_backend_traits<Tag>::page_size(cctx) } noexcept -> std::same_as<std::size_t>;
       { os_backend_traits<Tag>::try_reserve(ctx, size, size) } noexcept -> std::same_as<reloco::result<address_range>>;
       { os_backend_traits<Tag>::try_protect(ctx, range, protection) } noexcept -> std::same_as<reloco::result<void>>;
@@ -169,6 +186,33 @@ concept os_backend =
       { os_backend_traits<Tag>::try_set_thread_pointer(ctx, address) } noexcept -> std::same_as<reloco::result<void>>;
       { os_backend_traits<Tag>::debug_write(ctx, path) } noexcept -> std::same_as<void>;
       { os_backend_traits<Tag>::terminate(ctx, status) } noexcept -> std::same_as<void>;
+      // Threads. `wait` blocks while `word == expected` and may return spuriously; `current_thread` is non-zero
+      // and unique among the live threads of the process (it may change in a forked child).
+      { os_backend_traits<Tag>::wait(ctx, word, expected) } noexcept -> std::same_as<void>;
+      { os_backend_traits<Tag>::wake_one(ctx, word) } noexcept -> std::same_as<void>;
+      { os_backend_traits<Tag>::wake_all(ctx, word) } noexcept -> std::same_as<void>;
+      { os_backend_traits<Tag>::current_thread(cctx) } noexcept -> std::same_as<std::uintptr_t>;
+    };
+
+/**
+ * @brief The backend can defer asynchronous signals (or the system's equivalent) on the calling thread.
+ *
+ * The loader blocks them while it holds its lock, so a handler that calls into the loader (a lazily bound
+ * function, `dlsym`, `dl_iterate_phdr`, a first TLS access) never runs on a thread that is in the middle of
+ * changing the loader's state. Synchronous fault signals should stay unblocked: a fault inside the loader must
+ * still be reported. Without this capability the loader relies on its lock being recursive and on lock-free
+ * readers only.
+ */
+template <typename Tag>
+concept can_mask_signals =
+    os_backend<Tag> &&
+    requires { typename os_backend_traits<Tag>::signal_mask_type; } &&
+    requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx,
+             typename os_backend_traits<Tag>::signal_mask_type saved) {
+      {
+        os_backend_traits<Tag>::block_signals(ctx)
+      } noexcept -> std::same_as<typename os_backend_traits<Tag>::signal_mask_type>;
+      { os_backend_traits<Tag>::restore_signals(ctx, saved) } noexcept -> std::same_as<void>;
     };
 
 /** @brief The backend can map file pages directly into a reservation. */

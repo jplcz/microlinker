@@ -1,0 +1,205 @@
+// SPDX-FileCopyrightText: 2026 Jarosław Pelczar <jarek@jpelczar.com>
+//
+// SPDX-License-Identifier: BSD-2-Clause
+
+#pragma once
+
+/**
+ * @file lock.hpp
+ * @brief The loader lock: recursive, signal-safe and fork-aware, built on the backend's wait/wake.
+ *
+ * Every change to the loader's state (loading, relocating, running initializers, unloading, growing the static
+ * TLS bookkeeping) happens under one `loader_lock`. It is:
+ *
+ * - **Recursive**: an initializer may call `dlopen`, which takes the lock again on the same thread.
+ * - **Signal-safe**: the outermost acquisition blocks asynchronous signals through the backend
+ *   (`can_mask_signals`) and the outermost release restores them, so a signal handler never runs on a thread that
+ *   holds the lock half-way through a change. Readers that must work from signal handlers (lazy binding, symbol
+ *   lookup, `dl_iterate_phdr`) do not take this lock at all: they walk lists that writers publish with release
+ *   stores and never modify in place.
+ * - **Fork-aware**: the porting layer calls `fork_prepare()` before `fork`, then `fork_parent()` in the parent and
+ *   `fork_child()` in the child. The lock is held across the fork, so the child never inherits a half-updated
+ *   loader state, and `fork_child()` reinitializes the lock for the child's single thread, whose identity is
+ *   different from the forking thread's.
+ *
+ * The lock itself is a three-state futex mutex (unlocked, locked, locked with waiters) on a `wait_word`; the
+ * backend only blocks and wakes (README design point 1). It satisfies reloco's `lock()` / `unlock()` /
+ * `try_lock()` surface.
+ */
+
+#include <microlinker/config.hpp>
+#include <microlinker/os/backend.hpp>
+
+#include <reloco/detail/assert.hpp>
+#include <reloco/lifetime.hpp>
+#include <reloco/value_ref.hpp>
+
+#include <atomic>
+#include <cstdint>
+#include <type_traits>
+
+namespace microlinker::rtld {
+
+namespace detail {
+
+/// Placeholder for the saved signal mask when the backend cannot mask signals.
+struct RELOCO_COPYABLE no_signal_mask {};
+
+template <typename Tag> struct saved_signals {
+  using type = no_signal_mask;
+};
+
+template <typename Tag>
+  requires os::can_mask_signals<Tag>
+struct saved_signals<Tag> {
+  using type = typename os::os_backend_traits<Tag>::signal_mask_type;
+};
+
+} // namespace detail
+
+/** @brief The recursive, signal-masking, fork-aware loader lock. */
+template <typename Tag>
+  requires os::os_backend<Tag>
+class RELOCO_POINTER RELOCO_CAPABILITY("mutex") loader_lock {
+public:
+  using traits = os::os_backend_traits<Tag>;
+  using context_type = typename traits::context_type;
+
+  explicit loader_lock(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND) noexcept : ctx_(ctx) {}
+  loader_lock(const loader_lock &) = delete;
+  loader_lock(loader_lock &&) = delete;
+  loader_lock &operator=(const loader_lock &) = delete;
+  loader_lock &operator=(loader_lock &&) = delete;
+  ~loader_lock() = default;
+
+  void lock() noexcept RELOCO_ACQUIRE() {
+    const std::uintptr_t self = current_thread();
+    if (owner_.load(std::memory_order_relaxed) == self) {
+      ++depth_; // only the owner reads or writes depth_
+      return;
+    }
+    const saved_type saved = block_signals();
+    std::uint32_t observed = unlocked;
+    if (!state_.compare_exchange_strong(observed, locked, std::memory_order_acquire, std::memory_order_relaxed)) {
+      if (observed != contended) {
+        observed = state_.exchange(contended, std::memory_order_acquire);
+      }
+      while (observed != unlocked) {
+        traits::wait(ctx_, state_, contended);
+        observed = state_.exchange(contended, std::memory_order_acquire);
+      }
+    }
+    enter(self, saved);
+  }
+
+  [[nodiscard]] bool try_lock() noexcept RELOCO_TRY_ACQUIRE(true) {
+    const std::uintptr_t self = current_thread();
+    if (owner_.load(std::memory_order_relaxed) == self) {
+      ++depth_;
+      return true;
+    }
+    const saved_type saved = block_signals();
+    std::uint32_t observed = unlocked;
+    if (!state_.compare_exchange_strong(observed, locked, std::memory_order_acquire, std::memory_order_relaxed)) {
+      restore_signals(saved);
+      return false;
+    }
+    enter(self, saved);
+    return true;
+  }
+
+  void unlock() noexcept RELOCO_RELEASE() {
+    RELOCO_ASSERT(held_by_current_thread(), "loader_lock: unlock() by a thread that does not hold the lock");
+    --depth_;
+    if (depth_ != 0U) {
+      return;
+    }
+    const saved_type saved = saved_;
+    owner_.store(0, std::memory_order_relaxed);
+    if (state_.exchange(unlocked, std::memory_order_release) == contended) {
+      traits::wake_one(ctx_, state_);
+    }
+    restore_signals(saved);
+  }
+
+  /** @brief Whether the calling thread holds the lock (for assertions). */
+  [[nodiscard]] bool held_by_current_thread() const noexcept {
+    return owner_.load(std::memory_order_relaxed) == current_thread();
+  }
+
+  /** @brief Before `fork`: hold the lock so the child sees a consistent loader state. */
+  void fork_prepare() noexcept RELOCO_ACQUIRE() { lock(); }
+
+  /** @brief In the parent after `fork` (successful or not). */
+  void fork_parent() noexcept RELOCO_RELEASE() { unlock(); }
+
+  /**
+   * @brief In the child after `fork`: the lock was held by the forking thread, now the child's only thread, under
+   *        a different identity. Reinitializes it unlocked and restores the signal mask saved by `fork_prepare`.
+   */
+  void fork_child() noexcept RELOCO_RELEASE() {
+    const saved_type saved = saved_;
+    depth_ = 0;
+    owner_.store(0, std::memory_order_relaxed);
+    state_.store(unlocked, std::memory_order_relaxed);
+    restore_signals(saved);
+  }
+
+private:
+  using saved_type = typename detail::saved_signals<Tag>::type;
+
+  static constexpr std::uint32_t unlocked = 0;
+  static constexpr std::uint32_t locked = 1;
+  static constexpr std::uint32_t contended = 2;
+
+  [[nodiscard]] std::uintptr_t current_thread() const noexcept {
+    return traits::current_thread(reloco::value_ref<const context_type>(*ctx_));
+  }
+
+  [[nodiscard]] saved_type block_signals() noexcept {
+    if constexpr (os::can_mask_signals<Tag>) {
+      return traits::block_signals(ctx_);
+    } else {
+      return saved_type{};
+    }
+  }
+
+  void restore_signals(saved_type saved) noexcept {
+    if constexpr (os::can_mask_signals<Tag>) {
+      traits::restore_signals(ctx_, saved);
+    } else {
+      static_cast<void>(saved);
+    }
+  }
+
+  void enter(std::uintptr_t self, saved_type saved) noexcept {
+    owner_.store(self, std::memory_order_relaxed);
+    depth_ = 1;
+    saved_ = saved;
+  }
+
+  reloco::value_ref<context_type> ctx_;
+  os::wait_word state_{unlocked};
+  std::atomic<std::uintptr_t> owner_{0};
+  std::uint32_t depth_ = 0;  ///< Recursion depth; owner only.
+  saved_type saved_{};       ///< Signal mask from before the outermost acquisition; owner only.
+};
+
+/** @brief Holds a `loader_lock` for a scope. */
+template <typename Tag> class RELOCO_POINTER RELOCO_SCOPED_CAPABILITY loader_lock_guard {
+public:
+  explicit loader_lock_guard(loader_lock<Tag> &lock RELOCO_LIFETIMEBOUND) noexcept RELOCO_ACQUIRE(lock)
+      : lock_(lock) {
+    lock_->lock();
+  }
+  loader_lock_guard(const loader_lock_guard &) = delete;
+  loader_lock_guard(loader_lock_guard &&) = delete;
+  loader_lock_guard &operator=(const loader_lock_guard &) = delete;
+  loader_lock_guard &operator=(loader_lock_guard &&) = delete;
+  ~loader_lock_guard() RELOCO_RELEASE() { lock_->unlock(); }
+
+private:
+  reloco::value_ref<loader_lock<Tag>> lock_;
+};
+
+} // namespace microlinker::rtld

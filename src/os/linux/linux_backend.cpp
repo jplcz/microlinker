@@ -18,6 +18,8 @@
 #include <cstdint>
 
 #include <fcntl.h>
+#include <linux/futex.h>
+#include <signal.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -193,6 +195,22 @@ constexpr std::size_t max_execfn_length = PATH_MAX;
   RELOCO_END_UNSAFE_BUFFER_USAGE
 }
 
+void sys_futex(const wait_word &word, int operation, std::uint32_t value) noexcept {
+  // Errors are not interesting: EAGAIN (the word already changed) and EINTR are both "re-check the word".
+  static_cast<void>(::syscall(SYS_futex, &word, operation, value, nullptr, nullptr, 0));
+}
+
+[[nodiscard]] std::uint64_t sys_sigprocmask(int how, std::uint64_t set) noexcept {
+  std::uint64_t old = 0;
+  // The kernel's sigset is 64 bits on every supported architecture; the call cannot fail with valid arguments.
+  static_cast<void>(::syscall(SYS_rt_sigprocmask, how, &set, &old, sizeof(set)));
+  return old;
+}
+
+[[nodiscard]] std::uintptr_t sys_gettid() noexcept {
+  return static_cast<std::uintptr_t>(::syscall(SYS_gettid));
+}
+
 [[noreturn]] void sys_exit_group(int status) noexcept {
   for (;;) {
     static_cast<void>(::syscall(SYS_exit_group, status));
@@ -358,6 +376,50 @@ void traits::debug_write(reloco::value_ref<context_type> ctx, reloco::string_vie
 void traits::terminate(reloco::value_ref<context_type> ctx, int status) noexcept {
   static_cast<void>(ctx); // exit_group needs no backend state.
   sys_exit_group(status);
+}
+
+namespace {
+
+/// Bit of `signal` (1 to 64) in the kernel's signal set; only called with the standard signal constants.
+[[nodiscard]] constexpr std::uint64_t signal_bit(int signal) noexcept {
+  const auto index = reloco::try_from<std::uint8_t>(signal - 1);
+  return index.has_value() && *index < 64U ? std::uint64_t{1} << *index : 0U;
+}
+
+/// Every signal except those raised synchronously by the faulting instruction, which must stay deliverable.
+constexpr std::uint64_t asynchronous_signals = ~(signal_bit(SIGILL) | signal_bit(SIGTRAP) | signal_bit(SIGBUS) |
+                                                 signal_bit(SIGFPE) | signal_bit(SIGSEGV) | signal_bit(SIGSYS));
+
+} // namespace
+
+void traits::wait(reloco::value_ref<context_type> ctx, const wait_word &word, std::uint32_t expected) noexcept {
+  static_cast<void>(ctx); // Futexes need no backend state.
+  sys_futex(word, FUTEX_WAIT_PRIVATE, expected);
+}
+
+void traits::wake_one(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept {
+  static_cast<void>(ctx);
+  sys_futex(word, FUTEX_WAKE_PRIVATE, 1U);
+}
+
+void traits::wake_all(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept {
+  static_cast<void>(ctx);
+  sys_futex(word, FUTEX_WAKE_PRIVATE, 0x7fffffffU); // INT_MAX: every waiter
+}
+
+std::uintptr_t traits::current_thread(reloco::value_ref<const context_type> ctx) noexcept {
+  static_cast<void>(ctx);
+  return sys_gettid();
+}
+
+traits::signal_mask_type traits::block_signals(reloco::value_ref<context_type> ctx) noexcept {
+  static_cast<void>(ctx);
+  return signal_mask_type{.bits = sys_sigprocmask(SIG_BLOCK, asynchronous_signals)};
+}
+
+void traits::restore_signals(reloco::value_ref<context_type> ctx, signal_mask_type saved) noexcept {
+  static_cast<void>(ctx);
+  static_cast<void>(sys_sigprocmask(SIG_SETMASK, saved.bits));
 }
 
 } // namespace microlinker::os

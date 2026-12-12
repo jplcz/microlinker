@@ -31,7 +31,7 @@ template <> struct microlinker::os::os_backend_traits<capture_backend_tag> {
     microfmt::buffer_sink<1024> output;
     int terminated_with = -1;
   };
-  struct file_type {
+  struct RELOCO_COPYABLE file_type {
     std::uint32_t id = 0;
   };
 
@@ -62,6 +62,10 @@ template <> struct microlinker::os::os_backend_traits<capture_backend_tag> {
     ctx->output.as_sink().write(text);
   }
   static void terminate(reloco::value_ref<context_type> ctx, int status) noexcept { ctx->terminated_with = status; }
+  static void wait(reloco::value_ref<context_type>, const wait_word &, std::uint32_t) noexcept {}
+  static void wake_one(reloco::value_ref<context_type>, const wait_word &) noexcept {}
+  static void wake_all(reloco::value_ref<context_type>, const wait_word &) noexcept {}
+  static std::uintptr_t current_thread(reloco::value_ref<const context_type>) noexcept { return 1; }
 };
 
 namespace {

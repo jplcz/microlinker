@@ -62,12 +62,17 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(MicrolinkerDependencies)
 include(MicrolinkerWarnings)
+include(MicrolinkerRuntime)
+jplcz_microlinker_loader_code_flags(_jplcz_microlinker_no_simd CXX)
 
 # --- core library ---------------------------------------------------------------------------------------------
 #
 # OS-independent: no libc calls, no global constructors. Builds freestanding for a custom kernel/userland.
 add_library(jplcz_microlinker STATIC
+    src/elf/dynamic.cpp
     src/elf/elf_file.cpp
+    src/elf/image_view.cpp
+    src/elf/symbols.cpp
     src/rtld/debug.cpp
     src/rtld/panic.cpp
 )
@@ -88,7 +93,7 @@ target_link_libraries(jplcz_microlinker
     PRIVATE $<BUILD_INTERFACE:jplcz_microlinker_warnings>
 )
 # No exceptions or RTTI anywhere in the loader (reloco CODING_STANDARDS 7.1).
-target_compile_options(jplcz_microlinker PRIVATE -fno-exceptions -fno-rtti)
+target_compile_options(jplcz_microlinker PRIVATE -fno-exceptions -fno-rtti ${_jplcz_microlinker_no_simd})
 # The loader cannot link libstdc++/libc (it is what loads them), so libstdc++'s debug-mode assertions, which call
 # into the library, are off in the core; reloco's checks (routed to microlinker_panic) cover the same ground.
 target_compile_definitions(jplcz_microlinker PRIVATE _GLIBCXX_NO_ASSERTIONS)
@@ -118,7 +123,7 @@ if(JPLCZ_MICROLINKER_OS STREQUAL "linux")
         PUBLIC jplcz_microlinker
         PRIVATE $<BUILD_INTERFACE:jplcz_microlinker_warnings>
     )
-    target_compile_options(jplcz_microlinker_os_linux PRIVATE -fno-exceptions -fno-rtti)
+    target_compile_options(jplcz_microlinker_os_linux PRIVATE -fno-exceptions -fno-rtti ${_jplcz_microlinker_no_simd})
 endif()
 
 # --- header check ---------------------------------------------------------------------------------------------

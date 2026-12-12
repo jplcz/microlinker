@@ -16,9 +16,16 @@ SPDX-License-Identifier: BSD-2-Clause
 It aims to implement the standard `ld.so` feature set: relocation processing, lazy binding, symbol lookup with
 versioning, TLS, init/fini ordering, link-map namespaces, and the `_r_debug` debugger interface.
 
-> **Status: early scaffold.** The build, the ELF parser, the architecture traits, the OS backend contract, the
-> debugger rendezvous, static TLS layout, logging and fatal-error handling are in place and tested. Loading and
-> linking images is not implemented yet; see [Roadmap](#roadmap).
+> **Status: early.** The pieces below are in place and tested on Linux (x86-64) with GCC and Clang:
+>
+> - the ELF and dynamic-section parsers;
+> - GNU and SysV hash lookup;
+> - mapping a shared object through the backend;
+> - `RELATIVE`/`RELR`/symbolic relocation with immediate binding;
+> - the loader lock (threads, signals, fork), the backend-fed allocator, and the freestanding runtime;
+> - the debugger rendezvous, static TLS layout, logging and fatal-error handling.
+>
+> Dependencies, lazy binding, TLS, init/fini and the `dl*` API are not implemented yet; see [Roadmap](#roadmap).
 
 ## Design
 
@@ -45,6 +52,9 @@ caller, see reloco `docs/extending.md`). It is checked at compile time by C++20 
 | `try_set_thread_pointer` | yes | Install a thread's TLS pointer (register write, `arch_prctl`, ...) |
 | `debug_write` | yes | Diagnostics output (console, serial port, kernel log, or nowhere) |
 | `terminate` | yes | End the process after a fatal error |
+| `wait` / `wake_one` / `wake_all` | yes | Block and wake threads on a 32-bit word (futex-style); the loader builds its own locks on these |
+| `current_thread` | yes | A non-zero id unique among live threads (it may change in a forked child) |
+| `block_signals` / `restore_signals` | no (`can_mask_signals`) | Defer asynchronous signals while the loader lock is held |
 | `try_map_file` | no (`can_map_file`) | Map file pages into a reservation instead of copying them |
 | `try_register_image` / `unregister_image` | no (`can_register_images`) | Tell the kernel about loaded images, as Haiku does |
 | `preloaded_image_count` / `try_preloaded_image` | no (`can_query_preloaded_images`) | List images the kernel mapped before the loader ran |
@@ -57,8 +67,24 @@ and `<microlinker/os/linux.hpp>` is a working one.
 ### 2. No dependency on libc
 
 The loader loads libc, so linking against libc would be circular. The core library makes no libc calls and has no
-global constructors. Linked with `-nostdlib`, it references only `memcpy` and `memset`, which GCC and Clang may
-emit even in freestanding code. The final loader image will provide its own copies.
+global constructors. Everything it would otherwise link from libc or libgcc comes from the **loader runtime**
+(`jplcz_microlinker_runtime`), which is built from vendored sources:
+
+- **String functions** from FreeBSD libc (`third_party/freebsd`). These are the `mem*` functions compilers emit
+  calls to, plus the C string functions the C ABI entry points need. Generic C is used everywhere except where
+  scalar assembly exists (x86, x86-64, riscv64).
+- **Integer builtins** from compiler-rt (`third_party/llvm-project`), such as `__popcountdi2`, 64-bit division on
+  32-bit targets, and the ARM EABI helpers.
+
+All runtime symbols are hidden, so the loader never interposes the libc it loads. The build checks the whole
+property: `jplcz_microlinker_freestanding_check` links the core and the runtime into a shared object with
+`-nostdlib -Wl,--no-undefined`, so any new libc, libstdc++ or libgcc reference fails the build.
+
+**Build requirement:** the target's C and C++ standard *headers* (libc and libstdc++/libc++). The C++ code uses
+header-only parts of the standard library, and the vendored C code includes `<string.h>` and `<limits.h>`.
+Nothing from those libraries is linked. Only FreeBSD-specific names come from `third_party/freebsd/compat`.
+
+Other rules:
 
 - reloco and microfmt are used in their freestanding configuration (`RELOCO_KERNEL`,
   `MICROFMT_DISABLE_ASSERT_STDIO`). Every assertion failure ends in `microlinker_panic`, which reports through the
@@ -83,9 +109,14 @@ measured hot paths. In practice:
   relocated data. Relocations write only the pages that need them.
 - **Small, fixed per-image state.** One compact record per loaded image, with no per-symbol or per-relocation
   allocations. Lookups use the ELF hash tables already in the image instead of building indexes.
-- **Caller-owned and bounded storage.** Fixed-capacity reloco containers and caller-provided buffers are
-  preferred to growable heaps. Where the loader must allocate, it does so through the backend, in page-sized
-  arenas it can release with the image.
+- **Allocate through the backend, in shared pages.** The loader never uses `reloco::default_allocator()`, which
+  would reach libc's heap. Containers take an explicit `reloco::allocator_ref` from the `loader_heap`
+  (`rtld/allocator.hpp`), which has two layers:
+  - small size classes (16 to 512 bytes) in a `reloco::bucket_allocator` whose slabs are single pages;
+  - whole pages from the backend (`try_reserve` + `try_protect`), released with `release`.
+- **Inline first.** Per-image lists that are almost always short use `reloco::sso_vector` with a small inline
+  capacity; the `PT_LOAD` segment list keeps five inline. Only the rare large image spills to the heap, and there
+  is no arbitrary fixed limit.
 - **Mind stack and code size.** Deep or large stack frames and per-architecture template bloat cost RAM on
   small targets. Prefer one shared out-of-line implementation over many instantiations, and size stack buffers
   for the job.
@@ -197,6 +228,74 @@ and must pass `reloco-tidy` with the **strict** profile and zero findings:
 
 Clang builds also run `-Wunsafe-buffer-usage`, `-Wdangling*`, `-Wlifetime-safety` and `-Wconsumed` as errors.
 
+### 12. No vector or floating-point registers
+
+All loader code, including the core, the bundled backend and the runtime, is compiled to stay off vector and FP
+registers:
+
+- `-mgeneral-regs-only` where it works with the target's standard headers;
+- `-mno-sse -mno-mmx` for Clang on x86, where `-mgeneral-regs-only` would also remove x87 and break libstdc++'s
+  `long double` overloads;
+- `-mno-implicit-float` where available.
+
+The lazy-binding trampoline will then never have to save vector registers. On x86-64 those registers carry FP
+arguments, which is why glibc's `_dl_runtime_resolve` does an `xsave`. It also keeps the loader usable on
+systems that leave the FPU off until a thread first uses it. The SIMD variants of the vendored string functions
+are not used for the same reason.
+
+Loader code is also built with `-fno-stack-protector`. The stack protector's canary lives in the thread control
+block, which does not exist until the loader has installed the thread pointer.
+
+### 13. Threads, signals and fork
+
+All changes to loader state (loading, relocation, initializers, unloading, TLS bookkeeping) happen under one
+`loader_lock` (`rtld/lock.hpp`). It is built from atomics in loader memory plus the backend's `wait`/`wake`, so it
+works before any threading library exists. FreeBSD's rtld, by contrast, has to borrow libthr's locks through
+`_rtld_thread_init`. The lock is:
+
+- **recursive**, because an initializer may call `dlopen`;
+- **signal-safe**: the outermost acquisition blocks asynchronous signals through the backend
+  (`can_mask_signals`), and the outermost release restores the saved mask. Synchronous fault signals stay
+  unblocked, so a fault inside the loader is still reported.
+- **fork-aware**: `fork_prepare()` acquires the lock before `fork`, so the child never inherits a half-updated
+  loader. `fork_parent()` releases it in the parent. `fork_child()` reinitializes it for the child's single
+  thread, whose identity differs from the forking thread's.
+
+Code that must work from signal handlers does not take the lock at all. This covers lazy binding, symbol lookup,
+`dl_iterate_phdr` and first TLS access. Such readers walk lists that writers publish with release stores and never
+change in place, and unloading defers freeing until no reader can still see the old list. The loader heap is
+used only under the lock.
+
+### 14. The libc contract
+
+Loader and libc each own state the other needs, so they talk through a small, versioned C ABI declared in
+`<microlinker/rtld_abi.h>` (draft). libc asks for one table at startup instead of binding to many loose symbols,
+so a libc built against an older version of the table keeps working with a newer loader.
+
+| Direction | What | Why |
+|---|---|---|
+| libc → loader | `allocate_tls` / `free_tls` | Only the loader knows the static TLS layout, the TCB shape and the DTV; `pthread_create` cannot build a thread without it |
+| libc → loader | `thread_exit` | Free the exiting thread's dynamic TLS blocks |
+| libc → loader | `fork_prepare` / `fork_parent` / `fork_child` | Called around the `fork` system call (design point 13) |
+| libc → loader | `is_initial_libc` | With namespaces there can be several libc instances; only the initial one owns process-wide state (`brk`, `environ`, the main thread, `atexit` at exit) |
+| libc → loader | `auxv` lookup, `AT_RANDOM`, program name | Startup facts the loader already parsed |
+| loader → libc | `rtld_fini` in the ABI register at entry | libc's `exit` calls it to run finalizers in order |
+
+The standard names (`__tls_get_addr`, TLS descriptor resolvers, `dlopen`, `dlsym`, `dlclose`, `dladdr`, `dlinfo`,
+`dlmopen`, `dl_iterate_phdr`) are exported directly, as the ABI requires.
+
+The contract leaves several things out on purpose:
+
+- **Lock injection:** the loader's locks come from the backend (design point 13).
+- **Allocator coupling:** the loader never calls libc's `malloc`, which rules out the classic deadlock between
+  `malloc` and the loader lock across `fork`.
+- **errno:** the loader never touches libc's `errno`.
+
+Because of this, microlinker is not a drop-in for glibc or musl binaries. glibc depends on ld.so's private
+`GLIBC_PRIVATE` ABI, and musl builds its loader into libc. It serves a libc ported to this contract (a homebrew
+libc, picolibc, newlib, an adapted musl) and freestanding programs that use no libc at all. For those, the
+contract is optional.
+
 ## Building
 
 Requirements: CMake 3.25+, Ninja (recommended), and GCC or Clang with C++20 support (tested with GCC 15 and
@@ -257,45 +356,59 @@ Linking the core adds `RELOCO_KERNEL` and `MICROFMT_DISABLE_ASSERT_STDIO` to eve
 ```
 include/microlinker/
   config.hpp               toolchain gate, version
-  elf/                     ELF constants and the validating parser
+  elf/                     ELF constants, the validating parser, image views, dynamic section, symbols
   arch/                    per-architecture traits; host.hpp selects the build target
   os/                      backend contract, archetype, Linux backend
   tls/                     static TLS layout
   loader_config.hpp        run-time policy (RELRO mode)
-  rtld/                    _r_debug / link_map debugger interface
+  rtld/                    debugger interface (debug), mapping (map), relocation (relocate),
+                           loader lock (lock), backend-fed allocator (allocator), address-to-memory (memory)
   log.hpp, panic.hpp       diagnostics and fatal errors through the backend
   detail/reloco_port.hpp   routes reloco/microfmt assertions to microlinker_panic
 src/                       out-of-line parts of the core and the Linux backend
-tests/                     GoogleTest suite (host only)
+third_party/freebsd/       vendored FreeBSD libc string functions (loader runtime), with compat glue
+third_party/llvm-project/  vendored compiler-rt integer builtins (loader runtime)
+tests/                     GoogleTest suite (host only), fixture shared objects, freestanding link check
 tools/header_check.cpp     header and template coverage for the compiler and reloco-tidy
 cmake/                     dependencies, warnings, tidy and install helpers
 ```
 
 ## Roadmap
 
-- Loader core: adopt kernel-mapped images, map the rest through the backend, honour `PT_GNU_STACK`, resolve
-  `DT_NEEDED` with search paths, self-relocate the loader at startup.
+- Loader core: adopt kernel-mapped images, honour `PT_GNU_STACK`, resolve `DT_NEEDED` with search paths,
+  self-relocate the loader at startup. *(Done: mapping a shared object through the backend.)*
 - RELRO: apply `protect` after relocation; implement `share` (build-ID based key, attach-or-publish after
   relocation) for backends that offer it.
-- Relocations: `RELATIVE`/`RELR`, symbolic, `COPY`, `IRELATIVE`, per-architecture processing.
-- Symbol lookup: GNU and SysV hash tables, symbol versioning, symbol scopes and namespaces (`dlmopen` model).
+- Relocations: `COPY`, `IRELATIVE`, `TEXTREL`, TLS relocations, per-architecture processing beyond the common
+  set. *(Done: `RELATIVE`, `RELR`, word / `GLOB_DAT` / `JUMP_SLOT` with immediate binding.)*
+- Symbol lookup: symbol versioning, symbol scopes and namespaces (`dlmopen` model). *(Done: GNU and SysV hash
+  tables.)*
 - Lazy binding: per-architecture PLT resolver trampolines, with `DT_BIND_NOW` / `DF_1_NOW` and a policy to force
   immediate binding.
 - TLS: static TLS for initial modules, DTV, `__tls_get_addr`, TLS descriptors, dynamic TLS for `dlopen`ed
   modules.
 - Initialization: `DT_PREINIT_ARRAY`, `DT_INIT`/`DT_INIT_ARRAY` and fini in dependency order.
 - Public API: `dlopen`, `dlsym`, `dlclose`, `dladdr`, `dl_iterate_phdr`, `dlmopen`.
-- Loader runtime: freestanding `memcpy`/`memset`/`memmove`/`memcmp` and the per-architecture entry stub, so the
-  loader image links with `-nostdlib`.
+- libc contract: finalize `<microlinker/rtld_abi.h>`, implement `allocate_tls`/`free_tls`/`thread_exit`, and wire
+  the fork hooks.
+- Loader image: the per-architecture entry stub and a version script exporting only the ABI names. *(Done: the
+  freestanding runtime.)*
 
 ### Known gaps
 
 - The Linux backend still calls libc wrappers (`mmap`, `open`, `pread`, `getauxval`, ...). Before it can serve an
   `ld.so` it has to switch to raw per-architecture system calls and take the auxiliary vector from the loader's
   entry point.
+- Only the x86-64 host build is exercised by the tests; the other architectures compile through the traits but
+  have no CI or emulator runs yet.
 - The Linux backend does not implement the thread pointer on 32-bit x86 yet (`set_thread_area` plus a `%gs`
   reload); it reports `error::unsupported_operation`.
 
 ## License
 
 BSD 2-Clause; see [LICENSE](LICENSE).
+
+Vendored code keeps its own licence: `third_party/freebsd` (BSD-2-Clause, BSD-3-Clause, MIT, ISC; no
+advertising-clause files) and `third_party/llvm-project` (Apache-2.0 WITH LLVM-exception). Each directory has a
+README listing the upstream commit, the files and their licences. Binary distributions of the loader must
+reproduce the FreeBSD notices; the LLVM exception waives that for compiler-rt.
