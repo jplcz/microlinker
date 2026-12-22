@@ -53,7 +53,7 @@ std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
 namespace microlinker::os {
 
 template <> struct os_backend_traits<service_tag> : os_backend_traits<linux_backend_tag> {
-  struct RELOCO_COPYABLE library_handle_type {
+  struct library_handle_type {
     int id = 0;
   };
 

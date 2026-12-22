@@ -59,7 +59,7 @@ namespace {
 }
 
 /// Address `base + index * scale`, checked.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_element(unsigned long base, unsigned long index,
+[[nodiscard]] reloco::result<unsigned long> try_element(unsigned long base, unsigned long index,
                                                                         unsigned long scale) noexcept {
   const unsigned long offset = RELOCO_TRY(reloco::checked_mul(index, scale));
   return reloco::checked_add(base, offset);
@@ -72,8 +72,8 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_element(unsigne
   return image.try_read_u32(at);
 }
 
-// Hash arithmetic below is modular by definition (bucket = hash % nbuckets, bloom bit selection), so these
-// functions are not RELOCO_SAFE_MATH; every table address is still computed with checked operations.
+// Hash arithmetic below is modular by definition (bucket = hash % nbuckets, bloom bit selection), on unsigned
+// values; every table address is still computed with checked operations.
 [[nodiscard]] reloco::result<symbol_match> try_find_gnu(const image_view &image, const dynamic_info &dynamic,
                                                         reloco::string_view name,
                                                         const version_request &version) noexcept {

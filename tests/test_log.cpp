@@ -31,7 +31,7 @@ template <> struct microlinker::os::os_backend_traits<capture_backend_tag> {
     microfmt::buffer_sink<1024> output;
     int terminated_with = -1;
   };
-  struct RELOCO_COPYABLE file_type {
+  struct file_type {
     std::uint32_t id = 0;
   };
 

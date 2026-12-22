@@ -35,22 +35,22 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   };
 
   /// An open file; trivially copyable so that it can be passed by value.
-  struct RELOCO_COPYABLE file_type {
+  struct file_type {
     std::uint64_t id = 0;
   };
 
   /// A kernel image registration (only with image registration).
-  struct RELOCO_COPYABLE signal_mask_type {
+  struct signal_mask_type {
     std::uint64_t bits = 0;
   };
 
   /// The kernel's handle on one registered image (only with `can_register_images`); copied freely.
-  struct RELOCO_COPYABLE image_handle_type {
+  struct image_handle_type {
     std::uint64_t id = 0;
   };
 
   /// The library service's handle on one provided instance (only with a library service).
-  struct RELOCO_COPYABLE library_handle_type {
+  struct library_handle_type {
     std::uint64_t id = 0;
   };
 
@@ -59,25 +59,25 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   [[nodiscard]] static reloco::result<address_range> try_allocate(reloco::value_ref<context_type> ctx,
                                                                   std::size_t size, std::size_t alignment,
                                                                   memory_protection protection,
-                                                                  reloco::string_view name RELOCO_COPIES) noexcept;
+                                                                  reloco::string_view name) noexcept;
   static void release(reloco::value_ref<context_type> ctx, address_range range) noexcept;
   [[nodiscard]] static reloco::result<address_range> try_reserve(reloco::value_ref<context_type> ctx,
                                                                  std::size_t size, std::size_t alignment) noexcept;
   [[nodiscard]] static reloco::result<void> try_allocate_at(reloco::value_ref<context_type> ctx, address_range range,
                                                             memory_protection protection,
-                                                            reloco::string_view name RELOCO_COPIES) noexcept;
+                                                            reloco::string_view name) noexcept;
   static void unreserve(reloco::value_ref<context_type> ctx, address_range range) noexcept;
   [[nodiscard]] static reloco::result<file_type> try_open(reloco::value_ref<context_type> ctx,
-                                                          reloco::string_view path RELOCO_COPIES) noexcept;
+                                                          reloco::string_view path) noexcept;
   [[nodiscard]] static reloco::result<std::uint64_t> try_file_size(reloco::value_ref<context_type> ctx,
                                                                    file_type file) noexcept;
   [[nodiscard]] static reloco::result<std::size_t> try_read(reloco::value_ref<context_type> ctx, file_type file,
                                                             std::uint64_t offset,
-                                                            reloco::span<std::byte> out RELOCO_COPIES) noexcept;
+                                                            reloco::span<std::byte> out) noexcept;
   static void close(reloco::value_ref<context_type> ctx, file_type file) noexcept;
   [[nodiscard]] static reloco::result<void> try_set_thread_pointer(reloco::value_ref<context_type> ctx,
                                                                    unsigned long address) noexcept;
-  static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text RELOCO_COPIES) noexcept;
+  static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text) noexcept;
   [[noreturn]] static void terminate(reloco::value_ref<context_type> ctx, int status) noexcept;
   static void wait(reloco::value_ref<context_type> ctx, const wait_word &word, std::uint32_t expected) noexcept;
   static void wake_one(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept;
@@ -90,7 +90,7 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   [[nodiscard]] static reloco::result<void> try_map_file(reloco::value_ref<context_type> ctx, file_type file,
                                                          std::uint64_t offset, address_range range,
                                                          memory_protection protection,
-                                                         reloco::string_view name RELOCO_COPIES) noexcept;
+                                                         reloco::string_view name) noexcept;
   [[nodiscard]] static reloco::result<image_handle_type> try_register_image(reloco::value_ref<context_type> ctx,
                                                                             const image_info &info) noexcept;
   [[nodiscard]] static signal_mask_type block_signals(reloco::value_ref<context_type> ctx) noexcept;
@@ -102,7 +102,7 @@ template <> struct os_backend_traits<archetype_backend_tag> {
 
   // can_provide_libraries
   [[nodiscard]] static reloco::result<provided_library<file_type, library_handle_type>>
-  try_provide_library(reloco::value_ref<context_type> ctx, reloco::string_view name RELOCO_COPIES) noexcept;
+  try_provide_library(reloco::value_ref<context_type> ctx, reloco::string_view name) noexcept;
   static void release_library(reloco::value_ref<context_type> ctx, library_handle_type handle) noexcept;
   static void library_service_forked(reloco::value_ref<context_type> ctx,
                                      const loaded_libraries<library_handle_type> &libraries) noexcept;

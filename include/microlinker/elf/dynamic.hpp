@@ -28,7 +28,7 @@
 namespace microlinker::elf {
 
 /** @brief A table in the image: link-time address and size in bytes (`size == 0`: absent). */
-struct RELOCO_COPYABLE table_range {
+struct table_range {
   unsigned long vaddr = 0;
   unsigned long size = 0;
 
@@ -36,7 +36,7 @@ struct RELOCO_COPYABLE table_range {
 };
 
 /** @brief What the loader needs from `PT_DYNAMIC`. */
-struct RELOCO_COPYABLE dynamic_info {
+struct dynamic_info {
   unsigned long dynamic_vaddr = 0; ///< Where the section itself is.
   unsigned long dynamic_size = 0;
 
@@ -83,7 +83,7 @@ struct RELOCO_COPYABLE dynamic_info {
    * @return The summary, or `error::out_of_bounds` (a table outside the image, no string table for names),
    *         `error::invalid_argument` (an entry size that does not match the class, a malformed `DT_PLTREL`).
    */
-  [[nodiscard]] static reloco::result<dynamic_info> try_parse(const image_view &image RELOCO_COPIES,
+  [[nodiscard]] static reloco::result<dynamic_info> try_parse(const image_view &image,
                                                               unsigned long vaddr, unsigned long size) noexcept;
 
   /** @brief All relocations must be applied before the image runs (`DT_BIND_NOW`, `DF_BIND_NOW`, `DF_1_NOW`). */
@@ -98,27 +98,27 @@ struct RELOCO_COPYABLE dynamic_info {
   }
 
   /** @brief The `index`-th `DT_NEEDED` name, in dynamic-section order. */
-  [[nodiscard]] reloco::result<reloco::string_view> try_needed(const image_view &image RELOCO_COPIES,
+  [[nodiscard]] reloco::result<reloco::string_view> try_needed(const image_view &image,
                                                                std::size_t index) const noexcept;
 
   /** @brief One filtee: a name from `DT_FILTER` or `DT_AUXILIARY`. */
-  struct RELOCO_POINTER RELOCO_COPYABLE filtee {
+  struct RELOCO_POINTER filtee {
     reloco::string_view name{};
     bool auxiliary = false; ///< `DT_AUXILIARY`: loading it may fail; the filter's own definition is the fallback.
   };
 
   /** @brief The `index`-th filtee, in dynamic-section order. */
-  [[nodiscard]] reloco::result<filtee> try_filtee(const image_view &image RELOCO_COPIES,
+  [[nodiscard]] reloco::result<filtee> try_filtee(const image_view &image,
                                                   std::size_t index) const noexcept;
 
   /** @brief `DT_SONAME`, or `error::not_found`. */
-  [[nodiscard]] reloco::result<reloco::string_view> try_soname(const image_view &image RELOCO_COPIES) const noexcept;
+  [[nodiscard]] reloco::result<reloco::string_view> try_soname(const image_view &image) const noexcept;
 
   /** @brief `DT_RPATH`, or `error::not_found`. */
-  [[nodiscard]] reloco::result<reloco::string_view> try_rpath(const image_view &image RELOCO_COPIES) const noexcept;
+  [[nodiscard]] reloco::result<reloco::string_view> try_rpath(const image_view &image) const noexcept;
 
   /** @brief `DT_RUNPATH`, or `error::not_found`. */
-  [[nodiscard]] reloco::result<reloco::string_view> try_runpath(const image_view &image RELOCO_COPIES) const noexcept;
+  [[nodiscard]] reloco::result<reloco::string_view> try_runpath(const image_view &image) const noexcept;
 };
 
 } // namespace microlinker::elf

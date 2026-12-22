@@ -251,7 +251,7 @@ and must pass `reloco-tidy` with the **strict** profile and zero findings:
 - every function `noexcept`, with failures returned as `reloco::result`;
 - checked, `try_` and `unsafe_` access tiers;
 - lifetime annotations on borrowing APIs;
-- raw pointers only at C ABI boundaries, inside narrow and justified `RELOCO_BEGIN_UNSAFE_CODE` regions.
+- raw pointers only at C ABI boundaries, inside narrow and justified `RELOCO_UNSAFE("reason")` blocks.
 
 Clang builds also run `-Wunsafe-buffer-usage`, `-Wdangling*`, `-Wlifetime-safety` and `-Wconsumed` as errors.
 
@@ -416,7 +416,6 @@ reloco, microfmt and structo are taken from, in order:
 | `JPLCZ_MICROLINKER_BUILD_TESTS` | top level | GoogleTest suite and the header check |
 | `JPLCZ_MICROLINKER_BUILD_TIDY` | `OFF` | Add the `jplcz_microlinker_tidy` target |
 | `JPLCZ_MICROLINKER_ENABLE_STRICT_WARNINGS` | top level | Strict GCC/Clang warnings (each one probed first) |
-| `JPLCZ_MICROLINKER_ENABLE_UNSAFE_BUFFER_USAGE` | top level | Clang `-Wunsafe-buffer-usage` |
 | `JPLCZ_MICROLINKER_ENABLE_WERROR` | top level | Warnings as errors |
 | `JPLCZ_MICROLINKER_INSTALL` | top level | Install headers, libraries and the CMake package |
 

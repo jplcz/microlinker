@@ -39,7 +39,7 @@ enum class relro_mode : std::uint8_t {
 #endif
 
 /** @brief Run-time loader policy. */
-struct RELOCO_COPYABLE loader_config {
+struct loader_config {
   relro_mode relro = relro_mode::MICROLINKER_DEFAULT_RELRO_MODE;
 };
 

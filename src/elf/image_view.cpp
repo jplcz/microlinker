@@ -35,7 +35,7 @@ template <typename T>
 
 } // namespace
 
-RELOCO_SAFE_MATH reloco::result<void> image_view::try_check_segment(unsigned long vaddr, unsigned long size,
+reloco::result<void> image_view::try_check_segment(unsigned long vaddr, unsigned long size,
                                                                    bool writable) const noexcept {
   const unsigned long end = RELOCO_TRY(reloco::checked_add(vaddr, size));
   for (const segment_access &segment : segments_) {
@@ -50,7 +50,7 @@ RELOCO_SAFE_MATH reloco::result<void> image_view::try_check_segment(unsigned lon
   return reloco::unexpected(reloco::error::out_of_bounds);
 }
 
-RELOCO_SAFE_MATH reloco::result<reloco::span<std::byte>>
+reloco::result<reloco::span<std::byte>>
 image_view::try_bytes(unsigned long vaddr, unsigned long size, bool writable) const noexcept {
   if (!segments_.empty()) {
     RELOCO_RETURN_IF_ERROR(try_check_segment(vaddr, size, writable));
@@ -97,7 +97,7 @@ reloco::result<void> image_view::try_write_word(unsigned long vaddr, unsigned lo
   return try_store<std::uint32_t>(RELOCO_TRY(try_bytes(vaddr, 4, true)), order_, word);
 }
 
-// Not RELOCO_SAFE_MATH: the scan index is bounded by the span size; every address computation is checked.
+// The scan index is bounded by the span size; every address computation is checked.
 reloco::result<reloco::string_view> image_view::try_string(unsigned long table, unsigned long table_size,
                                                            unsigned long offset) const noexcept {
   if (offset >= table_size) {

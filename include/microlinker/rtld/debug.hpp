@@ -29,7 +29,6 @@
 // The debugger ABI is C: these structures are read by debuggers out of process, so their members are the raw
 // pointers <link.h> defines (CODING_STANDARDS 6.8 allows raw pointers at an extern "C" boundary). The loader
 // builds and walks them only through the functions declared below.
-RELOCO_BEGIN_UNSAFE_CODE
 extern "C" {
 
 /** @brief One loaded image in the debugger's list (`<link.h>`). */
@@ -79,7 +78,6 @@ MICROLINKER_RTLD_ABI extern r_debug_extended _r_debug_extended;
 MICROLINKER_RTLD_ABI void _dl_debug_state() noexcept;
 
 } // extern "C"
-RELOCO_END_UNSAFE_CODE
 
 namespace microlinker::rtld {
 

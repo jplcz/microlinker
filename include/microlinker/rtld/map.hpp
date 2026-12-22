@@ -85,10 +85,11 @@ struct mapped_image {
 /**
  * @brief A view of `image`'s memory, checked against its segments.
  *
- * Unsafe tier: `image` must still be mapped in this address space (it converts the reservation's integer
- * address into a pointer). Call inside `RELOCO_BEGIN_UNSAFE_BUFFER_USAGE` / `RELOCO_END_UNSAFE_BUFFER_USAGE`.
+ * Unsafe: `image` must still be mapped in this address space (it converts the reservation's integer address
+ * into a pointer).
  */
-[[nodiscard]] RELOCO_UNSAFE_BUFFER_USAGE inline elf::image_view
+RELOCO_UNSAFE("image must still be mapped in this address space while the view is used")
+[[nodiscard]] inline elf::image_view
 unsafe_image_view(const mapped_image &image RELOCO_LIFETIMEBOUND) noexcept {
   const reloco::span<std::byte> memory = unsafe_bytes(image.reservation);
   const reloco::span<const elf::segment_access> segments(image.segments);
@@ -103,7 +104,7 @@ namespace detail {
       .read = (flags & elf::pf_r) != 0U, .write = (flags & elf::pf_w) != 0U, .execute = (flags & elf::pf_x) != 0U};
 }
 
-RELOCO_SAFE_MATH [[nodiscard]] inline reloco::result<unsigned long> try_page_up(unsigned long value,
+[[nodiscard]] inline reloco::result<unsigned long> try_page_up(unsigned long value,
                                                                                unsigned long page) noexcept {
   const unsigned long mask = RELOCO_TRY(reloco::checked_sub(page, 1UL));
   const unsigned long bumped = RELOCO_TRY(reloco::checked_add(value, mask));
@@ -237,7 +238,7 @@ template <typename Tag>
   requires os::os_backend<Tag>
 [[nodiscard]] reloco::result<mapped_image>
 try_adopt_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
-                const elf::elf_file &elf RELOCO_COPIES, unsigned long load_bias, reloco::allocator_ref alloc) noexcept {
+                const elf::elf_file &elf, unsigned long load_bias, reloco::allocator_ref alloc) noexcept {
   using traits = os::os_backend_traits<Tag>;
   const elf::file_header header = elf.header();
   if ((header.type != elf::et_dyn && header.type != elf::et_exec) || !arch::matches<arch::host_arch>(elf) ||
@@ -295,9 +296,8 @@ try_adopt_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::con
     if (phdr.type != elf::pt_note) {
       continue;
     }
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("image was just mapped into this address space and stays mapped while its notes are read")
     auto notes = unsafe_image_view(image).try_bytes(phdr.vaddr, phdr.filesz);
-    RELOCO_END_UNSAFE_BUFFER_USAGE
     if (notes.has_value()) {
       image.build_id = elf::find_gnu_build_id(*notes, phdr.vaddr, phdr.align);
     }
@@ -320,8 +320,8 @@ template <typename Tag>
   requires os::os_backend<Tag>
 [[nodiscard]] reloco::result<mapped_image>
 try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
-              typename os::os_backend_traits<Tag>::file_type file, const elf::elf_file &elf RELOCO_COPIES,
-              reloco::allocator_ref alloc, reloco::string_view name RELOCO_COPIES = {}) noexcept {
+              typename os::os_backend_traits<Tag>::file_type file, const elf::elf_file &elf,
+              reloco::allocator_ref alloc, reloco::string_view name = {}) noexcept {
   using traits = os::os_backend_traits<Tag>;
   const elf::file_header header = elf.header();
   if (header.type != elf::et_dyn || !arch::matches<arch::host_arch>(elf) || elf.order() != reloco::native_byte_order) {
@@ -407,10 +407,8 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
         const unsigned long offset = detail::page_down(phdr.offset, page);
         RELOCO_RETURN_IF_ERROR(traits::try_map_file(ctx, file, offset, file_pages, initial, segment_name.view()));
       }
-      // The file pages were just placed above, inside this image's own reservation.
-      RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+      RELOCO_UNSAFE("The file pages were just placed above, inside this image's own reservation.")
       const reloco::span<std::byte> pages = unsafe_bytes(file_pages);
-      RELOCO_END_UNSAFE_BUFFER_USAGE
       const std::size_t in_page = RELOCO_TRY(reloco::try_from<std::size_t>(phdr.vaddr - start));
       const std::size_t file_size = RELOCO_TRY(reloco::try_from<std::size_t>(phdr.filesz));
       if (copied) {
@@ -454,9 +452,8 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
     if (phdr.type != elf::pt_note) {
       continue;
     }
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("image was just mapped into this address space and stays mapped while its notes are read")
     auto notes = unsafe_image_view(image).try_bytes(phdr.vaddr, phdr.filesz);
-    RELOCO_END_UNSAFE_BUFFER_USAGE
     if (notes.has_value()) {
       image.build_id = elf::find_gnu_build_id(*notes, phdr.vaddr, phdr.align);
     }
@@ -619,7 +616,7 @@ try_set_text_writable(reloco::value_ref<typename os::os_backend_traits<Tag>::con
 template <typename Tag>
   requires os::os_backend<Tag>
 void unmap_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
-                 const mapped_image &image RELOCO_COPIES) noexcept {
+                 const mapped_image &image) noexcept {
   if (!image.adopted) {
     os::os_backend_traits<Tag>::unreserve(ctx, image.reservation); // with every segment placed in it
   }

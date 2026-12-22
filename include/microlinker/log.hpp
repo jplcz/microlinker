@@ -90,7 +90,7 @@ public:
 
   /** @brief Formats `fmt` with `args` (microfmt syntax) and writes it as one line at `lvl`. */
   template <typename... Args>
-  void write(level lvl, microfmt::string_view fmt RELOCO_COPIES, const Args &...args) const noexcept {
+  void write(level lvl, microfmt::string_view fmt, const Args &...args) const noexcept {
     if (!enabled(lvl)) {
       return;
     }
@@ -102,19 +102,19 @@ public:
     traits::debug_write(ctx_, line.view());
   }
 
-  template <typename... Args> void trace(microfmt::string_view fmt RELOCO_COPIES, const Args &...args) const noexcept {
+  template <typename... Args> void trace(microfmt::string_view fmt, const Args &...args) const noexcept {
     write(level::trace, fmt, args...);
   }
-  template <typename... Args> void debug(microfmt::string_view fmt RELOCO_COPIES, const Args &...args) const noexcept {
+  template <typename... Args> void debug(microfmt::string_view fmt, const Args &...args) const noexcept {
     write(level::debug, fmt, args...);
   }
-  template <typename... Args> void info(microfmt::string_view fmt RELOCO_COPIES, const Args &...args) const noexcept {
+  template <typename... Args> void info(microfmt::string_view fmt, const Args &...args) const noexcept {
     write(level::info, fmt, args...);
   }
-  template <typename... Args> void warn(microfmt::string_view fmt RELOCO_COPIES, const Args &...args) const noexcept {
+  template <typename... Args> void warn(microfmt::string_view fmt, const Args &...args) const noexcept {
     write(level::warn, fmt, args...);
   }
-  template <typename... Args> void error(microfmt::string_view fmt RELOCO_COPIES, const Args &...args) const noexcept {
+  template <typename... Args> void error(microfmt::string_view fmt, const Args &...args) const noexcept {
     write(level::error, fmt, args...);
   }
 

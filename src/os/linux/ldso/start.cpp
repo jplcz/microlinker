@@ -171,8 +171,6 @@ constexpr unsigned long at_phdr = 3;
 constexpr unsigned long at_phnum = 5;
 constexpr unsigned long at_entry = 9;
 
-RELOCO_BEGIN_UNSAFE_CODE
-RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
 
 /// The NUL-terminated string at `text`, bounded.
 reloco::string_view c_string(const char *text) noexcept {
@@ -400,5 +398,3 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   return entry;
 }
 
-RELOCO_END_UNSAFE_BUFFER_USAGE
-RELOCO_END_UNSAFE_CODE

@@ -43,7 +43,7 @@ inline constexpr std::uint8_t stt_tls = 6;
 inline constexpr std::uint8_t stt_gnu_ifunc = 10;
 
 /** @brief A dynamic symbol table entry, widened to the ELF64 field sizes. */
-struct RELOCO_COPYABLE symbol {
+struct symbol {
   std::uint32_t name = 0; ///< String table offset.
   std::uint8_t info = 0;
   std::uint8_t other = 0;
@@ -57,26 +57,26 @@ struct RELOCO_COPYABLE symbol {
 };
 
 /** @brief A symbol together with its index in the dynamic symbol table. */
-struct RELOCO_COPYABLE symbol_match {
+struct symbol_match {
   std::uint32_t index = 0;
   symbol sym{};
 };
 
 /** @brief GNU hash of `name` (`DT_GNU_HASH`, the djb2 hash). */
-[[nodiscard]] std::uint32_t gnu_hash(reloco::string_view name RELOCO_COPIES) noexcept;
+[[nodiscard]] std::uint32_t gnu_hash(reloco::string_view name) noexcept;
 
 /** @brief SysV ELF hash of `name` (`DT_HASH`). */
-[[nodiscard]] std::uint32_t sysv_hash(reloco::string_view name RELOCO_COPIES) noexcept;
+[[nodiscard]] std::uint32_t sysv_hash(reloco::string_view name) noexcept;
 
 /** @brief Symbol `index` of the dynamic symbol table. */
-[[nodiscard]] reloco::result<symbol> try_read_symbol(const image_view &image RELOCO_COPIES,
-                                                     const dynamic_info &dynamic RELOCO_COPIES,
+[[nodiscard]] reloco::result<symbol> try_read_symbol(const image_view &image,
+                                                     const dynamic_info &dynamic,
                                                      unsigned long index) noexcept;
 
 /** @brief The name of `sym`. */
-[[nodiscard]] reloco::result<reloco::string_view> try_symbol_name(const image_view &image RELOCO_COPIES,
-                                                                  const dynamic_info &dynamic RELOCO_COPIES,
-                                                                  const symbol &sym RELOCO_COPIES) noexcept;
+[[nodiscard]] reloco::result<reloco::string_view> try_symbol_name(const image_view &image,
+                                                                  const dynamic_info &dynamic,
+                                                                  const symbol &sym) noexcept;
 
 /**
  * @brief The version a symbol reference asks for (GNU symbol versioning, see `versions.hpp`).
@@ -96,8 +96,8 @@ struct RELOCO_POINTER version_request {
  * @brief Number of entries in the dynamic symbol table, from its hash table: `nchain` of `DT_HASH`, or the end of
  *        the last `DT_GNU_HASH` chain. `error::unsupported_operation` if the image has no hash table.
  */
-[[nodiscard]] reloco::result<unsigned long> try_symbol_count(const image_view &image RELOCO_COPIES,
-                                                             const dynamic_info &dynamic RELOCO_COPIES) noexcept;
+[[nodiscard]] reloco::result<unsigned long> try_symbol_count(const image_view &image,
+                                                             const dynamic_info &dynamic) noexcept;
 
 /**
  * @brief Finds the definition of `name` exported by the image, in the version `version` asks for.
@@ -105,9 +105,9 @@ struct RELOCO_POINTER version_request {
  * Only defined, non-local symbols match. `error::not_found` if there is none, `error::unsupported_operation` if
  * the image has no hash table, other errors if the table is malformed.
  */
-[[nodiscard]] reloco::result<symbol_match> try_find_symbol(const image_view &image RELOCO_COPIES,
-                                                           const dynamic_info &dynamic RELOCO_COPIES,
-                                                           reloco::string_view name RELOCO_COPIES,
-                                                           version_request version RELOCO_COPIES = {}) noexcept;
+[[nodiscard]] reloco::result<symbol_match> try_find_symbol(const image_view &image,
+                                                           const dynamic_info &dynamic,
+                                                           reloco::string_view name,
+                                                           version_request version = {}) noexcept;
 
 } // namespace microlinker::elf

@@ -56,7 +56,7 @@ public:
       : ctx_(ctx) {}
 
   /** @brief `bytes` rounded up to whole pages. */
-  RELOCO_SAFE_MATH [[nodiscard]] reloco::result<std::size_t> try_round(std::size_t bytes) const noexcept {
+  [[nodiscard]] reloco::result<std::size_t> try_round(std::size_t bytes) const noexcept {
     const std::size_t page = page_size();
     const std::size_t mask = RELOCO_TRY(reloco::checked_sub(page, std::size_t{1}));
     const std::size_t bumped = RELOCO_TRY(reloco::checked_add(bytes, mask));
@@ -92,13 +92,12 @@ public:
                                                                  std::size_t new_size, std::size_t alignment) noexcept {
     const os::address_range fresh = RELOCO_TRY(try_allocate(new_size, alignment));
     const std::size_t count = old_size < new_size ? old_size : new_size;
-    // Both blocks are pages this allocator handed out and that are still mapped read-write.
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    const reloco::span<const std::byte> from = unsafe_bytes(os::address_range{.base = base, .size = count});
-    const reloco::span<std::byte> to = unsafe_bytes(os::address_range{.base = fresh.base, .size = count});
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    for (std::size_t index = 0; index < count; ++index) {
-      to[index] = from[index];
+    RELOCO_UNSAFE("Both blocks are pages this allocator handed out and that are still mapped read-write.") {
+      const reloco::span<const std::byte> from = unsafe_bytes(os::address_range{.base = base, .size = count});
+      const reloco::span<std::byte> to = unsafe_bytes(os::address_range{.base = fresh.base, .size = count});
+      for (std::size_t index = 0; index < count; ++index) {
+        to[index] = from[index];
+      }
     }
     deallocate(base, old_size);
     return fresh;
@@ -152,7 +151,6 @@ private:
 
 } // namespace microlinker::rtld
 
-RELOCO_BEGIN_UNSAFE_CODE
 
 /// reloco's allocator contract passes raw block pointers; they are converted to backend addresses right here.
 template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_allocator_tag<Tag>> {
@@ -182,4 +180,3 @@ template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_
   }
 };
 
-RELOCO_END_UNSAFE_CODE

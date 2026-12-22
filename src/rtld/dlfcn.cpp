@@ -24,8 +24,6 @@
 #include <cstdint>
 
 // The C ABI is raw pointers, as in abi.cpp.
-RELOCO_BEGIN_UNSAFE_CODE
-RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
 
 namespace {
 
@@ -267,5 +265,3 @@ MICROLINKER_RTLD_ABI int dlinfo(void *handle, int request, void *arg) {
 
 } // extern "C"
 
-RELOCO_END_UNSAFE_BUFFER_USAGE
-RELOCO_END_UNSAFE_CODE

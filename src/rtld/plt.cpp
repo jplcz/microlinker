@@ -13,14 +13,12 @@
 
 extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_plt_fixup(unsigned long cookie,
                                                                                     unsigned long index) noexcept {
-  // The registration the active loader published; it stays alive while active, and a lazy slot exists only in an
-  // object the active loader loaded.
-  RELOCO_BEGIN_UNSAFE_CODE
-  const microlinker::rtld::active_loader *const loader =
-      microlinker::rtld::active_loader_slot().load(std::memory_order_acquire);
-  RELOCO_ASSERT(loader != nullptr, "lazy binding without an active loader");
-  return loader->hooks->plt_fixup(loader->loader, cookie, index);
-  RELOCO_END_UNSAFE_CODE
+  RELOCO_UNSAFE("The registration the active loader published; it stays alive while active, and a lazy slot exists only in an object the active loader loaded.") {
+    const microlinker::rtld::active_loader *const loader =
+        microlinker::rtld::active_loader_slot().load(std::memory_order_acquire);
+    RELOCO_ASSERT(loader != nullptr, "lazy binding without an active loader");
+    return loader->hooks->plt_fixup(loader->loader, cookie, index);
+  }
 }
 
 // Each trampoline saves what a C++ call may clobber among the registers that carry arguments (general registers

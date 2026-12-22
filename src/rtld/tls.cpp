@@ -28,8 +28,6 @@ std::atomic<const active_loader *> &active_loader_slot() noexcept {
 
 // __tls_get_addr works on raw machine addresses: the thread pointer, the DTV it points to and the blocks the DTV
 // points to are an ABI shared with compiled code, not objects this program declared.
-RELOCO_BEGIN_UNSAFE_CODE
-RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
 
 namespace {
 
@@ -67,8 +65,6 @@ extern "C" unsigned long microlinker_tlsdesc_resolve(const unsigned long *descri
          tp;
 }
 
-RELOCO_END_UNSAFE_BUFFER_USAGE
-RELOCO_END_UNSAFE_CODE
 
 // TLS descriptor resolvers. The descriptor is two words, [resolver][argument] ([argument][resolver] on Arm); for
 // a module in static TLS the argument is the variable's offset from the thread pointer, which the resolver returns.

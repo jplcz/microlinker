@@ -36,7 +36,7 @@
 namespace microlinker::tls {
 
 /** @brief Assigns static TLS offsets in load order for architecture `Arch`. */
-template <arch::arch_id Arch> class RELOCO_COPYABLE RELOCO_SAFE_MATH static_tls_layout {
+template <arch::arch_id Arch> class static_tls_layout {
 public:
   using traits = arch::arch_traits<Arch>;
 

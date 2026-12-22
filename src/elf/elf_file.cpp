@@ -117,7 +117,7 @@ template <typename T>
 }
 
 /// Checks that the program header table lies inside the file and has the entry size of its class.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate_program_header_table(std::size_t image_size,
+[[nodiscard]] reloco::result<void> try_validate_program_header_table(std::size_t image_size,
                                                                                      const file_header &header) noexcept {
   if (header.phnum == 0) {
     return {};
@@ -168,7 +168,7 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate_program_header_
 }
 
 /// Exclusive end of `segment`'s address range, after checking that it fits the address space of its class.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_address_end(const program_header &segment,
+[[nodiscard]] reloco::result<unsigned long> try_address_end(const program_header &segment,
                                                                             elf_class file_class) noexcept {
   const unsigned long end = RELOCO_TRY(reloco::checked_add(segment.vaddr, segment.memsz));
   if constexpr (sizeof(unsigned long) > 4U) { // on a 32-bit host checked_add above already enforces the limit
@@ -180,7 +180,7 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_address_end(con
 }
 
 /// Checks one segment against the file; returns the exclusive end of its address range.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long>
+[[nodiscard]] reloco::result<unsigned long>
 try_validate_segment(std::uint64_t file_size, const program_header &segment, elf_class file_class) noexcept {
   const unsigned long file_end = RELOCO_TRY(reloco::checked_add(segment.offset, segment.filesz));
   if (file_end > file_size) {

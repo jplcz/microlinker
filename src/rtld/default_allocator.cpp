@@ -28,7 +28,6 @@ template <> struct reloco::allocator_traits<microlinker::detail::refusing_alloca
     return reloco::unexpected(reloco::error::allocation_failed);
   }
 
-  RELOCO_BEGIN_UNSAFE_CODE
   static void deallocate(void * /*ptr*/, std::size_t /*size*/) noexcept {} // nothing was ever handed out
 
   [[nodiscard]] static reloco::result<reloco::mem_block> reallocate(void * /*ptr*/, std::size_t /*old_size*/,
@@ -36,15 +35,14 @@ template <> struct reloco::allocator_traits<microlinker::detail::refusing_alloca
                                                                     std::size_t /*alignment*/) noexcept {
     return reloco::unexpected(reloco::error::allocation_failed);
   }
-  RELOCO_END_UNSAFE_CODE
 };
 
 namespace {
 
 // The installed allocator, which lives as long as the process (install_default_allocator's precondition).
-RELOCO_BEGIN_UNSAFE_CODE
+RELOCO_UNSAFE("a raw pointer to the installed allocator, which install_default_allocator's precondition says lives "
+              "as long as the process")
 constinit std::atomic<const reloco::allocator_ref *> g_installed{nullptr};
-RELOCO_END_UNSAFE_CODE
 
 } // namespace
 
@@ -53,11 +51,12 @@ void microlinker::rtld::install_default_allocator(const reloco::allocator_ref &a
 }
 
 reloco::allocator_ref reloco::reloco_global_alloc::default_allocator() noexcept {
-  RELOCO_BEGIN_UNSAFE_CODE
-  const reloco::allocator_ref *const installed = g_installed.load(std::memory_order_acquire);
-  if (installed != nullptr) {
-    return *installed; // lives as long as the process
+  RELOCO_UNSAFE("installed was stored by install_default_allocator, whose precondition is that the allocator lives "
+                "as long as the process") {
+    const reloco::allocator_ref *const installed = g_installed.load(std::memory_order_acquire);
+    if (installed != nullptr) {
+      return *installed; // lives as long as the process
+    }
   }
-  RELOCO_END_UNSAFE_CODE
   return reloco::allocator<microlinker::detail::refusing_allocator_tag>::ref();
 }

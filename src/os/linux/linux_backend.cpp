@@ -132,7 +132,7 @@ template <typename Call> [[nodiscard]] long retrying(const Call &call) noexcept 
 [[nodiscard]] bool is_power_of_two(std::size_t value) noexcept { return __builtin_popcountll(value) == 1; }
 
 /// Rounds `value` up to `alignment`, a power of two.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_align_up(unsigned long value,
+[[nodiscard]] reloco::result<unsigned long> try_align_up(unsigned long value,
                                                                           unsigned long alignment) noexcept {
   const unsigned long mask = RELOCO_TRY(reloco::checked_sub(alignment, 1UL));
   const unsigned long bumped = RELOCO_TRY(reloco::checked_add(value, mask));
@@ -141,7 +141,6 @@ RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_align_up(unsign
 
 // The functions below are the boundary to the kernel, whose calls take raw addresses. Each one converts between
 // integer addresses and pointers right at the call and does nothing else with the pointer.
-RELOCO_BEGIN_UNSAFE_CODE
 
 /// `mmap`; `offset` is page-aligned. 32-bit kernels take it in 4096-byte units (`mmap2`).
 [[nodiscard]] long sys_mmap(unsigned long address, std::size_t size, int prot, int flags, int fd,
@@ -221,9 +220,7 @@ void sys_close(int fd) noexcept { static_cast<void>(linux_syscall(__NR_close, fd
 
 [[nodiscard]] reloco::result<std::size_t> sys_pread(int fd, reloco::span<std::byte> out,
                                                     std::uint64_t offset) noexcept {
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
   const long buffer = std::bit_cast<long>(out.unsafe_data());
-  RELOCO_END_UNSAFE_BUFFER_USAGE
   const auto count = static_cast<long>(out.size());
   const long result = retrying([fd, buffer, count, offset]() noexcept {
 #if defined(__LP64__)
@@ -263,9 +260,7 @@ void sys_close(int fd) noexcept { static_cast<void>(linux_syscall(__NR_close, fd
 }
 
 [[nodiscard]] reloco::result<std::size_t> sys_write_stderr(reloco::string_view text) noexcept {
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
   const long result = sys_write(2, text.unsafe_data(), text.size());
-  RELOCO_END_UNSAFE_BUFFER_USAGE
   return checked(result);
 }
 
@@ -323,12 +318,10 @@ constexpr std::size_t max_execfn_length = PATH_MAX;
   }
   const char *const text = std::bit_cast<const char *>(static_cast<unsigned long>(address));
   std::size_t length = 0;
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
   while (length < max_execfn_length && text[length] != '\0') {
     ++length;
   }
   return reloco::string_view(reloco::span<const char>(text, length));
-  RELOCO_END_UNSAFE_BUFFER_USAGE
 }
 
 void sys_futex(const wait_word &word, int operation, std::uint32_t value) noexcept {
@@ -359,7 +352,6 @@ void sys_futex(const wait_word &word, int operation, std::uint32_t value) noexce
   }
 }
 
-RELOCO_END_UNSAFE_CODE
 
 } // namespace
 
@@ -555,8 +547,6 @@ private:
   bool ok_ = true;
 };
 
-RELOCO_BEGIN_UNSAFE_CODE
-RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
 
 /// Maps the identical pages of shared RELRO file `fd` (`range.size` bytes) over `range`.
 void attach_identical_pages(int fd, address_range range, std::size_t page) noexcept {
@@ -606,8 +596,6 @@ void sys_publish(const reloco::array<char, PATH_MAX> &temporary, const reloco::a
   return true;
 }
 
-RELOCO_END_UNSAFE_BUFFER_USAGE
-RELOCO_END_UNSAFE_CODE
 
 } // namespace
 
@@ -688,9 +676,9 @@ void name_anonymous(address_range range, reloco::string_view name) noexcept {
     const bool printable = c >= ' ' && c <= '~';
     terminated[index] = printable && c != '\\' && c != '`' && c != '$' && c != '[' && c != ']' ? c : '_';
   }
-  RELOCO_BEGIN_UNSAFE_CODE
-  static_cast<void>(sys_name_anonymous(range, terminated.data()));
-  RELOCO_END_UNSAFE_CODE
+  RELOCO_UNSAFE("terminated is a NUL-terminated buffer that outlives the call, and the kernel only reads it") {
+    static_cast<void>(sys_name_anonymous(range, terminated.data()));
+  }
 }
 
 } // namespace
@@ -698,7 +686,7 @@ void name_anonymous(address_range range, reloco::string_view name) noexcept {
 namespace {
 
 /// `size` bytes of anonymous memory with access `prot`, starting at a multiple of `alignment`.
-RELOCO_SAFE_MATH reloco::result<address_range> try_map_aligned(std::size_t page, std::size_t size,
+reloco::result<address_range> try_map_aligned(std::size_t page, std::size_t size,
                                                                std::size_t alignment, int prot) noexcept {
   if (size == 0U || !is_power_of_two(alignment)) {
     return reloco::unexpected(reloco::error::invalid_argument);

@@ -68,9 +68,9 @@ using path_buffer = reloco::inline_string<max_path_length + 1>;
  * @return `error::unsupported_operation` for any other `$` token, `error::capacity_exceeded` if the result is
  *         longer than `max_path_length`.
  */
-[[nodiscard]] reloco::result<void> try_build_candidate(reloco::string_view entry RELOCO_COPIES,
-                                                       reloco::string_view origin RELOCO_COPIES,
-                                                       reloco::string_view name RELOCO_COPIES,
+[[nodiscard]] reloco::result<void> try_build_candidate(reloco::string_view entry,
+                                                       reloco::string_view origin,
+                                                       reloco::string_view name,
                                                        path_buffer &out) noexcept;
 
 } // namespace microlinker::rtld

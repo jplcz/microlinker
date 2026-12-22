@@ -22,7 +22,7 @@ struct dyn_entry {
 };
 
 /// Reads dynamic entry `index`: `d_tag` is signed (Elf32_Sword/Elf64_Sxword), `d_un` an address-sized word.
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<dyn_entry> try_read_entry(const image_view &image, unsigned long vaddr,
+[[nodiscard]] reloco::result<dyn_entry> try_read_entry(const image_view &image, unsigned long vaddr,
                                                                        std::size_t index) noexcept {
   const unsigned long word = image.word_size();
   const unsigned long entry_size = RELOCO_TRY(reloco::checked_mul(word, 2UL));
@@ -205,7 +205,7 @@ struct entry_sizes {
   return true;
 }
 
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<void> try_validate(const image_view &image, dynamic_info &info,
+[[nodiscard]] reloco::result<void> try_validate(const image_view &image, dynamic_info &info,
                                                                 const entry_sizes &sizes) noexcept {
   const unsigned long word = image.word_size();
   const unsigned long rela_size = RELOCO_TRY(reloco::checked_mul(word, 3UL));

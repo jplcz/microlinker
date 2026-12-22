@@ -69,9 +69,9 @@ reloco::result<rtld::mapped_image> map(reloco::value_ref<backend::context_type> 
 }
 
 elf::image_view view_of(const rtld::mapped_image &image) noexcept {
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-  return rtld::unsafe_image_view(image);
-  RELOCO_END_UNSAFE_BUFFER_USAGE
+  RELOCO_UNSAFE("test code: callers pass images that stay mapped while the view is used") {
+    return rtld::unsafe_image_view(image);
+  }
 }
 
 class LoadFixture : public ::testing::TestWithParam<const char *> {

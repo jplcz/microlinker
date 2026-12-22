@@ -38,7 +38,7 @@
 namespace microlinker::elf {
 
 /** @brief One loaded segment as the view enforces it: link-time range and whether it may be written. */
-struct RELOCO_COPYABLE segment_access {
+struct segment_access {
   unsigned long vaddr = 0;
   unsigned long size = 0;
   bool writable = false;
@@ -46,7 +46,7 @@ struct RELOCO_COPYABLE segment_access {
 };
 
 /** @brief A borrowed view of a mapped image's memory. */
-class RELOCO_POINTER RELOCO_COPYABLE image_view {
+class RELOCO_POINTER image_view {
 public:
   image_view(reloco::span<std::byte> memory RELOCO_LIFETIMEBOUND, unsigned long vaddr_base, elf_class file_class,
              reloco::byte_order order) noexcept

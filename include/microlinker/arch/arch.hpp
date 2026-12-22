@@ -51,7 +51,7 @@ enum class tls_variant : std::uint8_t {
 inline constexpr std::uint32_t reloc_absent = 0xffffffffU;
 
 /** @brief Dynamic relocation types the loader processes. */
-struct RELOCO_COPYABLE dynamic_relocations {
+struct dynamic_relocations {
   std::uint32_t none = reloc_absent;
   std::uint32_t word = reloc_absent;       ///< S + A, one address-sized word.
   std::uint32_t copy = reloc_absent;       ///< Copy the symbol's initial data into the executable.
@@ -229,7 +229,7 @@ template <> struct arch_traits<arch_id::riscv64> {
 };
 
 /** @brief True when `file` was built for `Arch` (machine and class). */
-template <arch_id Arch> [[nodiscard]] bool matches(const elf::elf_file &file RELOCO_COPIES) noexcept {
+template <arch_id Arch> [[nodiscard]] bool matches(const elf::elf_file &file) noexcept {
   return file.header().machine == arch_traits<Arch>::machine && file.file_class() == arch_traits<Arch>::file_class;
 }
 

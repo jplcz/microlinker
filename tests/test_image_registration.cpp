@@ -58,7 +58,7 @@ std::string file_name(const std::string &path) { return path.substr(path.rfind('
 namespace microlinker::os {
 
 template <> struct os_backend_traits<registry_tag> : os_backend_traits<linux_backend_tag> {
-  struct RELOCO_COPYABLE image_handle_type {
+  struct image_handle_type {
     int id = 0;
   };
 

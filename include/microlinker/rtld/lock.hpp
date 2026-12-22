@@ -43,7 +43,7 @@ namespace microlinker::rtld {
 namespace detail {
 
 /// Placeholder for the saved signal mask when the backend cannot mask signals.
-struct RELOCO_COPYABLE no_signal_mask {};
+struct no_signal_mask {};
 
 template <typename Tag> struct saved_signals {
   using type = no_signal_mask;

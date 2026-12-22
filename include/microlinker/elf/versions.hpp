@@ -58,36 +58,36 @@ struct RELOCO_POINTER version_requirement {
 };
 
 /** @brief Raw `DT_VERSYM` entry of dynamic symbol `symbol_index`; `error::not_found` if the object has none. */
-[[nodiscard]] reloco::result<std::uint16_t> try_version_index(const image_view &image RELOCO_COPIES,
-                                                              const dynamic_info &dynamic RELOCO_COPIES,
+[[nodiscard]] reloco::result<std::uint16_t> try_version_index(const image_view &image,
+                                                              const dynamic_info &dynamic,
                                                               unsigned long symbol_index) noexcept;
 
 /** @brief Visitor over version entries: return true to continue, false to stop. */
 template <typename Entry> using version_visitor = reloco::function_ref<reloco::result<bool>(const Entry &)>;
 
 /** @brief Calls `visit` on each `DT_VERDEF` entry in order. An object without the table has none. */
-[[nodiscard]] reloco::result<void> try_for_each_version_definition(const image_view &image RELOCO_COPIES,
-                                                                   const dynamic_info &dynamic RELOCO_COPIES,
+[[nodiscard]] reloco::result<void> try_for_each_version_definition(const image_view &image,
+                                                                   const dynamic_info &dynamic,
                                                                    version_visitor<version_definition> visit) noexcept;
 
 /** @brief Calls `visit` on each `DT_VERNEED` auxiliary entry in order. An object without the table has none. */
 [[nodiscard]] reloco::result<void> try_for_each_version_requirement(
-    const image_view &image RELOCO_COPIES, const dynamic_info &dynamic RELOCO_COPIES,
+    const image_view &image, const dynamic_info &dynamic,
     version_visitor<version_requirement> visit) noexcept;
 
 /** @brief The `DT_VERDEF` entry with index `index`, or `error::not_found`. */
-[[nodiscard]] reloco::result<version_definition> try_find_version_definition(const image_view &image RELOCO_COPIES,
-                                                                             const dynamic_info &dynamic RELOCO_COPIES,
+[[nodiscard]] reloco::result<version_definition> try_find_version_definition(const image_view &image,
+                                                                             const dynamic_info &dynamic,
                                                                              std::uint16_t index) noexcept;
 
 /** @brief The `DT_VERDEF` entry named `name` (with SysV hash `hash`), or `error::not_found`. */
-[[nodiscard]] reloco::result<version_definition> try_find_version_definition(const image_view &image RELOCO_COPIES,
-                                                                             const dynamic_info &dynamic RELOCO_COPIES,
-                                                                             reloco::string_view name RELOCO_COPIES,
+[[nodiscard]] reloco::result<version_definition> try_find_version_definition(const image_view &image,
+                                                                             const dynamic_info &dynamic,
+                                                                             reloco::string_view name,
                                                                              std::uint32_t hash) noexcept;
 
 /** @brief The `DT_VERNEED` auxiliary entry whose `DT_VERSYM` index is `index`, or `error::not_found`. */
 [[nodiscard]] reloco::result<version_requirement> try_find_version_requirement(
-    const image_view &image RELOCO_COPIES, const dynamic_info &dynamic RELOCO_COPIES, std::uint16_t index) noexcept;
+    const image_view &image, const dynamic_info &dynamic, std::uint16_t index) noexcept;
 
 } // namespace microlinker::elf

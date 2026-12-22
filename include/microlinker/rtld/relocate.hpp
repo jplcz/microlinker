@@ -66,7 +66,7 @@ namespace microlinker::rtld {
  * For an ordinary symbol only `address` matters. For a TLS symbol (`STT_TLS`), `address` is unused and the
  * relocation is computed from `value` (the variable's offset in its module's TLS block) and the defining module.
  */
-struct RELOCO_COPYABLE symbol_binding {
+struct symbol_binding {
   unsigned long address = 0;  ///< Run-time address of the definition (an IFUNC's resolved implementation); 0 for
                               ///< an unresolved weak reference.
   unsigned long value = 0;    ///< The definition's `st_value`.
@@ -77,7 +77,7 @@ struct RELOCO_COPYABLE symbol_binding {
 };
 
 /** @brief Facts about the object being relocated and the process that relocations need beyond symbols. */
-struct RELOCO_COPYABLE relocation_context {
+struct relocation_context {
   /// `tls_module` / `tls_offset` / `tls_static` of the object itself, for references to its own TLS block
   /// (symbol index 0).
   symbol_binding tls_self{};
@@ -115,7 +115,7 @@ concept symbol_resolver =
     };
 
 /** @brief How many relocations of each kind were applied. */
-struct RELOCO_COPYABLE relocation_stats {
+struct relocation_stats {
   std::size_t relative = 0; ///< `RELATIVE` and `RELR` entries.
   std::size_t symbolic = 0; ///< Relocations that needed a symbol.
   std::size_t copied = 0;   ///< `COPY` relocations.
@@ -125,7 +125,7 @@ struct RELOCO_COPYABLE relocation_stats {
 
 namespace detail {
 
-struct RELOCO_COPYABLE relocation {
+struct relocation {
   unsigned long offset = 0;
   std::uint32_t type = 0;
   std::uint32_t symbol = 0;
@@ -133,7 +133,7 @@ struct RELOCO_COPYABLE relocation {
 };
 
 /// Address of record `index` in a table of `entry_size`-byte records.
-RELOCO_SAFE_MATH [[nodiscard]] inline reloco::result<unsigned long>
+[[nodiscard]] inline reloco::result<unsigned long>
 try_record_address(const elf::table_range &table, unsigned long index, unsigned long entry_size) noexcept {
   const unsigned long offset = RELOCO_TRY(reloco::checked_mul(index, entry_size));
   return reloco::checked_add(table.vaddr, offset);
@@ -237,10 +237,8 @@ template <typename Resolver>
   if (size != 0U && source.address == 0U) {
     return reloco::unexpected(reloco::error::not_found); // a weak definition that did not resolve
   }
-  // The definition lies in an object that is mapped and (being a dependency) already relocated.
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+  RELOCO_UNSAFE("The definition lies in an object that is mapped and (being a dependency) already relocated.")
   const reloco::span<std::byte> from = unsafe_bytes(os::address_range{.base = source.address, .size = target.size()});
-  RELOCO_END_UNSAFE_BUFFER_USAGE
   for (std::size_t index = 0; index < target.size(); ++index) {
     target[index] = from[index];
   }
@@ -378,10 +376,10 @@ template <arch::arch_id Arch, typename Resolver>
  */
 template <arch::arch_id Arch, typename Resolver>
   requires symbol_resolver<Resolver>
-[[nodiscard]] reloco::result<relocation_stats> try_relocate(const elf::image_view &image RELOCO_COPIES,
-                                                            const elf::dynamic_info &dynamic RELOCO_COPIES,
+[[nodiscard]] reloco::result<relocation_stats> try_relocate(const elf::image_view &image,
+                                                            const elf::dynamic_info &dynamic,
                                                             unsigned long load_bias, Resolver &resolve,
-                                                            relocation_context context RELOCO_COPIES = {}) noexcept {
+                                                            relocation_context context = {}) noexcept {
   static_assert(Arch == arch::host_arch, "only images of the host's own architecture and class are relocated");
   if (image.file_class() != arch::arch_traits<Arch>::file_class) {
     return reloco::unexpected(reloco::error::unsupported_operation);
@@ -416,11 +414,11 @@ template <arch::arch_id Arch, typename Resolver>
  */
 template <arch::arch_id Arch, typename Resolver>
   requires symbol_resolver<Resolver>
-[[nodiscard]] reloco::result<unsigned long> try_bind_lazy_slot(const elf::image_view &image RELOCO_COPIES,
-                                                               const elf::dynamic_info &dynamic RELOCO_COPIES,
+[[nodiscard]] reloco::result<unsigned long> try_bind_lazy_slot(const elf::image_view &image,
+                                                               const elf::dynamic_info &dynamic,
                                                                unsigned long load_bias, unsigned long index,
                                                                Resolver &resolve,
-                                                               relocation_context context RELOCO_COPIES) noexcept {
+                                                               relocation_context context) noexcept {
   const bool rela = dynamic.jmprel_is_rela;
   const unsigned long entry_size = static_cast<unsigned long>(image.word_size()) * (rela ? 3U : 2U);
   if (index >= dynamic.jmprel.size / entry_size) {

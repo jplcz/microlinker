@@ -98,7 +98,7 @@ namespace microlinker::os {
  * @brief The CPU capability bits IFUNC resolvers choose implementations by, in the kernel's encoding for the
  *        architecture (Linux and FreeBSD `AT_HWCAP` / `AT_HWCAP2`). Zero means "nothing beyond the baseline".
  */
-struct RELOCO_COPYABLE cpu_features {
+struct cpu_features {
   unsigned long hwcap = 0;
   unsigned long hwcap2 = 0;
   /// RISC-V: address of a function with `__riscv_hwprobe`'s signature and result, which IFUNC resolvers get as
@@ -110,20 +110,20 @@ struct RELOCO_COPYABLE cpu_features {
 inline constexpr std::size_t default_region_name_length = 31;
 
 /** @brief A range of addresses in the address space images are loaded into. */
-struct RELOCO_COPYABLE address_range {
+struct address_range {
   unsigned long base = 0;
   std::size_t size = 0;
 };
 
 /** @brief Access permissions of a memory range. */
-struct RELOCO_COPYABLE memory_protection {
+struct memory_protection {
   bool read = false;
   bool write = false;
   bool execute = false;
 };
 
 /** @brief What the loader tells a kernel about an image it loaded (see `can_register_images`). */
-struct RELOCO_POINTER RELOCO_COPYABLE image_info {
+struct RELOCO_POINTER image_info {
   reloco::string_view path{};      ///< Path the image was opened from; borrowed for the call only.
   reloco::string_view soname{};    ///< `DT_SONAME`, empty if absent; borrowed for the call only.
   address_range mapping{};         ///< The whole reservation.
@@ -151,7 +151,7 @@ enum class image_role : std::uint8_t {
  * At least one of `header` and `phdr` is non-zero. With only `phdr`, the load bias comes from the image's
  * `PT_PHDR` entry (`phdr - PT_PHDR.p_vaddr`), as for a Linux executable described by `AT_PHDR`.
  */
-struct RELOCO_POINTER RELOCO_COPYABLE preloaded_image {
+struct RELOCO_POINTER preloaded_image {
   image_role role = image_role::library;
   unsigned long header = 0; ///< Address of the ELF header, 0 if the kernel did not say.
   unsigned long phdr = 0;   ///< Address of the program header table, 0 to read it through `header`.
@@ -168,7 +168,7 @@ struct RELOCO_POINTER RELOCO_COPYABLE preloaded_image {
  * Opaque to the loader, which only compares identities; a POSIX kernel reports the device and the inode. Both are
  * file-system numbers, 64-bit on every host (as `statx` reports them), not addresses.
  */
-struct RELOCO_COPYABLE file_identity {
+struct file_identity {
   std::uint64_t device = 0; ///< The file system (or volume) holding the file.
   std::uint64_t object = 0; ///< The file within it (inode, vnode, ...).
 
@@ -183,7 +183,7 @@ struct RELOCO_COPYABLE file_identity {
  * (for example the GNU build ID) and `dependencies` a digest of the resolved dependency addresses; the loader
  * computes both.
  */
-struct RELOCO_POINTER RELOCO_COPYABLE relro_key {
+struct RELOCO_POINTER relro_key {
   reloco::string_view soname{};       ///< `DT_SONAME` or path; borrowed for the call only.
   reloco::span<const std::byte> identity{}; ///< Content identity, such as the GNU build ID; borrowed for the call.
   unsigned long load_bias = 0;
@@ -211,8 +211,7 @@ using wait_word = std::atomic<std::uint32_t>;
 /**
  * @brief The mandatory part of the backend contract.
  *
- * `file_type` (and `signal_mask_type`, `image_handle_type` where present) are small handles passed by value: mark
- * them `RELOCO_COPYABLE`.
+ * `file_type` (and `signal_mask_type`, `image_handle_type` where present) are small handles passed by value.
  */
 template <typename Tag>
 concept os_backend =
@@ -287,13 +286,13 @@ concept can_map_file =
     };
 
 /** @brief What a library service hands over: an open file for the library and the service's handle on it. */
-template <typename File, typename Handle> struct RELOCO_COPYABLE provided_library {
+template <typename File, typename Handle> struct provided_library {
   File file{};
   Handle handle{};
 };
 
 /** @brief One library instance the process holds from the service: its handle and the name it was asked for. */
-template <typename Handle> struct RELOCO_POINTER RELOCO_COPYABLE loaded_library {
+template <typename Handle> struct RELOCO_POINTER loaded_library {
   Handle handle{};
   reloco::string_view name{}; ///< Borrowed from the loader; valid during the call it was passed to.
 };
@@ -319,7 +318,7 @@ public:
     iterator(const loaded_libraries &range RELOCO_LIFETIMEBOUND, std::size_t index) noexcept
         : range_(&range), index_(index) {}
 
-    RELOCO_CHECKED [[nodiscard]] value_type operator*() const noexcept {
+    [[nodiscard]] value_type operator*() const noexcept {
       RELOCO_ASSERT(range_ != nullptr, "loaded_libraries: dereferencing an unset iterator");
       return (*range_)[index_];
     }
@@ -341,7 +340,7 @@ public:
 
   [[nodiscard]] std::size_t size() const noexcept { return count_; }
   [[nodiscard]] bool empty() const noexcept { return count_ == 0U; }
-  RELOCO_CHECKED [[nodiscard]] loaded_library<Handle> operator[](std::size_t index) const noexcept {
+  [[nodiscard]] loaded_library<Handle> operator[](std::size_t index) const noexcept {
     RELOCO_ASSERT(index < count_, "loaded_libraries: index out of range");
     return entry_(owner_, index);
   }

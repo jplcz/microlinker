@@ -21,7 +21,6 @@
 
 // The whole interface is the C ABI's raw pointers and function pointers: thread pointers travel as void *, the
 // active loader as a pointer to its registration. Converted to native words at this boundary only.
-RELOCO_BEGIN_UNSAFE_CODE
 
 namespace {
 
@@ -269,10 +268,8 @@ constinit std::size_t startup_auxv_words = 0;
 constinit unsigned long startup_name = 0;
 
 std::uintptr_t get_auxval(std::uintptr_t type, int *found) noexcept {
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
   const reloco::span<const unsigned long> auxv(std::bit_cast<const unsigned long *>(startup_auxv),
                                                startup_auxv_words);
-  RELOCO_END_UNSAFE_BUFFER_USAGE
   for (std::size_t index = 0; index + 1U < auxv.size() && auxv[index] != 0U; index += 2U) {
     if (auxv[index] == type) {
       if (found != nullptr) {
@@ -320,10 +317,8 @@ constexpr microlinker_rtld_ops interface_table{
 namespace microlinker::rtld {
 
 void set_startup_state(reloco::span<const unsigned long> auxv, reloco::string_view name) noexcept {
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
   startup_auxv = std::bit_cast<unsigned long>(auxv.unsafe_data());
   startup_name = std::bit_cast<unsigned long>(name.unsafe_data());
-  RELOCO_END_UNSAFE_BUFFER_USAGE
   startup_auxv_words = auxv.size();
 }
 
@@ -333,4 +328,3 @@ extern "C" MICROLINKER_RTLD_ABI const microlinker_rtld_ops *microlinker_rtld_int
   return version == MICROLINKER_RTLD_ABI_VERSION ? &interface_table : nullptr;
 }
 
-RELOCO_END_UNSAFE_CODE

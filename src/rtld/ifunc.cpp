@@ -25,25 +25,24 @@ inline constexpr unsigned long ifunc_arg_hwcap = 1UL << 62U;
 #endif
 
 unsigned long call_ifunc_resolver(unsigned long resolver, const os::cpu_features &cpu) noexcept {
-  // Running the resolver is what binding to an IFUNC symbol means: its address comes from the relocated image.
-  RELOCO_BEGIN_UNSAFE_CODE
-#if defined(__x86_64__) || defined(__i386__)
-  static_cast<void>(cpu);
-  return std::bit_cast<unsigned long (*)()>(resolver)();
-#elif defined(__aarch64__)
-  const ifunc_arg argument{.hwcap = cpu.hwcap, .hwcap2 = cpu.hwcap2};
-  return std::bit_cast<unsigned long (*)(unsigned long, const ifunc_arg *)>(resolver)(cpu.hwcap | ifunc_arg_hwcap,
-                                                                                       &argument);
-#elif defined(__arm__)
-  return std::bit_cast<unsigned long (*)(unsigned long)>(resolver)(cpu.hwcap);
-#elif defined(__riscv)
-  // glibc's riscv resolvers: (hwcap, __riscv_hwprobe, unused).
-  return std::bit_cast<unsigned long (*)(unsigned long, void *, void *)>(resolver)(
-      cpu.hwcap, std::bit_cast<void *>(cpu.riscv_hwprobe), nullptr);
-#else
-#error "call_ifunc_resolver: unsupported architecture"
-#endif
-  RELOCO_END_UNSAFE_CODE
+  RELOCO_UNSAFE("Running the resolver is what binding to an IFUNC symbol means: its address comes from the relocated image.") {
+  #if defined(__x86_64__) || defined(__i386__)
+    static_cast<void>(cpu);
+    return std::bit_cast<unsigned long (*)()>(resolver)();
+  #elif defined(__aarch64__)
+    const ifunc_arg argument{.hwcap = cpu.hwcap, .hwcap2 = cpu.hwcap2};
+    return std::bit_cast<unsigned long (*)(unsigned long, const ifunc_arg *)>(resolver)(cpu.hwcap | ifunc_arg_hwcap,
+                                                                                         &argument);
+  #elif defined(__arm__)
+    return std::bit_cast<unsigned long (*)(unsigned long)>(resolver)(cpu.hwcap);
+  #elif defined(__riscv)
+    // glibc's riscv resolvers: (hwcap, __riscv_hwprobe, unused).
+    return std::bit_cast<unsigned long (*)(unsigned long, void *, void *)>(resolver)(
+        cpu.hwcap, std::bit_cast<void *>(cpu.riscv_hwprobe), nullptr);
+  #else
+  #error "call_ifunc_resolver: unsupported architecture"
+  #endif
+  }
 }
 
 } // namespace microlinker::rtld

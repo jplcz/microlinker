@@ -37,7 +37,7 @@ inline constexpr bool has_lazy_binding = false;
 #endif
 
 /** @brief Which PLT GOT words hold the resolver and the cookie. */
-struct RELOCO_COPYABLE plt_header_slots {
+struct plt_header_slots {
   unsigned long resolver = 2;
   unsigned long cookie = 1;
   unsigned long words = 3; ///< Header size; the lazy slots follow it.

@@ -58,7 +58,7 @@ enum class elf_class : std::uint8_t {
 };
 
 /** @brief ELF file header, widened to the ELF64 field sizes. */
-struct RELOCO_COPYABLE file_header {
+struct file_header {
   elf_class file_class = elf_class::elf64;
   reloco::byte_order order = reloco::byte_order::little;
   std::uint8_t os_abi = 0;
@@ -78,7 +78,7 @@ struct RELOCO_COPYABLE file_header {
 };
 
 /** @brief ELF program header, widened to the ELF64 field sizes. */
-struct RELOCO_COPYABLE program_header {
+struct program_header {
   std::uint32_t type = pt_null;
   std::uint32_t flags = 0;
   unsigned long offset = 0;
@@ -94,7 +94,7 @@ struct RELOCO_COPYABLE program_header {
  *
  * Borrows the file bytes passed to `try_parse`; they must outlive the view and every span it returns.
  */
-class RELOCO_POINTER RELOCO_COPYABLE elf_file {
+class RELOCO_POINTER elf_file {
 public:
   /**
    * @brief Parses and validates `image`, a prefix of a file of `file_size` bytes.
@@ -140,10 +140,10 @@ public:
    * not come from this file.
    */
   [[nodiscard]] reloco::result<reloco::span<const std::byte>>
-  try_segment_bytes(const program_header &segment RELOCO_COPIES) const noexcept;
+  try_segment_bytes(const program_header &segment) const noexcept;
 
 private:
-  elf_file(reloco::span<const std::byte> image RELOCO_LIFETIMEBOUND, const file_header &header RELOCO_COPIES) noexcept
+  elf_file(reloco::span<const std::byte> image RELOCO_LIFETIMEBOUND, const file_header &header) noexcept
       : image_(image), header_(header) {}
 
   reloco::span<const std::byte> image_{};

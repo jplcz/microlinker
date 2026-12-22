@@ -32,8 +32,6 @@ namespace microlinker::ldso {
 
 namespace {
 
-RELOCO_BEGIN_UNSAFE_CODE
-RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
 
 constexpr unsigned long relative_type = arch::arch_traits<arch::host_arch>::relocations.relative;
 
@@ -115,7 +113,5 @@ unsigned long self_relocate() noexcept {
   return base;
 }
 
-RELOCO_END_UNSAFE_BUFFER_USAGE
-RELOCO_END_UNSAFE_CODE
 
 } // namespace microlinker::ldso

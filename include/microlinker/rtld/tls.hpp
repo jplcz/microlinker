@@ -55,7 +55,7 @@ inline constexpr std::size_t dtv_header_words = 6;
  * @brief The active loader's entry points. Each takes the loader as its first argument; thread pointers and
  *        addresses are native words.
  */
-struct RELOCO_COPYABLE loader_hooks {
+struct loader_hooks {
   /// `__tls_get_addr`'s slow path: the address of `offset` in `module`'s block for thread `tp`.
   void *(*tls_slow)(void *loader, unsigned long tp, unsigned long module, unsigned long offset) noexcept = nullptr;
   /// `rtld_abi.h` `allocate_tls`: a new thread pointer, 0 on failure.

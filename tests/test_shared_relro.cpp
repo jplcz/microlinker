@@ -86,12 +86,12 @@ protected:
     auto range = backend::try_allocate(reloco::value_ref(context_), 3 * page_, page_,
                                        os::memory_protection{.read = true, .write = true}, "relro test");
     EXPECT_TRUE(range.has_value());
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    auto *const bytes = std::bit_cast<unsigned char *>(range->base);
-    for (std::size_t index = 0; index < range->size; ++index) {
-      bytes[index] = static_cast<unsigned char>(fill + index / page_);
+    RELOCO_UNSAFE("test code: range was just allocated read-write, and the test writes only its size bytes") {
+      auto *const bytes = std::bit_cast<unsigned char *>(range->base);
+      for (std::size_t index = 0; index < range->size; ++index) {
+        bytes[index] = static_cast<unsigned char>(fill + index / page_);
+      }
     }
-    RELOCO_END_UNSAFE_BUFFER_USAGE
     return *range;
   }
 
@@ -119,21 +119,21 @@ TEST_F(SharedRelro, AttachesOnlyIdenticalPagesOfAPublishedCopy) {
 
   // Pages 0 and 2 equal the published ones; page 1 does not.
   const os::address_range second = pages(10);
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-  std::bit_cast<unsigned char *>(second.base)[page_] = 99;
-  RELOCO_END_UNSAFE_BUFFER_USAGE
+  RELOCO_UNSAFE("test code: second spans three writable pages") {
+    std::bit_cast<unsigned char *>(second.base)[page_] = 99;
+  }
   auto attached = backend::try_attach_shared_relro(ctx, key_, second);
   ASSERT_TRUE(attached.has_value());
   EXPECT_TRUE(*attached);
   EXPECT_NE(maps_line_of(second.base).find(directory_), std::string::npos) << maps_line_of(second.base);
   EXPECT_EQ(maps_line_of(second.base + page_).find(directory_), std::string::npos);
   EXPECT_NE(maps_line_of(second.base + 2 * page_).find(directory_), std::string::npos);
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-  const auto *const bytes = std::bit_cast<const unsigned char *>(second.base);
-  EXPECT_EQ(bytes[0], 10);
-  EXPECT_EQ(bytes[page_], 99);
-  EXPECT_EQ(bytes[2 * page_ + 5], 12);
-  RELOCO_END_UNSAFE_BUFFER_USAGE
+  RELOCO_UNSAFE("test code: second spans three readable pages") {
+    const auto *const bytes = std::bit_cast<const unsigned char *>(second.base);
+    EXPECT_EQ(bytes[0], 10);
+    EXPECT_EQ(bytes[page_], 99);
+    EXPECT_EQ(bytes[2 * page_ + 5], 12);
+  }
   backend::release(ctx, first);
   backend::release(ctx, second);
 }

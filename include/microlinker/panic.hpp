@@ -28,7 +28,7 @@
 namespace microlinker {
 
 /** @brief What `microlinker_panic` reports. */
-struct RELOCO_POINTER RELOCO_COPYABLE panic_report {
+struct RELOCO_POINTER panic_report {
   reloco::string_view expression{};
   reloco::string_view file{};
   int line = 0;
@@ -40,14 +40,12 @@ namespace detail {
 // Type-erased panic hook: `context` is the installed backend context. It crosses into the C-string
 // RELOCO_KERNEL_PANIC boundary (src/rtld/panic.cpp) and is stored in atomics, so it is a plain function pointer
 // plus an untyped context pointer, the same shape as microfmt::sink.
-RELOCO_BEGIN_UNSAFE_CODE
 struct RELOCO_POINTER panic_hook {
   using report_fn = void (*)(void *context, const panic_report &report) noexcept;
 
   report_fn report = nullptr;
   void *context = nullptr;
 };
-RELOCO_END_UNSAFE_CODE
 
 /// Replaces the hook `microlinker_panic` uses (src/rtld/panic.cpp).
 void set_panic_hook(panic_hook hook) noexcept;
@@ -56,10 +54,10 @@ template <typename Tag> struct backend_panic {
   using traits = os::os_backend_traits<Tag>;
   using context_type = typename traits::context_type;
 
-  // The type-erasure boundary: the context was stored from a value_ref<context_type> by install_panic_backend,
-  // so the pointer is non-null, correctly typed and outlives the hook (its documented precondition).
-  RELOCO_BEGIN_UNSAFE_CODE
   static void report(void *context, const panic_report &report) noexcept {
+    // The type-erasure boundary.
+    RELOCO_UNSAFE("the context was stored from a value_ref<context_type> by install_panic_backend, so the pointer is "
+                  "non-null, correctly typed and outlives the hook (its documented precondition)")
     reloco::value_ref<context_type> ctx(*static_cast<context_type *>(context));
     microfmt::buffer_sink<log::line_capacity> line;
     const microfmt::sink out = line.as_sink();
@@ -73,7 +71,6 @@ template <typename Tag> struct backend_panic {
   }
 
   static panic_hook hook(reloco::value_ref<context_type> ctx) noexcept { return panic_hook{&report, ctx.get()}; }
-  RELOCO_END_UNSAFE_CODE
 };
 
 } // namespace detail

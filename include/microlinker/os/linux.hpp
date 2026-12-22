@@ -62,12 +62,12 @@ template <> struct os_backend_traits<linux_backend_tag> {
   };
 
   /// An open file descriptor.
-  struct RELOCO_COPYABLE file_type {
+  struct file_type {
     int fd = -1;
   };
 
   /// The kernel signal set (`rt_sigprocmask`, 64 signals) saved by `block_signals`.
-  struct RELOCO_COPYABLE signal_mask_type {
+  struct signal_mask_type {
     std::uint64_t bits = 0;
   };
 
@@ -81,33 +81,33 @@ template <> struct os_backend_traits<linux_backend_tag> {
   [[nodiscard]] static reloco::result<address_range> try_allocate(reloco::value_ref<context_type> ctx,
                                                                   std::size_t size, std::size_t alignment,
                                                                   memory_protection protection,
-                                                                  reloco::string_view name RELOCO_COPIES) noexcept;
+                                                                  reloco::string_view name) noexcept;
   static void release(reloco::value_ref<context_type> ctx, address_range range) noexcept;
   [[nodiscard]] static reloco::result<address_range> try_reserve(reloco::value_ref<context_type> ctx,
                                                                  std::size_t size, std::size_t alignment) noexcept;
   [[nodiscard]] static reloco::result<void> try_allocate_at(reloco::value_ref<context_type> ctx, address_range range,
                                                             memory_protection protection,
-                                                            reloco::string_view name RELOCO_COPIES) noexcept;
+                                                            reloco::string_view name) noexcept;
   static void unreserve(reloco::value_ref<context_type> ctx, address_range range) noexcept;
   [[nodiscard]] static reloco::result<file_type> try_open(reloco::value_ref<context_type> ctx,
-                                                          reloco::string_view path RELOCO_COPIES) noexcept;
+                                                          reloco::string_view path) noexcept;
   [[nodiscard]] static reloco::result<std::uint64_t> try_file_size(reloco::value_ref<context_type> ctx,
                                                                    file_type file) noexcept;
   [[nodiscard]] static reloco::result<std::size_t> try_read(reloco::value_ref<context_type> ctx, file_type file,
                                                             std::uint64_t offset,
-                                                            reloco::span<std::byte> out RELOCO_COPIES) noexcept;
+                                                            reloco::span<std::byte> out) noexcept;
   static void close(reloco::value_ref<context_type> ctx, file_type file) noexcept;
 
   [[nodiscard]] static reloco::result<void> try_map_file(reloco::value_ref<context_type> ctx, file_type file,
                                                          std::uint64_t offset, address_range range,
                                                          memory_protection protection,
-                                                         reloco::string_view name RELOCO_COPIES) noexcept;
+                                                         reloco::string_view name) noexcept;
   /// `mprotect`.
   [[nodiscard]] static reloco::result<void> try_protect(reloco::value_ref<context_type> ctx, address_range range,
                                                         memory_protection protection) noexcept;
   [[nodiscard]] static reloco::result<void> try_set_thread_pointer(reloco::value_ref<context_type> ctx,
                                                                    unsigned long address) noexcept;
-  static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text RELOCO_COPIES) noexcept;
+  static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text) noexcept;
   [[noreturn]] static void terminate(reloco::value_ref<context_type> ctx, int status) noexcept;
 
   /// Private futexes (`FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE`).

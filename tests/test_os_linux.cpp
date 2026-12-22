@@ -70,13 +70,13 @@ TEST(OsLinux, AllocatesAlignedMemoryWithItsAccess) {
   ASSERT_TRUE(range.has_value());
   EXPECT_EQ(range->base % alignment, 0U);
   EXPECT_EQ(range->size, 4 * page);
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-  auto *const bytes = std::bit_cast<std::byte *>(range->base);
-  EXPECT_EQ(bytes[range->size - 1], std::byte{0}); // zeroed
-  bytes[0] = std::byte{0x5a};
-  bytes[range->size - 1] = std::byte{0xa5};
-  EXPECT_EQ(bytes[0], std::byte{0x5a});
-  RELOCO_END_UNSAFE_BUFFER_USAGE
+  RELOCO_UNSAFE("test code: range was just allocated read-write, and the test accesses only its size bytes") {
+    auto *const bytes = std::bit_cast<std::byte *>(range->base);
+    EXPECT_EQ(bytes[range->size - 1], std::byte{0}); // zeroed
+    bytes[0] = std::byte{0x5a};
+    bytes[range->size - 1] = std::byte{0xa5};
+    EXPECT_EQ(bytes[0], std::byte{0x5a});
+  }
   backend::release(ctx, *range);
 }
 
@@ -91,9 +91,9 @@ TEST(OsLinux, PlacesMemoryInsideAReservation) {
   const address_range middle{.base = reservation->base + page, .size = page};
   ASSERT_TRUE(
       backend::try_allocate_at(ctx, middle, memory_protection{.read = true, .write = true}, "placed").has_value());
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-  *std::bit_cast<std::byte *>(middle.base) = std::byte{0x11};
-  RELOCO_END_UNSAFE_BUFFER_USAGE
+  RELOCO_UNSAFE("test code: middle was just allocated read-write") {
+    *std::bit_cast<std::byte *>(middle.base) = std::byte{0x11};
+  }
   EXPECT_NE(maps_line(middle.base).find("rw-p"), std::string::npos);
   ASSERT_TRUE(backend::try_protect(ctx, middle, memory_protection{.read = true}).has_value());
   EXPECT_NE(maps_line(middle.base).find("r--p"), std::string::npos);
@@ -153,12 +153,12 @@ TEST(OsLinux, ReadsAndMapsOwnExecutable) {
   auto range = backend::try_reserve(ctx, page, page);
   ASSERT_TRUE(range.has_value());
   ASSERT_TRUE(backend::try_map_file(ctx, *file, 0, *range, memory_protection{.read = true}, {}).has_value());
-  RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-  const auto *const mapped = std::bit_cast<const std::byte *>(range->base);
-  for (std::size_t i = 0; i < 64; ++i) {
-    EXPECT_EQ(mapped[i], header[i]);
+  RELOCO_UNSAFE("test code: the file was just mapped readable over range, which holds more than the 64 bytes read") {
+    const auto *const mapped = std::bit_cast<const std::byte *>(range->base);
+    for (std::size_t i = 0; i < 64; ++i) {
+      EXPECT_EQ(mapped[i], header[i]);
+    }
   }
-  RELOCO_END_UNSAFE_BUFFER_USAGE
   backend::unreserve(ctx, *range);
   backend::close(ctx, *file);
 }

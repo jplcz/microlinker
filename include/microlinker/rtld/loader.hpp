@@ -103,7 +103,7 @@ struct RELOCO_POINTER builtin_symbol {
 };
 
 /** @brief How `loader::try_open` opens an object: the `dlopen` mode bits. */
-struct RELOCO_COPYABLE open_mode {
+struct open_mode {
   bool global = false;   ///< `RTLD_GLOBAL`: the object's search list joins the global scope.
   bool nodelete = false; ///< `RTLD_NODELETE`: never unload the object.
   bool noload = false;   ///< `RTLD_NOLOAD`: only reopen an object already loaded.
@@ -150,10 +150,9 @@ public:
 
   /** @brief The object's memory, checked against its segments. */
   [[nodiscard]] elf::image_view view() const & noexcept RELOCO_LIFETIMEBOUND {
-    // The object stays mapped for as long as it is loaded, which outlives any view of it handed out here.
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    return unsafe_image_view(image);
-    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("The object stays mapped for as long as it is loaded, which outlives any view of it handed out here.") {
+      return unsafe_image_view(image);
+    }
   }
   elf::image_view view() const && = delete;
 
@@ -209,7 +208,7 @@ public:
   reloco::vector<object_id> search_list;
 
   /// An exported IFUNC symbol and the implementation its resolver picked.
-  struct RELOCO_COPYABLE ifunc_value {
+  struct ifunc_value {
     std::uint32_t index = 0;
     unsigned long address = 0;
   };
@@ -230,7 +229,7 @@ public:
 
 private:
   /// Placeholder handle when the backend has no library service.
-  struct RELOCO_COPYABLE no_library_handle {};
+  struct no_library_handle {};
   template <typename T, bool = os::can_provide_libraries<T>> struct library_handle_of {
     using type = no_library_handle;
   };
@@ -240,13 +239,13 @@ private:
   using library_handle = typename library_handle_of<Tag>::type;
 
   /// An object the library service provided, and the service's handle on it.
-  struct RELOCO_COPYABLE provided_record {
+  struct provided_record {
     object_id object = no_object;
     library_handle handle{};
   };
 
   /// Placeholder handle when the kernel does not track images.
-  struct RELOCO_COPYABLE no_image_handle {};
+  struct no_image_handle {};
   template <typename T, bool = os::can_register_images<T>> struct image_handle_of {
     using type = no_image_handle;
   };
@@ -256,7 +255,7 @@ private:
   using image_handle = typename image_handle_of<Tag>::type;
 
   /// An object registered with the kernel (`can_register_images`), and the kernel's handle on it.
-  struct RELOCO_COPYABLE registered_record {
+  struct registered_record {
     object_id object = no_object;
     image_handle handle{};
   };
@@ -300,9 +299,9 @@ public:
     unload_closing();
     reclaim_retired(true); // no iteration outlives the loader
     if (shared_error_ != 0U) {
-      RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-      alloc_.deallocate(std::bit_cast<void *>(shared_error_), thread_error_bytes);
-      RELOCO_END_UNSAFE_BUFFER_USAGE
+      RELOCO_UNSAFE("shared_error_ is the block of thread_error_bytes this loader allocated through alloc_, freed once here") {
+        alloc_.deallocate(std::bit_cast<void *>(shared_error_), thread_error_bytes);
+      }
     }
     const active_loader *expected = &registration_;
     static_cast<void>(active_loader_slot().compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel));
@@ -344,7 +343,7 @@ public:
    * @return The object's id. On failure the loader is unchanged and `last_error()` says why. With `mode.noload`,
    *         an object not loaded yet is `error::not_found`, without a message.
    */
-  [[nodiscard]] reloco::result<object_id> try_open(reloco::string_view name RELOCO_COPIES, open_mode mode,
+  [[nodiscard]] reloco::result<object_id> try_open(reloco::string_view name, open_mode mode,
                                                    namespace_id ns = base_namespace,
                                                    object_id opener = no_object) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
@@ -395,7 +394,7 @@ public:
    * names with a `/` are skipped, and bare names are found only in the system path.
    * @return How many names were loaded.
    */
-  [[nodiscard]] reloco::result<std::size_t> try_preload(reloco::string_view names RELOCO_COPIES) noexcept {
+  [[nodiscard]] reloco::result<std::size_t> try_preload(reloco::string_view names) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     std::size_t loaded = 0;
     for_each_preload(names, [this, &loaded](reloco::string_view name) noexcept {
@@ -422,7 +421,7 @@ public:
   }
 
   /** @brief How the program starts (`try_load_program`, `try_adopt_program`). Its strings are borrowed for the call. */
-  struct RELOCO_POINTER RELOCO_COPYABLE program_start {
+  struct RELOCO_POINTER program_start {
     bool lazy = false; ///< `RTLD_LAZY` for the program and its dependencies.
     /// Non-zero: give the calling (main) thread its TLS before any initializer runs, with a libc TCB of this
     /// many bytes and alignment (`try_allocate_thread_tls`), and install its thread pointer through the backend.
@@ -440,7 +439,7 @@ public:
    * @return The program's id (also `program()`); `error::invalid_argument` if there already is one, or `path` is
    *         loaded already.
    */
-  [[nodiscard]] reloco::result<object_id> try_load_program(reloco::string_view path RELOCO_COPIES,
+  [[nodiscard]] reloco::result<object_id> try_load_program(reloco::string_view path,
                                                            program_start start = {}) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     error_.clear();
@@ -462,7 +461,7 @@ public:
    *        program's `$ORIGIN`.
    */
   [[nodiscard]] reloco::result<object_id> try_load_program_file(typename traits::file_type file,
-                                                                reloco::string_view path RELOCO_COPIES,
+                                                                reloco::string_view path,
                                                                 program_start start = {}) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     error_.clear();
@@ -525,7 +524,7 @@ public:
   [[nodiscard]] object_id program() const noexcept { return program_; }
 
   /** @brief `try_open(name, {.global = true})`: how a program's own dependencies are loaded. */
-  [[nodiscard]] reloco::result<object_id> try_load(reloco::string_view name RELOCO_COPIES) noexcept {
+  [[nodiscard]] reloco::result<object_id> try_load(reloco::string_view name) noexcept {
     return try_open(name, open_mode{.global = true});
   }
 
@@ -632,8 +631,8 @@ public:
    *        (`dlsym(RTLD_DEFAULT)`). An empty `version` asks for the default version, another the definition in
    *        exactly that version (`dlvsym`).
    */
-  [[nodiscard]] reloco::result<unsigned long> try_lookup(reloco::string_view symbol RELOCO_COPIES,
-                                                         reloco::string_view version RELOCO_COPIES = {},
+  [[nodiscard]] reloco::result<unsigned long> try_lookup(reloco::string_view symbol,
+                                                         reloco::string_view version = {},
                                                          namespace_id ns = base_namespace) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     if (!namespace_live(ns)) {
@@ -648,8 +647,8 @@ public:
   }
 
   /** @brief Like `try_lookup`, in `handle`'s search list: the object, then its dependencies (`dlsym(handle)`). */
-  [[nodiscard]] reloco::result<unsigned long> try_lookup_in(object_id handle, reloco::string_view symbol RELOCO_COPIES,
-                                                            reloco::string_view version RELOCO_COPIES = {}) noexcept {
+  [[nodiscard]] reloco::result<unsigned long> try_lookup_in(object_id handle, reloco::string_view symbol,
+                                                            reloco::string_view version = {}) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     if (!live(handle)) {
       return reloco::unexpected(reloco::error::invalid_argument);
@@ -669,8 +668,8 @@ public:
    * @return `error::invalid_argument` if `caller` is in no loaded object.
    */
   [[nodiscard]] reloco::result<unsigned long> try_lookup_next(unsigned long caller,
-                                                              reloco::string_view symbol RELOCO_COPIES,
-                                                              reloco::string_view version RELOCO_COPIES = {}) noexcept {
+                                                              reloco::string_view symbol,
+                                                              reloco::string_view version = {}) noexcept {
     const loader_lock_guard<Tag> guard(lock_);
     const object_id from = RELOCO_TRY(find_containing(caller));
     const object_id root = at(from).loaded_by == no_object ? from : at(from).loaded_by;
@@ -1466,10 +1465,8 @@ private:
     if (header == 0U) {
       header = RELOCO_TRY(header_from_program_headers(image.phdr, image.phnum));
     }
-    // The headers of a mapped image fit in its first page (try_parse checks the program headers are inside).
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("The headers of a mapped image fit in its first page (try_parse checks the program headers are inside).")
     const reloco::span<const std::byte> first = unsafe_bytes(os::address_range{.base = header, .size = page});
-    RELOCO_END_UNSAFE_BUFFER_USAGE
     const elf::elf_file elf = RELOCO_TRY(elf::elf_file::try_parse(first, ~std::uint64_t{0}));
     unsigned long first_vaddr = 0;
     bool found = false;
@@ -1512,11 +1509,9 @@ private:
     bool has_bias = false;
     unsigned long header_vaddr = 0;
     bool has_header = false;
-    // The kernel mapped `phnum` host-class program headers at `phdr` (AT_PHDR / AT_PHNUM).
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("The kernel mapped `phnum` host-class program headers at `phdr` (AT_PHDR / AT_PHNUM).")
     const reloco::span<const std::byte> table =
         unsafe_bytes(os::address_range{.base = phdr, .size = RELOCO_TRY(reloco::checked_mul(phnum, entry))});
-    RELOCO_END_UNSAFE_BUFFER_USAGE
     const auto word_at = [&table](std::size_t at) noexcept {
       reloco::array<std::byte, sizeof(unsigned long)> word{};
       for (std::size_t byte = 0; byte < word.size(); ++byte) {
@@ -2020,7 +2015,7 @@ private:
   }
 
   /// A definition found by a lookup, and the object that has it (`no_object` for a builtin).
-  struct RELOCO_COPYABLE definition {
+  struct definition {
     symbol_binding binding{};
     object_id object = no_object;
   };
@@ -2060,14 +2055,12 @@ private:
       return 0;
     }
     const word_type *const dtv = dtv_of(read_thread_pointer()); // the calling thread's: only it changes it
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    if (dtv == nullptr || module > dtv[-1] || dtv[0] < object.tls_assigned) {
-      return 0;
+    RELOCO_UNSAFE("dtv is the calling thread's DTV (or null); its header words and slots 1..dtv[-1] are valid, per the layout tls.hpp documents") {
+      if (dtv == nullptr || module > dtv[-1] || dtv[0] < object.tls_assigned) {
+        return 0;
+      }
+      return dtv[module];
     }
-    return dtv[module];
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
   }
 
   [[nodiscard]] unsigned long calling_thread_block(unsigned long module) const noexcept {
@@ -2075,14 +2068,12 @@ private:
       return 0;
     }
     const word_type *const dtv = dtv_of(read_thread_pointer());
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    if (dtv == nullptr || module > dtv[-1] || dtv[0] < tls_assigned_[module - 1U]) {
-      return 0;
+    RELOCO_UNSAFE("dtv is the calling thread's DTV (or null); its header words and slots 1..dtv[-1] are valid, per the layout tls.hpp documents") {
+      if (dtv == nullptr || module > dtv[-1] || dtv[0] < tls_assigned_[module - 1U]) {
+        return 0;
+      }
+      return dtv[module];
     }
-    return dtv[module];
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
   }
 
   /// What `sym` (symbol `index`), defined by `object`, binds to: for an IFUNC, the implementation its resolver picks
@@ -2298,12 +2289,11 @@ private:
     debug_begin(list, RT_ADD);
     for (const object_id id : added) {
       loaded_object &object = at(id);
-      // link_map is the debugger ABI: raw pointers into the object, which stays put while it is loaded.
-      RELOCO_BEGIN_UNSAFE_CODE
-      object.debug.l_addr = object.image.load_bias;
-      object.debug.l_name = object.path.data(); // never empty, so this is the string's own NUL-terminated buffer
-      object.debug.l_ld = std::bit_cast<void *>(object.image.runtime(object.dynamic.dynamic_vaddr));
-      RELOCO_END_UNSAFE_CODE
+      RELOCO_UNSAFE("link_map is the debugger ABI: raw pointers into the object, which stays put while it is loaded.") {
+        object.debug.l_addr = object.image.load_bias;
+        object.debug.l_name = object.path.data(); // never empty, so this is the string's own NUL-terminated buffer
+        object.debug.l_ld = std::bit_cast<void *>(object.image.runtime(object.dynamic.dynamic_vaddr));
+      }
       debug_append(list, object.debug);
       object.published = true;
     }
@@ -2327,7 +2317,7 @@ private:
    */
   [[nodiscard]] reloco::result<void> try_init_order(object_id root, reloco::span<const object_id> added,
                                                     reloco::sso_vector<object_id, 8> &order) noexcept {
-    struct RELOCO_COPYABLE frame {
+    struct frame {
       object_id id = 0;
       std::size_t next = 0;
     };
@@ -2376,10 +2366,9 @@ private:
     using init_function = void (*)(int, char **, char **);
     const init_arguments arguments = options_.arguments;
     const auto call = [&arguments](unsigned long address) noexcept {
-      // The address comes from the relocated image: running it is what loading the object means.
-      RELOCO_BEGIN_UNSAFE_CODE
-      std::bit_cast<init_function>(address)(arguments.argc, arguments.argv, arguments.envp);
-      RELOCO_END_UNSAFE_CODE
+      RELOCO_UNSAFE("The address comes from the relocated image: running it is what loading the object means.") {
+        std::bit_cast<init_function>(address)(arguments.argc, arguments.argv, arguments.envp);
+      }
     };
     if (object.dynamic.init != 0U) {
       call(object.image.runtime(object.dynamic.init));
@@ -2392,9 +2381,9 @@ private:
     using init_function = void (*)(int, char **, char **);
     const init_arguments arguments = options_.arguments;
     for_each_table_entry(object, object.dynamic.preinit_array, false, [&arguments](unsigned long address) noexcept {
-      RELOCO_BEGIN_UNSAFE_CODE
-      std::bit_cast<init_function>(address)(arguments.argc, arguments.argv, arguments.envp);
-      RELOCO_END_UNSAFE_CODE
+      RELOCO_UNSAFE("the address comes from the relocated image's preinit array: running it is what loading the object means") {
+        std::bit_cast<init_function>(address)(arguments.argc, arguments.argv, arguments.envp);
+      }
     });
   }
 
@@ -2403,9 +2392,9 @@ private:
   void run_finalizers(bool only_closing) noexcept {
     using fini_function = void (*)();
     const auto call = [](unsigned long address) noexcept {
-      RELOCO_BEGIN_UNSAFE_CODE
-      std::bit_cast<fini_function>(address)();
-      RELOCO_END_UNSAFE_CODE
+      RELOCO_UNSAFE("the address comes from the relocated image's finalizer table: running it is what unloading the object means") {
+        std::bit_cast<fini_function>(address)();
+      }
     };
     for (;;) {
       // Finalizers may load objects; pick the latest initialized one each round rather than a precomputed list.
@@ -2525,7 +2514,7 @@ private:
   }
 
   /// Rounds `value` up to `align` (a power of two).
-  RELOCO_SAFE_MATH [[nodiscard]] static reloco::result<unsigned long> try_align_up(unsigned long value,
+  [[nodiscard]] static reloco::result<unsigned long> try_align_up(unsigned long value,
                                                                                    std::size_t align) noexcept {
     const unsigned long mask = RELOCO_TRY(reloco::checked_sub(static_cast<unsigned long>(align), 1UL));
     const unsigned long bumped = RELOCO_TRY(reloco::checked_add(value, mask));
@@ -2535,11 +2524,9 @@ private:
   /// Fills `bytes` bytes at `address` with zero, then copies object `id`'s TLS initialization image there.
   void initialize_block(const loaded_object &object, unsigned long address) noexcept {
     const elf::program_header &tls = object.image.tls;
-    // The block was allocated for this module's memsz bytes; the image is validated by try_bytes.
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("The block was allocated for this module's memsz bytes; the image is validated by try_bytes.")
     const reloco::span<std::byte> block =
         unsafe_bytes(os::address_range{.base = address, .size = static_cast<std::size_t>(tls.memsz)});
-    RELOCO_END_UNSAFE_BUFFER_USAGE
     for (std::byte &b : block) {
       b = std::byte{0};
     }
@@ -2565,37 +2552,31 @@ private:
   [[nodiscard]] reloco::result<word_type *> try_allocate_dtv(std::size_t slots) noexcept {
     const std::size_t words = RELOCO_TRY(reloco::checked_add(slots, dtv_header_words + 1U));
     const std::size_t bytes = RELOCO_TRY(reloco::checked_mul(words, word_size));
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("a raw block for the DTV, owned by this loader and freed by free_dtv")
     const reloco::mem_block block = RELOCO_TRY(alloc_.allocate(bytes, alignof(word_type)));
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    // A fresh allocation of `words` words, used only through the DTV layout tls.hpp documents.
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    auto *const base = static_cast<word_type *>(block.ptr);
-    for (std::size_t index = 0; index < words; ++index) {
-      base[index] = 0;
+    RELOCO_UNSAFE("A fresh allocation of `words` words, used only through the DTV layout tls.hpp documents.") {
+      auto *const base = static_cast<word_type *>(block.ptr);
+      for (std::size_t index = 0; index < words; ++index) {
+        base[index] = 0;
+      }
+      word_type *const dtv = base + dtv_header_words;
+      dtv[-1] = slots;
+      return dtv;
     }
-    word_type *const dtv = base + dtv_header_words;
-    dtv[-1] = slots;
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
-    return dtv;
   }
 
   void free_dtv(word_type *dtv) noexcept {
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    const std::size_t words = dtv[-1] + dtv_header_words + 1U;
-    alloc_.deallocate(dtv - dtv_header_words, words * word_size);
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
+    RELOCO_UNSAFE("dtv came from try_allocate_dtv, whose block starts dtv_header_words before it and holds dtv[-1] + 1 slots") {
+      const std::size_t words = dtv[-1] + dtv_header_words + 1U;
+      alloc_.deallocate(dtv - dtv_header_words, words * word_size);
+    }
   }
 
   /// The DTV pointer of the thread whose thread pointer is `tp`.
   [[nodiscard]] static word_type *&dtv_of(unsigned long tp) noexcept {
-    RELOCO_BEGIN_UNSAFE_CODE
-    return *std::bit_cast<word_type **>(tp + static_cast<unsigned long>(host_traits::tls_dtv_slot));
-    RELOCO_END_UNSAFE_CODE
+    RELOCO_UNSAFE("tp is the thread pointer of a thread this loader set up, whose TCB holds the DTV pointer at tls_dtv_slot") {
+      return *std::bit_cast<word_type **>(tp + static_cast<unsigned long>(host_traits::tls_dtv_slot));
+    }
   }
 
   [[nodiscard]] reloco::result<unsigned long> try_allocate_thread_tls_locked(std::size_t tcb_size, std::size_t tcb_align,
@@ -2623,53 +2604,50 @@ private:
     const std::size_t total = RELOCO_TRY(reloco::checked_add(RELOCO_TRY(reloco::checked_add(below, above)), align));
 
     word_type *const dtv = RELOCO_TRY(try_allocate_dtv(tls_modules_.size() + 8U));
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("a raw block for the thread's static TLS and TCB, owned by this loader and freed by free_thread_tls")
     auto block = alloc_.allocate(total, alignof(word_type));
-    RELOCO_END_UNSAFE_BUFFER_USAGE
     if (!block.has_value()) {
       free_dtv(dtv);
       return reloco::unexpected(block.error());
     }
     const unsigned long base = std::bit_cast<unsigned long>(block->ptr);
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    for (std::byte &b : unsafe_bytes(os::address_range{.base = base, .size = total})) {
-      b = std::byte{0};
+    RELOCO_UNSAFE("base is the block of total bytes just allocated, which only this call uses yet") {
+      for (std::byte &b : unsafe_bytes(os::address_range{.base = base, .size = total})) {
+        b = std::byte{0};
+      }
     }
-    RELOCO_END_UNSAFE_BUFFER_USAGE
     const unsigned long tp = RELOCO_TRY(try_align_up(base + below, align));
     if (copy_from != 0U) {
       copy_libc_tcb(copy_from, tp, tcb_size);
     }
 
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    dtv[-3] = base;
-    dtv[-2] = total;
-    dtv[0] = tls_generation().load(std::memory_order_acquire);
-    // First in the list of threads (DTV words -5 and -4).
-    dtv[-4] = threads_;
-    if (threads_ != 0U) {
-      dtv_of(threads_)[-5] = tp;
-    }
-    threads_ = tp;
-    if constexpr (variant_2) {
-      *std::bit_cast<unsigned long *>(tp) = tp; // the TCB's self pointer
-    }
-    dtv_of(tp) = dtv;
-    for (std::size_t module = 1; module <= tls_modules_.size(); ++module) {
-      if (tls_modules_[module - 1U] == no_object) {
-        continue;
+    RELOCO_UNSAFE("dtv was just allocated with room for every module, and tp lies in the block just allocated; the thread list is changed only under the loader lock") {
+      dtv[-3] = base;
+      dtv[-2] = total;
+      dtv[0] = tls_generation().load(std::memory_order_acquire);
+      // First in the list of threads (DTV words -5 and -4).
+      dtv[-4] = threads_;
+      if (threads_ != 0U) {
+        dtv_of(threads_)[-5] = tp;
       }
-      const loaded_object &object = at(tls_modules_[module - 1U]);
-      if (!object.tls_static) {
-        continue;
+      threads_ = tp;
+      if constexpr (variant_2) {
+        *std::bit_cast<unsigned long *>(tp) = tp; // the TCB's self pointer
       }
-      const unsigned long address = static_block(tp, object);
-      initialize_block(object, address);
-      dtv[module] = address;
+      dtv_of(tp) = dtv;
+      for (std::size_t module = 1; module <= tls_modules_.size(); ++module) {
+        if (tls_modules_[module - 1U] == no_object) {
+          continue;
+        }
+        const loaded_object &object = at(tls_modules_[module - 1U]);
+        if (!object.tls_static) {
+          continue;
+        }
+        const unsigned long address = static_block(tp, object);
+        initialize_block(object, address);
+        dtv[module] = address;
+      }
     }
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
     return tp;
   }
 
@@ -2699,11 +2677,9 @@ private:
       }
       for (unsigned long tp = threads_; tp != 0U;) {
         initialize_block(object, static_block(tp, object));
-        RELOCO_BEGIN_UNSAFE_CODE
-        RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-        tp = dtv_of(tp)[-4];
-        RELOCO_END_UNSAFE_BUFFER_USAGE
-        RELOCO_END_UNSAFE_CODE
+        RELOCO_UNSAFE("tp is a thread in this loader's list, whose DTV links the next one (word -4) under the loader lock") {
+          tp = dtv_of(tp)[-4];
+        }
       }
     }
   }
@@ -2714,26 +2690,20 @@ private:
     // Variant II: [tp: self, DTV, libc...]. Variant I: [libc TCB][DTV word on RISC-V][tp].
     const std::size_t skip = variant_2 ? 2U * word_size : 0U;
     const unsigned long start = variant_2 ? 0UL : 0UL - static_cast<unsigned long>(tcb_size + dtv_bytes_below);
-    // Both TCBs are live allocations of at least `tcb_size` bytes at these offsets from their thread pointers.
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    const auto *const source = std::bit_cast<const std::byte *>(from + start);
-    auto *const target = std::bit_cast<std::byte *>(to + start);
-    for (std::size_t index = skip; index < tcb_size; ++index) {
-      target[index] = source[index];
+    RELOCO_UNSAFE("Both TCBs are live allocations of at least `tcb_size` bytes at these offsets from their thread pointers.") {
+      const auto *const source = std::bit_cast<const std::byte *>(from + start);
+      auto *const target = std::bit_cast<std::byte *>(to + start);
+      for (std::size_t index = skip; index < tcb_size; ++index) {
+        target[index] = source[index];
+      }
     }
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
   }
 
   /// Whether `address` lies in the static TLS allocation of the thread whose DTV is `dtv`.
   [[nodiscard]] static bool in_static_area(const word_type *dtv, unsigned long address) noexcept {
-    // dtv[-3] / dtv[-2]: the thread allocation's start and size (the DTV header, see tls.hpp).
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    return address - dtv[-3] < dtv[-2];
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
+    RELOCO_UNSAFE("dtv[-3] / dtv[-2]: the thread allocation's start and size (the DTV header, see tls.hpp).") {
+      return address - dtv[-3] < dtv[-2];
+    }
   }
 
   /**
@@ -2746,78 +2716,69 @@ private:
     const std::size_t align = declared > word_size ? declared : word_size;
     const std::size_t header = align > 2U * word_size ? align : 2U * word_size; // both powers of two
     const std::size_t total = RELOCO_TRY(reloco::checked_add(header, size));
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("a raw block for a dynamic TLS block, owned by this loader and freed by free_dynamic_block")
     const reloco::mem_block block = RELOCO_TRY(alloc_.allocate(total, align));
-    RELOCO_END_UNSAFE_BUFFER_USAGE
     const unsigned long address = std::bit_cast<unsigned long>(block.ptr) + header;
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    auto *const words = std::bit_cast<word_type *>(address);
-    words[-2] = std::bit_cast<unsigned long>(block.ptr);
-    words[-1] = total;
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
+    RELOCO_UNSAFE("address lies header bytes into the block just allocated, and header holds the two words written before it") {
+      auto *const words = std::bit_cast<word_type *>(address);
+      words[-2] = std::bit_cast<unsigned long>(block.ptr);
+      words[-1] = total;
+    }
     initialize_block(object, address);
     return address;
   }
 
   /// Frees a block from `try_allocate_dynamic_block`.
   void free_dynamic_block(unsigned long address) noexcept {
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    const auto *const words = std::bit_cast<const word_type *>(address);
-    alloc_.deallocate(std::bit_cast<void *>(words[-2]), words[-1]);
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
+    RELOCO_UNSAFE("address came from try_allocate_dynamic_block, which stored the block and its size in the two words before it") {
+      const auto *const words = std::bit_cast<const word_type *>(address);
+      alloc_.deallocate(std::bit_cast<void *>(words[-2]), words[-1]);
+    }
   }
 
   /// Frees the dynamic blocks in DTV slots `1..dtv[-1]` for which `stale(module)` holds, and clears those slots.
   template <typename Stale> void release_dynamic_blocks(word_type *dtv, const Stale &stale) noexcept {
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    const std::size_t slots = dtv[-1];
-    for (std::size_t module = 1; module <= slots; ++module) {
-      if (dtv[module] != 0U && stale(module)) {
-        if (!in_static_area(dtv, dtv[module])) {
-          free_dynamic_block(dtv[module]);
+    RELOCO_UNSAFE("dtv is a DTV of a thread this loader set up: slots 1..dtv[-1] are valid") {
+      const std::size_t slots = dtv[-1];
+      for (std::size_t module = 1; module <= slots; ++module) {
+        if (dtv[module] != 0U && stale(module)) {
+          if (!in_static_area(dtv, dtv[module])) {
+            free_dynamic_block(dtv[module]);
+          }
+          dtv[module] = 0;
         }
-        dtv[module] = 0;
       }
     }
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
   }
 
   void release_dynamic_tls_locked(unsigned long tp) noexcept {
     word_type *const dtv = dtv_of(tp);
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    // Only dynamic blocks: the static ones live in the thread's allocation until free_thread_tls.
-    release_dynamic_blocks(dtv, [dtv](std::size_t module) noexcept { return !in_static_area(dtv, dtv[module]); });
-    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("dtv is the DTV of a thread this loader set up: its slots 1..dtv[-1] are valid") {
+      // Only dynamic blocks: the static ones live in the thread's allocation until free_thread_tls.
+      release_dynamic_blocks(dtv, [dtv](std::size_t module) noexcept { return !in_static_area(dtv, dtv[module]); });
+    }
   }
 
   void free_thread_tls_locked(unsigned long tp) noexcept {
     release_dynamic_tls_locked(tp);
     word_type *const dtv = dtv_of(tp);
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    // Out of the list of threads.
-    const unsigned long previous = dtv[-5];
-    const unsigned long next = dtv[-4];
-    if (previous != 0U) {
-      dtv_of(previous)[-4] = next;
-    } else {
-      threads_ = next;
+    RELOCO_UNSAFE("dtv is the DTV of a thread this loader set up; the thread list is changed only under the loader lock") {
+      // Out of the list of threads.
+      const unsigned long previous = dtv[-5];
+      const unsigned long next = dtv[-4];
+      if (previous != 0U) {
+        dtv_of(previous)[-4] = next;
+      } else {
+        threads_ = next;
+      }
+      if (next != 0U) {
+        dtv_of(next)[-5] = previous;
+      }
+      alloc_.deallocate(std::bit_cast<void *>(dtv[-3]), dtv[-2]);
+      if (dtv[-6] != 0U) {
+        alloc_.deallocate(std::bit_cast<void *>(dtv[-6]), thread_error_bytes);
+      }
     }
-    if (next != 0U) {
-      dtv_of(next)[-5] = previous;
-    }
-    alloc_.deallocate(std::bit_cast<void *>(dtv[-3]), dtv[-2]);
-    if (dtv[-6] != 0U) {
-      alloc_.deallocate(std::bit_cast<void *>(dtv[-6]), thread_error_bytes);
-    }
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
     free_dtv(dtv);
   }
 
@@ -2827,48 +2788,46 @@ private:
     RELOCO_ASSERT(module != 0U && module <= tls_modules_.size() && tls_modules_[module - 1U] != no_object,
                   "__tls_get_addr: unknown TLS module");
     word_type *dtv = dtv_of(tp);
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    // Blocks of modules unloaded (or whose id was reassigned) since this DTV was last brought up to date.
-    const unsigned long seen = dtv[0];
-    release_dynamic_blocks(dtv, [this, seen](std::size_t slot) noexcept {
-      return slot > tls_modules_.size() || tls_modules_[slot - 1U] == no_object || tls_assigned_[slot - 1U] > seen;
-    });
-    if (module > dtv[-1]) {
-      auto grown = try_allocate_dtv(tls_modules_.size() + 8U);
-      RELOCO_ASSERT(grown.has_value(), "__tls_get_addr: out of memory for the DTV");
-      word_type *const next = *grown;
-      for (std::size_t index = 0; index <= dtv[-1]; ++index) {
-        next[index] = dtv[index];
+    RELOCO_UNSAFE("dtv is the calling thread's DTV, which this loader set up and only that thread changes outside the loader lock") {
+      // Blocks of modules unloaded (or whose id was reassigned) since this DTV was last brought up to date.
+      const unsigned long seen = dtv[0];
+      release_dynamic_blocks(dtv, [this, seen](std::size_t slot) noexcept {
+        return slot > tls_modules_.size() || tls_modules_[slot - 1U] == no_object || tls_assigned_[slot - 1U] > seen;
+      });
+      if (module > dtv[-1]) {
+        auto grown = try_allocate_dtv(tls_modules_.size() + 8U);
+        RELOCO_ASSERT(grown.has_value(), "__tls_get_addr: out of memory for the DTV");
+        word_type *const next = *grown;
+        for (std::size_t index = 0; index <= dtv[-1]; ++index) {
+          next[index] = dtv[index];
+        }
+        next[-6] = dtv[-6];
+        next[-5] = dtv[-5];
+        next[-4] = dtv[-4];
+        next[-3] = dtv[-3];
+        next[-2] = dtv[-2];
+        free_dtv(dtv);
+        dtv = next;
+        dtv_of(tp) = dtv;
       }
-      next[-6] = dtv[-6];
-      next[-5] = dtv[-5];
-      next[-4] = dtv[-4];
-      next[-3] = dtv[-3];
-      next[-2] = dtv[-2];
-      free_dtv(dtv);
-      dtv = next;
-      dtv_of(tp) = dtv;
+      const loaded_object &object = at(tls_modules_[module - 1U]);
+      if (dtv[module] == 0U && object.tls_static) {
+        dtv[module] = static_block(tp, object); // in the surplus: loaded after this thread was set up
+      } else if (dtv[module] == 0U) {
+        auto block = try_allocate_dynamic_block(object);
+        RELOCO_ASSERT(block.has_value(), "__tls_get_addr: out of memory for a TLS block");
+        dtv[module] = *block;
+      }
+      dtv[0] = tls_generation().load(std::memory_order_acquire);
+      return std::bit_cast<void *>(dtv[module] + offset);
     }
-    const loaded_object &object = at(tls_modules_[module - 1U]);
-    if (dtv[module] == 0U && object.tls_static) {
-      dtv[module] = static_block(tp, object); // in the surplus: loaded after this thread was set up
-    } else if (dtv[module] == 0U) {
-      auto block = try_allocate_dynamic_block(object);
-      RELOCO_ASSERT(block.has_value(), "__tls_get_addr: out of memory for a TLS block");
-      dtv[module] = *block;
-    }
-    dtv[0] = tls_generation().load(std::memory_order_acquire);
-    return std::bit_cast<void *>(dtv[module] + offset);
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
   }
 
   // The active-loader hooks (tls.hpp). `self` is the `loader` registration_ names: it is active, so alive.
   [[nodiscard]] static loader &self_of(void *self) noexcept {
-    RELOCO_BEGIN_UNSAFE_CODE
-    return *static_cast<loader *>(self);
-    RELOCO_END_UNSAFE_CODE
+    RELOCO_UNSAFE("self is the loader registration_ names: it is the active loader, so alive (the active-loader hooks' contract)") {
+      return *static_cast<loader *>(self);
+    }
   }
 
   static void *hook_tls_slow(void *self, unsigned long tp, unsigned long module, unsigned long offset) noexcept {
@@ -2898,9 +2857,8 @@ private:
 
   /// Entry `index` of `provided_` for `os::loaded_libraries`: the handle and the name the service was asked for.
   static os::loaded_library<library_handle> provided_entry(const void *self, std::size_t index) noexcept {
-    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_UNSAFE("self is the loader that handed itself to the library service, which outlives the service's use of it")
     const loader &ld = *static_cast<const loader *>(self);
-    RELOCO_END_UNSAFE_CODE
     const provided_record &record = ld.provided_[index];
     return os::loaded_library<library_handle>{.handle = record.handle, .name = ld.at(record.object).path_view()};
   }
@@ -3030,11 +2988,8 @@ private:
   /// Binds PLT slot `index` of the object `cookie` names (its address, stored by `try_relocate_object`).
   [[nodiscard]] reloco::result<unsigned long> try_bind_lazy(unsigned long cookie, unsigned long index,
                                                             resolve_mode mode) noexcept {
-    // The cookie is the object's own address, which the PLT GOT header got from this loader; calling through a
-    // PLT of the object means it is loaded.
-    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_UNSAFE("The cookie is the object's own address, which the PLT GOT header got from this loader; calling through a PLT of the object means it is loaded.")
     const loaded_object &object = *std::bit_cast<const loaded_object *>(cookie);
-    RELOCO_END_UNSAFE_CODE
     const object_id requester = object.id;
     auto resolve = [this, requester, mode](std::uint32_t symbol, const elf::symbol &sym,
                                            symbol_lookup lookup) noexcept -> reloco::result<symbol_binding> {
@@ -3046,9 +3001,8 @@ private:
 
   /// A PLT slot that cannot be bound: there is no caller to report to, so report it as glibc does and terminate.
   [[noreturn]] void lazy_binding_failed(unsigned long cookie, unsigned long index) noexcept {
-    RELOCO_BEGIN_UNSAFE_CODE
+    RELOCO_UNSAFE("cookie is the loaded_object the PLT stub was set up with; it stays loaded while its code runs")
     const loaded_object &object = *std::bit_cast<const loaded_object *>(cookie);
-    RELOCO_END_UNSAFE_CODE
     reloco::string_view name = "?";
     const elf::image_view view = object.view();
     const bool rela = object.dynamic.jmprel_is_rela;
@@ -3155,23 +3109,21 @@ private:
   [[nodiscard]] char *thread_error_state(bool create) noexcept {
     word_type *slot = &shared_error_;
     const unsigned long tp = read_thread_pointer();
-    RELOCO_BEGIN_UNSAFE_CODE
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    for (unsigned long thread = threads_; thread != 0U; thread = dtv_of(thread)[-4]) {
-      if (thread == tp) {
-        slot = &dtv_of(tp)[-6];
-        break;
+    RELOCO_UNSAFE("the threads in this loader's list have DTVs it set up, linked through word -4, changed only under the loader lock") {
+      for (unsigned long thread = threads_; thread != 0U; thread = dtv_of(thread)[-4]) {
+        if (thread == tp) {
+          slot = &dtv_of(tp)[-6];
+          break;
+        }
+      }
+      if (*slot == 0U && create) {
+        auto block = alloc_.allocate(thread_error_bytes, 1U);
+        if (block.has_value()) {
+          *slot = std::bit_cast<unsigned long>(block->ptr);
+          std::bit_cast<char *>(*slot)[0] = 0; // nothing pending
+        }
       }
     }
-    if (*slot == 0U && create) {
-      auto block = alloc_.allocate(thread_error_bytes, 1U);
-      if (block.has_value()) {
-        *slot = std::bit_cast<unsigned long>(block->ptr);
-        std::bit_cast<char *>(*slot)[0] = 0; // nothing pending
-      }
-    }
-    RELOCO_END_UNSAFE_BUFFER_USAGE
-    RELOCO_END_UNSAFE_CODE
     return std::bit_cast<char *>(*slot);
   }
 
@@ -3183,13 +3135,13 @@ private:
       return; // out of memory: the error is lost, as glibc loses it when it cannot allocate the message
     }
     const std::size_t length = message.size() < error_capacity ? message.size() : error_capacity;
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    for (std::size_t index = 0; index < length; ++index) {
-      state[1U + index] = message[index];
+    RELOCO_UNSAFE("state is this thread's error block of 1 + error_capacity + 1 chars, and length is at most error_capacity") {
+      for (std::size_t index = 0; index < length; ++index) {
+        state[1U + index] = message[index];
+      }
+      state[1U + length] = '\0';
+      state[0] = 1;
     }
-    state[1U + length] = '\0';
-    state[0] = 1;
-    RELOCO_END_UNSAFE_BUFFER_USAGE
   }
 
   static const char *hook_take_thread_error(void *self) noexcept {
@@ -3200,9 +3152,9 @@ private:
       return nullptr;
     }
     state[0] = 0; // reported: the next dlerror says nothing until another error
-    RELOCO_BEGIN_UNSAFE_BUFFER_USAGE
-    return state + 1;
-    RELOCO_END_UNSAFE_BUFFER_USAGE
+    RELOCO_UNSAFE("state is a non-null error block of at least two chars: the message starts after its flag byte") {
+      return state + 1;
+    }
   }
 
   static constexpr loader_hooks hooks_{

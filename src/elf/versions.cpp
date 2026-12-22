@@ -15,7 +15,7 @@ namespace {
 // Elf_Verdef / Elf_Verdaux / Elf_Verneed / Elf_Vernaux have the same layout in ELF32 and ELF64.
 inline constexpr std::uint16_t version_structure_revision = 1; // VER_DEF_CURRENT, VER_NEED_CURRENT
 
-RELOCO_SAFE_MATH [[nodiscard]] reloco::result<unsigned long> try_at(unsigned long base, unsigned long offset) noexcept {
+[[nodiscard]] reloco::result<unsigned long> try_at(unsigned long base, unsigned long offset) noexcept {
   return reloco::checked_add(base, offset);
 }
 
