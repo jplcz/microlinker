@@ -15,9 +15,7 @@ namespace {
 /// The 4-byte word at `at` (the image's byte order is the host's: only host images are loaded).
 std::uint32_t word_at(reloco::span<const std::byte> bytes, std::size_t at) noexcept {
   reloco::array<std::byte, 4> word{};
-  for (std::size_t index = 0; index < word.size(); ++index) {
-    word[index] = bytes[at + index];
-  }
+  word.as_span().copy_from(bytes.subspan(at, word.size()));
   return std::bit_cast<std::uint32_t>(word);
 }
 

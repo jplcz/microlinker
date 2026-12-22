@@ -384,9 +384,7 @@ reloco::result<traits::context_type> traits::try_create_context() noexcept {
   reloco::array<unsigned long, 128> auxv{};
   reloco::array<char, PATH_MAX> path{};
   constexpr reloco::string_view proc_auxv = "/proc/self/auxv";
-  for (std::size_t index = 0; index < proc_auxv.size(); ++index) {
-    path[index] = proc_auxv[index];
-  }
+  path.as_span().first(proc_auxv.size()).copy_from(reloco::span<const char>(proc_auxv));
   const int fd = RELOCO_TRY(sys_open(path));
   reloco::array<std::byte, sizeof(unsigned long) * 128U> bytes{};
   std::size_t filled = 0;

@@ -40,6 +40,7 @@
  * All other public operations take the loader lock (README design point 13).
  */
 
+#include <algorithm>
 #include <microlinker/arch/host.hpp>
 #include <microlinker/config.hpp>
 #include <microlinker/elf/constants.hpp>
@@ -1514,16 +1515,12 @@ private:
         unsafe_bytes(os::address_range{.base = phdr, .size = RELOCO_TRY(reloco::checked_mul(phnum, entry))});
     const auto word_at = [&table](std::size_t at) noexcept {
       reloco::array<std::byte, sizeof(unsigned long)> word{};
-      for (std::size_t byte = 0; byte < word.size(); ++byte) {
-        word[byte] = table[at + byte];
-      }
+      word.as_span().copy_from(table.subspan(at, word.size()));
       return std::bit_cast<unsigned long>(word);
     };
     const auto type_at = [&table](std::size_t at) noexcept {
       reloco::array<std::byte, 4> word{};
-      for (std::size_t byte = 0; byte < word.size(); ++byte) {
-        word[byte] = table[at + byte];
-      }
+      word.as_span().copy_from(table.subspan(at, word.size()));
       return std::bit_cast<std::uint32_t>(word);
     };
     // Elf64_Phdr: type, flags, offset, vaddr. Elf32_Phdr: type, offset, vaddr.
@@ -2527,17 +2524,15 @@ private:
     RELOCO_UNSAFE("The block was allocated for this module's memsz bytes; the image is validated by try_bytes.")
     const reloco::span<std::byte> block =
         unsafe_bytes(os::address_range{.base = address, .size = static_cast<std::size_t>(tls.memsz)});
-    for (std::byte &b : block) {
-      b = std::byte{0};
-    }
     auto image = object.view().try_bytes(tls.vaddr, tls.filesz);
     if (!image.has_value()) {
+      block.fill(std::byte{0});
       return; // try_assign_tls checked filesz <= memsz; the image lies in a loaded segment
     }
+    // The initialization image, then zeros for the rest (.tbss): each byte written once.
     const reloco::span<const std::byte> source = *image;
-    for (std::size_t index = 0; index < source.size(); ++index) {
-      block[index] = source[index];
-    }
+    block.first(source.size()).copy_from(source);
+    block.subspan(source.size()).fill(std::byte{0});
   }
 
   using word_type = unsigned long;
@@ -2693,9 +2688,7 @@ private:
     RELOCO_UNSAFE("Both TCBs are live allocations of at least `tcb_size` bytes at these offsets from their thread pointers.") {
       const auto *const source = std::bit_cast<const std::byte *>(from + start);
       auto *const target = std::bit_cast<std::byte *>(to + start);
-      for (std::size_t index = skip; index < tcb_size; ++index) {
-        target[index] = source[index];
-      }
+      std::copy(source + skip, source + tcb_size, target + skip);
     }
   }
 
@@ -2798,9 +2791,7 @@ private:
         auto grown = try_allocate_dtv(tls_modules_.size() + 8U);
         RELOCO_ASSERT(grown.has_value(), "__tls_get_addr: out of memory for the DTV");
         word_type *const next = *grown;
-        for (std::size_t index = 0; index <= dtv[-1]; ++index) {
-          next[index] = dtv[index];
-        }
+        std::copy_n(dtv, dtv[-1] + 1U, next);
         next[-6] = dtv[-6];
         next[-5] = dtv[-5];
         next[-4] = dtv[-4];
@@ -2870,9 +2861,7 @@ private:
       return;
     }
     const std::size_t length = text.size() < out.size() - 1U ? text.size() : out.size() - 1U;
-    for (std::size_t index = 0; index < length; ++index) {
-      out[index] = text[index];
-    }
+    out.first(length).copy_from(reloco::span<const char>(text).first(length));
     out[length] = '\0';
   }
 
@@ -3074,9 +3063,7 @@ private:
     const reloco::string_view text = ld.origin(*id);
     if (!out.empty()) {
       const std::size_t length = text.size() < out.size() - 1U ? text.size() : out.size() - 1U;
-      for (std::size_t index = 0; index < length; ++index) {
-        out[index] = text[index];
-      }
+      out.first(length).copy_from(reloco::span<const char>(text).first(length));
       out[length] = '\0';
     }
     const auto length = reloco::try_from<long>(text.size()); // a path never comes near LONG_MAX

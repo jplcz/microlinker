@@ -88,9 +88,7 @@ void report(reloco::span<char> out, reloco::string_view text) noexcept {
     return;
   }
   const std::size_t length = text.size() < out.size() - 1U ? text.size() : out.size() - 1U;
-  for (std::size_t index = 0; index < length; ++index) {
-    out[index] = text[index];
-  }
+  out.first(length).copy_from(reloco::span<const char>(text).first(length));
   out[length] = '\0';
 }
 

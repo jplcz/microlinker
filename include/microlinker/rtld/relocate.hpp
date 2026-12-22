@@ -239,9 +239,7 @@ template <typename Resolver>
   }
   RELOCO_UNSAFE("The definition lies in an object that is mapped and (being a dependency) already relocated.")
   const reloco::span<std::byte> from = unsafe_bytes(os::address_range{.base = source.address, .size = target.size()});
-  for (std::size_t index = 0; index < target.size(); ++index) {
-    target[index] = from[index];
-  }
+  target.copy_from(from);
   stats.copied = RELOCO_TRY(reloco::checked_add(stats.copied, std::size_t{1}));
   return {};
 }

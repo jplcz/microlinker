@@ -13,6 +13,7 @@
 //
 // Compiled into the ld.so only: in the core library they would collide with a host libc's.
 
+#include <algorithm>
 #include <microlinker/config.hpp>
 #include <microlinker/rtld/tls.hpp>
 #include <microlinker/rtld_abi.h>
@@ -141,9 +142,7 @@ int search_info(void *handle, serinfo *info, bool fill) noexcept {
           if (walking->count >= walking->info->count) {
             return 1; // the search path grew since RTLD_DI_SERINFOSIZE
           }
-          for (std::size_t index = 0; index <= length; ++index) {
-            walking->next[index] = directory[index];
-          }
+          std::copy_n(directory, length + 1U, walking->next); // with its NUL
           walking->info->paths[walking->count] = serpath{.name = walking->next, .flags = source};
           walking->next += length + 1U;
         }

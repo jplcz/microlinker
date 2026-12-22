@@ -95,9 +95,7 @@ public:
     RELOCO_UNSAFE("Both blocks are pages this allocator handed out and that are still mapped read-write.") {
       const reloco::span<const std::byte> from = unsafe_bytes(os::address_range{.base = base, .size = count});
       const reloco::span<std::byte> to = unsafe_bytes(os::address_range{.base = fresh.base, .size = count});
-      for (std::size_t index = 0; index < count; ++index) {
-        to[index] = from[index];
-      }
+      to.copy_from(from);
     }
     deallocate(base, old_size);
     return fresh;
