@@ -2551,9 +2551,7 @@ private:
     const reloco::mem_block block = RELOCO_TRY(alloc_.allocate(bytes, alignof(word_type)));
     RELOCO_UNSAFE("A fresh allocation of `words` words, used only through the DTV layout tls.hpp documents.") {
       auto *const base = static_cast<word_type *>(block.ptr);
-      for (std::size_t index = 0; index < words; ++index) {
-        base[index] = 0;
-      }
+      std::fill_n(base, words, word_type{0});
       word_type *const dtv = base + dtv_header_words;
       dtv[-1] = slots;
       return dtv;
