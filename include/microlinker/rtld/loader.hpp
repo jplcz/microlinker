@@ -67,6 +67,7 @@
 
 #include <reloco/allocator.hpp>
 #include <reloco/array.hpp>
+#include <reloco/cell.hpp>
 #include <reloco/convert.hpp>
 #include <reloco/detail/assert.hpp>
 #include <reloco/error.hpp>
@@ -221,10 +222,23 @@ public:
   reloco::vector<ifunc_value> ifuncs;
 };
 
-/** @brief Loads objects and their dependencies into one global scope. */
 template <typename Tag>
   requires os::os_backend<Tag>
-class RELOCO_OWNER loader {
+class loader;
+
+/**
+ * @brief What a `loader` keeps under its lock: the objects, namespaces, scopes and TLS bookkeeping, and the
+ *        operations on them. Rust's `State` in `ReentrantMutex<RefCell<State>>`: the loader lends it out exclusively
+ *        for one phase of an operation at a time, and runs initializers and finalizers between phases, so an
+ *        initializer that opens or closes objects borrows it afresh instead of aliasing a borrow in progress.
+ */
+template <typename Tag>
+  requires os::os_backend<Tag>
+class RELOCO_OWNER loader_state {
+  template <typename T>
+    requires os::os_backend<T>
+  friend class loader;
+
 public:
   using traits = os::os_backend_traits<Tag>;
 
@@ -268,10 +282,19 @@ public:
   static constexpr std::size_t error_capacity = 256;
   static_assert(error_capacity + 1U == MICROLINKER_RTLD_ERROR_SIZE, "rtld_abi.h promises buffers that fit");
 
-  loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
-         loader_options options) noexcept
-      : ctx_(ctx), alloc_(alloc), options_(options), lock_(ctx), gate_(ctx), objects_(alloc), provided_(alloc), registered_(alloc),
-        base_space_(alloc), namespaces_(alloc), tls_modules_(alloc), tls_assigned_(alloc) {
+  /// What an open leaves for the owning loader to run once the state is released: the program's preinit array
+  /// (`preinit`, if the open loaded the program), then the initializers of `order`, dependencies first.
+  struct RELOCO_OWNER init_plan {
+    explicit init_plan(reloco::allocator_ref alloc) noexcept : order(alloc) {}
+    reloco::sso_vector<object_id, 8> order;
+    object_id preinit = no_object;
+  };
+
+  /// `registration` is what `try_activate` publishes: the owning `loader`'s hooks and address.
+  loader_state(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
+               loader_options options, active_loader registration) noexcept
+      : ctx_(ctx), alloc_(alloc), options_(options), gate_(ctx), objects_(alloc), provided_(alloc), registered_(alloc),
+        base_space_(alloc), namespaces_(alloc), tls_modules_(alloc), tls_assigned_(alloc), registration_(registration) {
     if constexpr (os::can_query_cpu_features<Tag>) {
       cpu_ = traits::query_cpu_features(reloco::value_ref<const context_type>(*ctx_));
     }
@@ -283,15 +306,13 @@ public:
 
   /** @brief Whether the loader runs in secure mode (`loader_options::secure`, or a privileged process). */
   [[nodiscard]] bool secure() const noexcept { return secure_; }
-  loader(const loader &) = delete;
-  loader(loader &&) = delete;
-  loader &operator=(const loader &) = delete;
-  loader &operator=(loader &&) = delete;
+  loader_state(const loader_state &) = delete;
+  loader_state(loader_state &&) = delete;
+  loader_state &operator=(const loader_state &) = delete;
+  loader_state &operator=(loader_state &&) = delete;
 
-  /** @brief Runs every finalizer (reverse initialization order), then unmaps everything. Free thread TLS first. */
-  ~loader() {
-    const loader_lock_guard<Tag> guard(lock_);
-    run_finalizers(false);
+  /** @brief Unmaps everything (the owning `loader` ran the finalizers) and gives up the active-loader slot. */
+  ~loader_state() {
     for (std::size_t index = 0; index < objects_.size(); ++index) {
       if (objects_[index]) {
         objects_[index]->closing = true;
@@ -344,28 +365,24 @@ public:
    * @return The object's id. On failure the loader is unchanged and `last_error()` says why. With `mode.noload`,
    *         an object not loaded yet is `error::not_found`, without a message.
    */
-  [[nodiscard]] reloco::result<object_id> try_open(reloco::string_view name, open_mode mode,
-                                                   namespace_id ns = base_namespace,
-                                                   object_id opener = no_object) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
+  [[nodiscard]] reloco::result<object_id> try_open(reloco::string_view name, open_mode mode, namespace_id ns,
+                                                   object_id opener, init_plan &plan) noexcept {
     error_.clear();
     // Consumed by the root's search (try_load_root); dependencies are searched from their requester as always.
-    const object_id saved_opener = opener_;
     opener_ = live(opener) ? opener : no_object;
-    auto opened = try_open_namespaced(name, mode, ns);
-    opener_ = saved_opener; // an initializer's own open nests inside this one
+    auto opened = try_open_namespaced(name, mode, ns, plan);
+    opener_ = no_object;
     return opened;
   }
 
   /// The object holding `address` (code or data of a loaded object), e.g. a `dlopen` caller's return address.
-  [[nodiscard]] reloco::result<object_id> try_find_object(unsigned long address) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
+  [[nodiscard]] reloco::result<object_id> try_find_object(unsigned long address) const noexcept {
     return find_containing(address);
   }
 
 private:
-  [[nodiscard]] reloco::result<object_id> try_open_namespaced(reloco::string_view name, open_mode mode,
-                                                              namespace_id ns) noexcept {
+  [[nodiscard]] reloco::result<object_id> try_open_namespaced(reloco::string_view name, open_mode mode, namespace_id ns,
+                                                              init_plan &plan) noexcept {
     const bool fresh = ns == new_namespace;
     if (fresh) {
       if (mode.global || mode.noload) {
@@ -377,7 +394,7 @@ private:
       note("invalid namespace");
       return reloco::unexpected(reloco::error::invalid_argument);
     }
-    auto opened = try_open_in(name, mode, ns);
+    auto opened = try_open_in(name, mode, ns, plan);
     if (!opened.has_value() && fresh) {
       drop_namespace(ns);
     }
@@ -385,41 +402,6 @@ private:
   }
 
 public:
-
-  /**
-   * @brief Loads the preload list (the `LD_PRELOAD` role; the caller reads the environment): names separated by
-   *        colons or spaces, each opened global and kept loaded, and placed at the front of the base namespace's
-   *        global scope, after earlier preloads and ahead of everything else, so their definitions interpose.
-   *
-   * A name that cannot be loaded is reported on the diagnostics output and skipped, as glibc does. In secure mode
-   * names with a `/` are skipped, and bare names are found only in the system path.
-   * @return How many names were loaded.
-   */
-  [[nodiscard]] reloco::result<std::size_t> try_preload(reloco::string_view names) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
-    std::size_t loaded = 0;
-    for_each_preload(names, [this, &loaded](reloco::string_view name) noexcept {
-      const std::size_t before = space(base_namespace).scope.size();
-      auto opened = try_open(name, open_mode{.global = true, .nodelete = true});
-      if (!opened.has_value()) {
-        report_preload(name, error_.view());
-        return;
-      }
-      move_to_front(before);
-      ++loaded;
-    });
-    return loaded;
-  }
-
-  /**
-   * @brief Runs the finalizers of every initialized object, latest initialized first, the program's included: the
-   *        program's exit (the `rtld_fini` the `ld.so` hands to the entry point, as glibc's `_dl_fini`). Objects
-   *        stay loaded; each object's finalizers run at most once, so a second call does nothing.
-   */
-  void run_exit_finalizers() noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
-    run_finalizers(false);
-  }
 
   /** @brief How the program starts (`try_load_program`, `try_adopt_program`). Its strings are borrowed for the call. */
   struct RELOCO_POINTER program_start {
@@ -440,9 +422,8 @@ public:
    * @return The program's id (also `program()`); `error::invalid_argument` if there already is one, or `path` is
    *         loaded already.
    */
-  [[nodiscard]] reloco::result<object_id> try_load_program(reloco::string_view path,
-                                                           program_start start = {}) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
+  [[nodiscard]] reloco::result<object_id> try_load_program(reloco::string_view path, program_start start,
+                                                           init_plan &plan) noexcept {
     error_.clear();
     if (program_ != no_object || find_loaded(path, base_namespace).has_value()) {
       note("the program is loaded already");
@@ -450,7 +431,8 @@ public:
     }
     start_ = start;
     loading_program_ = true;
-    auto loaded = try_open_in(path, open_mode{.global = true, .nodelete = true, .lazy = start.lazy}, base_namespace);
+    auto loaded =
+        try_open_in(path, open_mode{.global = true, .nodelete = true, .lazy = start.lazy}, base_namespace, plan);
     loading_program_ = false;
     return loaded;
   }
@@ -462,9 +444,8 @@ public:
    *        program's `$ORIGIN`.
    */
   [[nodiscard]] reloco::result<object_id> try_load_program_file(typename traits::file_type file,
-                                                                reloco::string_view path,
-                                                                program_start start = {}) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
+                                                                reloco::string_view path, program_start start,
+                                                                init_plan &plan) noexcept {
     error_.clear();
     if (program_ != no_object) {
       traits::close(ctx_, file);
@@ -474,7 +455,8 @@ public:
     program_file_ = file;
     start_ = start;
     loading_program_ = true;
-    auto loaded = try_open_in(path, open_mode{.global = true, .nodelete = true, .lazy = start.lazy}, base_namespace);
+    auto loaded =
+        try_open_in(path, open_mode{.global = true, .nodelete = true, .lazy = start.lazy}, base_namespace, plan);
     loading_program_ = false;
     if (program_file_.has_value()) {
       traits::close(ctx_, *program_file_); // never reached the root mapping (an error before it)
@@ -489,8 +471,7 @@ public:
    *        (preinit array first). `path` names it (`AT_EXECFN`).
    */
   [[nodiscard]] reloco::result<object_id> try_adopt_program(const os::preloaded_image &image, reloco::string_view path,
-                                                            program_start start = {}) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
+                                                            program_start start, init_plan &plan) noexcept {
     error_.clear();
     if (program_ != no_object) {
       note("the program is loaded already");
@@ -499,7 +480,8 @@ public:
     adopting_ = image;
     start_ = start;
     loading_program_ = true;
-    auto loaded = try_open_in(path, open_mode{.global = true, .nodelete = true, .lazy = start.lazy}, base_namespace);
+    auto loaded =
+        try_open_in(path, open_mode{.global = true, .nodelete = true, .lazy = start.lazy}, base_namespace, plan);
     loading_program_ = false;
     adopting_.reset();
     return loaded;
@@ -509,13 +491,12 @@ public:
    * @brief Adopts the loader's own image (`image`, already relocated by itself) as a loaded object named `path`,
    *        kept loaded and outside the global scope: objects that name it in `DT_NEEDED` find it by its soname.
    */
-  [[nodiscard]] reloco::result<object_id> try_adopt_loader(const os::preloaded_image &image,
-                                                           reloco::string_view path) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
+  [[nodiscard]] reloco::result<object_id> try_adopt_loader(const os::preloaded_image &image, reloco::string_view path,
+                                                           init_plan &plan) noexcept {
     error_.clear();
     adopting_ = image;
     adopting_loader_ = true;
-    auto loaded = try_open_in(path, open_mode{.nodelete = true}, base_namespace);
+    auto loaded = try_open_in(path, open_mode{.nodelete = true}, base_namespace, plan);
     adopting_loader_ = false;
     adopting_.reset();
     return loaded;
@@ -524,21 +505,15 @@ public:
   /** @brief The program `try_load_program` loaded, `no_object` if none. */
   [[nodiscard]] object_id program() const noexcept { return program_; }
 
-  /** @brief `try_open(name, {.global = true})`: how a program's own dependencies are loaded. */
-  [[nodiscard]] reloco::result<object_id> try_load(reloco::string_view name) noexcept {
-    return try_open(name, open_mode{.global = true});
-  }
-
   /** @brief The namespace object `id` belongs to. Checked tier: `id` must name a loaded object. */
-  [[nodiscard]] namespace_id namespace_of(object_id id) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
+  [[nodiscard]] namespace_id namespace_of(object_id id) const noexcept {
     RELOCO_ASSERT(live(id), "loader: not a loaded object");
     return at(id).ns;
   }
 
 private:
-  [[nodiscard]] reloco::result<object_id> try_open_in(reloco::string_view name, open_mode mode,
-                                                      namespace_id ns) noexcept {
+  [[nodiscard]] reloco::result<object_id> try_open_in(reloco::string_view name, open_mode mode, namespace_id ns,
+                                                      init_plan &plan) noexcept {
     auto existing = find_loaded(name, ns);
     if (existing.has_value()) {
       return try_reopen(*existing, mode);
@@ -565,21 +540,20 @@ private:
     const tls::static_tls_layout<arch::host_arch> tls_layout_before(tls_layout_);
     const std::size_t tls_align_before = tls_max_align_;
     reloco::sso_vector<object_id, 8> added(alloc_);
-    reloco::sso_vector<object_id, 8> init_order(alloc_);
     auto loaded = try_load_new(name, added, ns);
     if (loaded.has_value() && (added.empty() || added[0] != *loaded)) {
       // The name led to a file that is loaded already under another name: open that object again.
       return try_reopen(*loaded, mode);
     }
     if (loaded.has_value()) {
-      auto linked = try_link(*loaded, added, mode, init_order);
+      auto linked = try_link(*loaded, added, mode, plan.order);
       if (!linked.has_value()) {
         loaded = reloco::unexpected(linked.error());
       }
     }
     if (!loaded.has_value()) {
       for (const object_id id : reloco::span<const object_id>(added)) {
-        release_tls_module(at(id));
+        release_tls_module(at_mut(id));
       }
       trim_tls_modules(tls_modules_before);
       tls_layout_ = tls::static_tls_layout<arch::host_arch>(tls_layout_before);
@@ -600,12 +574,9 @@ private:
           traits::terminate(ctx_, 127);
         }
       }
-      run_preinitializers(at(program_));
+      plan.preinit = program_; // its preinit array runs first, ahead of every initializer
     }
-    for (const object_id id : reloco::span<const object_id>(init_order)) {
-      run_initializers(at(id));
-    }
-    return *loaded;
+    return *loaded; // the initializers in plan.order run once the state is released
   }
 
 public:
@@ -616,15 +587,13 @@ public:
    * @return `error::invalid_argument` (with a message) if `id` is not an open object.
    */
   [[nodiscard]] reloco::result<void> try_close(object_id id) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
     error_.clear();
     if (!live(id) || at(id).open_count == 0U) {
       note("invalid handle");
       return reloco::unexpected(reloco::error::invalid_argument);
     }
-    --at(id).open_count;
-    collect();
-    return {};
+    --at_mut(id).open_count;
+    return {}; // the owning loader collects what this released
   }
 
   /**
@@ -635,7 +604,6 @@ public:
   [[nodiscard]] reloco::result<unsigned long> try_lookup(reloco::string_view symbol,
                                                          reloco::string_view version = {},
                                                          namespace_id ns = base_namespace) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
     if (!namespace_live(ns)) {
       return reloco::unexpected(reloco::error::invalid_argument);
     }
@@ -650,7 +618,6 @@ public:
   /** @brief Like `try_lookup`, in `handle`'s search list: the object, then its dependencies (`dlsym(handle)`). */
   [[nodiscard]] reloco::result<unsigned long> try_lookup_in(object_id handle, reloco::string_view symbol,
                                                             reloco::string_view version = {}) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
     if (!live(handle)) {
       return reloco::unexpected(reloco::error::invalid_argument);
     }
@@ -671,7 +638,6 @@ public:
   [[nodiscard]] reloco::result<unsigned long> try_lookup_next(unsigned long caller,
                                                               reloco::string_view symbol,
                                                               reloco::string_view version = {}) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
     const object_id from = RELOCO_TRY(find_containing(caller));
     const object_id root = at(from).loaded_by == no_object ? from : at(from).loaded_by;
     reloco::vector<object_id> built(alloc_);
@@ -693,8 +659,8 @@ public:
    *        symbol with `value <= address < value + size`, or exactly `address` when its size is 0; the highest such.
    * @return `error::not_found` if no loaded object holds `address`. Valid until the object is unloaded.
    */
-  [[nodiscard]] reloco::result<address_info> try_find_address(unsigned long address) & noexcept RELOCO_LIFETIMEBOUND {
-    const loader_lock_guard<Tag> guard(lock_);
+  [[nodiscard]] reloco::result<address_info>
+  try_find_address(unsigned long address) const & noexcept RELOCO_LIFETIMEBOUND {
     const object_id id = RELOCO_TRY(find_containing(address));
     const loaded_object &object = at(id);
     address_info info{.object = id, .path = object.path_view(), .base = object.image.reservation.base};
@@ -729,51 +695,9 @@ public:
     }
     return info;
   }
-  reloco::result<address_info> try_find_address(unsigned long address) && = delete;
-
-  /**
-   * @brief Calls `fn(const phdr_info &)` for each loaded object (`dl_iterate_phdr`), namespace by namespace, each in
-   *        load order, until it returns non-zero, and returns that value (0 if it never does).
-   *
-   * It does not take the loader lock: an unwinder walking the objects for an exception thrown on a thread that an
-   * initializer waits for does not deadlock. Each object's information is copied through the `lookup_gate`, and
-   * `fn` runs outside it, so `fn` may open or close objects. An object opened meanwhile is reported if it comes
-   * later in load order; one unloaded meanwhile is not reported any more, and what an object already reported
-   * points to (its name, its program headers) stays mapped until every iteration under way has finished.
-   */
-  template <typename Fn> int for_each_phdr(const Fn &fn) noexcept { return for_each_phdr_with(fn, false); }
+  reloco::result<address_info> try_find_address(unsigned long address) const && = delete;
 
 private:
-  /// `for_each_phdr`; with `thread_blocks`, each object's `tls_data` is the calling thread's block, which only a
-  /// thread whose TLS this loader set up has.
-  template <typename Fn> int for_each_phdr_with(const Fn &fn, bool thread_blocks) noexcept {
-    // The lock holder (an initializer, say) excludes writers already and must not wait at the gate for itself.
-    const bool holder = lock_.held_by_current_thread();
-    // Announced before the first copy: unloading sees it and keeps what was reported (retire_object).
-    iterating_.fetch_add(1U, std::memory_order_seq_cst);
-    phdr_cursor cursor{};
-    int result = 0;
-    for (;;) {
-      phdr_info info{};
-      if (!holder) {
-        gate_.enter_read();
-      }
-      const bool found = next_phdr(cursor, info, thread_blocks);
-      if (!holder) {
-        gate_.exit_read();
-      }
-      if (!found) {
-        break;
-      }
-      result = fn(info); // outside the gate: it may open or close objects
-      if (result != 0) {
-        break;
-      }
-    }
-    iterating_.fetch_sub(1U, std::memory_order_release); // pairs with reclaim_retired's acquire
-    return result;
-  }
-
   /// Where `for_each_phdr` is: the namespace, and the load serial of the last object it reported there (with the
   /// position just after it, which still holds unless the load order changed).
   struct phdr_cursor {
@@ -921,13 +845,11 @@ public:
    */
   [[nodiscard]] reloco::result<unsigned long> try_allocate_thread_tls(std::size_t tcb_size, std::size_t tcb_align,
                                                                        unsigned long copy_from = 0) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
     return try_allocate_thread_tls_locked(tcb_size, tcb_align, copy_from);
   }
 
   /** @brief Frees TLS from `try_allocate_thread_tls`; `thread_pointer` must no longer be in use. */
   void free_thread_tls(unsigned long thread_pointer) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
     free_thread_tls_locked(thread_pointer);
   }
 
@@ -937,13 +859,11 @@ public:
    *        access from that thread would allocate fresh blocks.
    */
   void release_dynamic_tls(unsigned long thread_pointer) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
     release_dynamic_tls_locked(thread_pointer);
   }
 
   /** @brief Number of loaded objects. */
-  [[nodiscard]] std::size_t object_count() noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
+  [[nodiscard]] std::size_t object_count() const noexcept {
     std::size_t count = 0;
     for (std::size_t index = 0; index < objects_.size(); ++index) {
       count += objects_[index] ? 1U : 0U;
@@ -952,10 +872,7 @@ public:
   }
 
   /** @brief Whether `id` names a loaded object. */
-  [[nodiscard]] bool is_loaded(object_id id) noexcept {
-    const loader_lock_guard<Tag> guard(lock_);
-    return live(id);
-  }
+  [[nodiscard]] bool is_loaded(object_id id) const noexcept { return live(id); }
 
   /** @brief Object `id`. Checked tier: `id` must name a loaded object of this loader. */
   [[nodiscard]] const loaded_object &object(object_id id) const & noexcept RELOCO_LIFETIMEBOUND {
@@ -982,8 +899,19 @@ private:
   [[nodiscard]] bool live(object_id id) const noexcept { return id < objects_.size() && objects_[id]; }
 
   /// Object `id`. Every object is boxed and keeps its address while it is loaded, however `objects_` grows.
-  [[nodiscard]] loaded_object &at(object_id id) const & noexcept RELOCO_LIFETIMEBOUND { return *objects_[id]; }
-  loaded_object &at(object_id id) const && = delete;
+  [[nodiscard]] const loaded_object &at(object_id id) const & noexcept RELOCO_LIFETIMEBOUND { return *objects_[id]; }
+  const loaded_object &at(object_id id) const && = delete;
+  /// Object `id`, to change.
+  [[nodiscard]] loaded_object &at_mut(object_id id) & noexcept RELOCO_LIFETIMEBOUND { return *objects_[id]; }
+  loaded_object &at_mut(object_id id) && = delete;
+
+  /// Tells the library service the process forked (`os::can_provide_libraries`): what it provided is still loaded.
+  void forked() noexcept {
+    if constexpr (os::can_provide_libraries<Tag>) {
+      const os::loaded_libraries<library_handle> libraries(this, provided_.size(), &provided_entry);
+      traits::library_service_forked(ctx_, libraries);
+    }
+  }
 
   /// Appends to `error_`, truncating silently: a diagnostic must never be the reason an operation fails.
   void note(reloco::string_view text) noexcept {
@@ -1027,10 +955,11 @@ private:
     return reloco::unexpected(reloco::error::not_found);
   }
 
-  /// Calls `fn` with each name of the preload list `names` (colon or space separated) that may be loaded: in
-  /// secure mode a path is reported and skipped.
-  template <typename Fn> void for_each_preload(reloco::string_view names, const Fn &fn) noexcept {
-    for (std::size_t start = 0; start < names.size();) {
+  /// The next name of the preload list `names` (colon or space separated) at or after `start`, which moves past it;
+  /// empty at the end. In secure mode a path is reported and skipped.
+  [[nodiscard]] reloco::string_view next_preload(reloco::string_view names RELOCO_LIFETIMEBOUND,
+                                                 std::size_t &start) noexcept {
+    while (start < names.size()) {
       std::size_t end = start;
       while (end < names.size() && names[end] != ':' && names[end] != ' ') {
         ++end;
@@ -1044,8 +973,9 @@ private:
         report_preload(name, "a path is not allowed in secure mode");
         continue;
       }
-      fn(name);
+      return name;
     }
+    return {};
   }
 
   /// Moves the base scope entries from `from` on (what a preload just added) to the end of the preloads.
@@ -1241,7 +1171,7 @@ private:
     }
     auto stored = try_store_mapped(std::move(*mapped), path, added);
     if (stored.has_value()) {
-      at(*stored).file_id = identity;
+      at_mut(*stored).file_id = identity;
     }
     return stored;
   }
@@ -1484,7 +1414,7 @@ private:
     mapped_image mapped = RELOCO_TRY(try_adopt_image<Tag>(reloco::value_ref<const context_type>(*ctx_), elf,
                                                           header - first_vaddr, alloc_));
     const object_id id = RELOCO_TRY(try_store_mapped(std::move(mapped), name, added));
-    at(id).prerelocated = adopting_loader_ || image.relocated;
+    at_mut(id).prerelocated = adopting_loader_ || image.relocated;
     if constexpr (os::can_identify_files<Tag>) {
       // Never opened by the loader: open its path once for the identity, so another name for the file finds it.
       // Best effort: a name that is not a path (or a file gone since) just leaves it unidentified.
@@ -1493,7 +1423,7 @@ private:
         auto identity = traits::try_file_identity(ctx_, *file);
         traits::close(ctx_, *file);
         if (identity.has_value()) {
-          at(id).file_id = *identity;
+          at_mut(id).file_id = *identity;
         }
       }
     }
@@ -1547,11 +1477,9 @@ private:
   /// and left out; only running out of memory fails the program.
   [[nodiscard]] reloco::result<void> try_load_preloads(object_id program, reloco::sso_vector<object_id, 8> &added,
                                                        namespace_id ns) noexcept {
-    reloco::result<void> failure{};
-    for_each_preload(start_.preload, [this, &failure, program, &added, ns](reloco::string_view name) noexcept {
-      if (!failure.has_value()) {
-        return;
-      }
+    const reloco::string_view names = start_.preload;
+    std::size_t start = 0;
+    for (reloco::string_view name = next_preload(names, start); !name.empty(); name = next_preload(names, start)) {
       const std::size_t error_mark = error_.size();
       auto preload = find_loaded(name, ns);
       if (!preload.has_value()) {
@@ -1559,21 +1487,17 @@ private:
       }
       if (!preload.has_value()) {
         if (preload.error() == reloco::error::allocation_failed) {
-          failure = reloco::unexpected(preload.error());
-          return;
+          return reloco::unexpected(preload.error());
         }
         report_preload(name, "not found");
         error_.truncate(error_mark);
-        return;
+        continue;
       }
-      at(*preload).ns = ns;
-      at(*preload).nodelete = true;
-      auto pushed = at(program).needed.try_push_back(*preload);
-      if (!pushed.has_value()) {
-        failure = reloco::unexpected(pushed.error());
-      }
-    });
-    return failure;
+      at_mut(*preload).ns = ns;
+      at_mut(*preload).nodelete = true;
+      RELOCO_RETURN_IF_ERROR(at_mut(program).needed.try_push_back(*preload));
+    }
+    return {};
   }
 
   /// Loads the filtees of `requester` (searched like its dependencies). A missing standard filtee fails the load;
@@ -1589,7 +1513,7 @@ private:
       if (!loaded.has_value()) {
         loaded = try_search(filtee.name, requester, added);
         if (loaded.has_value()) {
-          at(*loaded).ns = ns;
+          at_mut(*loaded).ns = ns;
         }
       }
       if (!loaded.has_value()) {
@@ -1605,7 +1529,7 @@ private:
         return reloco::unexpected(loaded.error());
       }
       if (*loaded != requester && !contains(reloco::span<const object_id>(at(requester).filtees), *loaded)) {
-        RELOCO_RETURN_IF_ERROR(at(requester).filtees.try_push_back(*loaded));
+        RELOCO_RETURN_IF_ERROR(at_mut(requester).filtees.try_push_back(*loaded));
       }
     }
     return {};
@@ -1631,14 +1555,14 @@ private:
       note(name);
       return root;
     }
-    at(*root).ns = ns;
+    at_mut(*root).ns = ns;
     // Breadth-first: `added` grows while it is walked; each new object's needs are resolved in turn.
     if (loading_program_ && !start_.preload.empty()) {
       RELOCO_RETURN_IF_ERROR(try_load_preloads(*root, added, ns));
     }
     for (std::size_t index = 0; index < added.size(); ++index) {
       const object_id requester = added[index];
-      loaded_object &object = at(requester);
+      loaded_object &object = at_mut(requester);
       const std::size_t count = object.dynamic.needed_count;
       for (std::size_t slot = 0; slot < count; ++slot) {
         const reloco::string_view needed = RELOCO_TRY(object.dynamic.try_needed(object.view(), slot));
@@ -1646,7 +1570,7 @@ private:
         if (!dependency.has_value()) {
           dependency = try_search(needed, requester, added);
           if (dependency.has_value()) {
-            at(*dependency).ns = ns; // before the next name match
+            at_mut(*dependency).ns = ns; // before the next name match
           }
         }
         if (!dependency.has_value()) {
@@ -1677,7 +1601,7 @@ private:
    */
   [[nodiscard]] reloco::result<void> try_link(object_id root, reloco::span<const object_id> added, open_mode mode,
                                               reloco::sso_vector<object_id, 8> &init_order) noexcept {
-    loaded_object &top = at(root);
+    loaded_object &top = at_mut(root);
     RELOCO_RETURN_IF_ERROR(try_check_openable(top));
     RELOCO_RETURN_IF_ERROR(try_build_search_list(root, top.search_list));
     const reloco::span<const object_id> group(top.search_list);
@@ -1687,12 +1611,12 @@ private:
       RELOCO_RETURN_IF_ERROR(space_of_root.scope.try_reserve(space_of_root.scope.size() + group.size()));
       RELOCO_RETURN_IF_ERROR(space_of_root.load_order.try_reserve(space_of_root.load_order.size() + added.size()));
       for (const object_id id : group) {
-        loaded_object &object = at(id);
+        loaded_object &object = at_mut(id);
         RELOCO_RETURN_IF_ERROR(object.local_scopes.try_reserve(object.local_scopes.size() + 1U));
       }
     }
     for (const object_id id : added) {
-      loaded_object &object = at(id);
+      loaded_object &object = at_mut(id);
       object.loaded_by = id == root ? no_object : root;
       object.deepbind = mode.deepbind;
       RELOCO_RETURN_IF_ERROR(object.local_scopes.try_push_back(root)); // reserved above
@@ -1709,7 +1633,7 @@ private:
         share_relro(at(id));
       }
       if (options_.relro != relro_mode::off) {
-        auto protected_relro = try_protect_relro<Tag>(ctx_, at(id).image);
+        auto protected_relro = try_protect_relro<Tag>(ctx_, at_mut(id).image);
         if (!protected_relro.has_value()) {
           note("cannot protect RELRO of ");
           note(at(id).path_view());
@@ -1782,11 +1706,11 @@ private:
   void commit(object_id root, reloco::span<const object_id> added, open_mode mode) noexcept {
     reclaim_retired(false);
     const lookup_write_guard<Tag> writing(gate_);
-    loaded_object &top = at(root);
+    loaded_object &top = at_mut(root);
     top.open_count = 1;
     bool new_tls = false;
     for (const object_id id : added) {
-      loaded_object &object = at(id);
+      loaded_object &object = at_mut(id);
       object.committed = true;
       object.nodelete = (object.dynamic.flags_1 & elf::df_1_nodelete) != 0U;
       new_tls = new_tls || object.tls_module != 0U;
@@ -1796,7 +1720,7 @@ private:
     top.nodelete = top.nodelete || mode.nodelete;
     // Existing objects of the group also search it from now on (glibc extends their scope the same way).
     for (const object_id id : reloco::span<const object_id>(top.search_list)) {
-      loaded_object &object = at(id);
+      loaded_object &object = at_mut(id);
       if (!contains(reloco::span<const object_id>(object.local_scopes), root)) {
         static_cast<void>(object.local_scopes.try_push_back(root)); // reserved
       }
@@ -1812,7 +1736,7 @@ private:
 
   /// Another open of the loaded object `id`.
   [[nodiscard]] reloco::result<object_id> try_reopen(object_id id, open_mode mode) noexcept {
-    loaded_object &object = at(id);
+    loaded_object &object = at_mut(id);
     RELOCO_RETURN_IF_ERROR(try_check_openable(object));
     if (object.open_count == UINT32_MAX) {
       return reloco::unexpected(reloco::error::capacity_exceeded);
@@ -1835,7 +1759,7 @@ private:
   void promote(object_id root) noexcept {
     link_namespace &home = space(at(root).ns);
     for (const object_id id : reloco::span<const object_id>(at(root).search_list)) {
-      loaded_object &object = at(id);
+      loaded_object &object = at_mut(id);
       if (!object.global) {
         object.global = true;
         static_cast<void>(home.scope.try_push_back(id)); // reserved by the caller
@@ -1945,7 +1869,7 @@ private:
   }
 
   [[nodiscard]] reloco::result<void> try_relocate_object(object_id id, bool lazy) noexcept {
-    loaded_object &object = at(id);
+    loaded_object &object = at_mut(id);
     auto resolve = [this, id](std::uint32_t index, const elf::symbol &sym,
                               symbol_lookup lookup) noexcept -> reloco::result<symbol_binding> {
       return try_resolve(id, index, sym, lookup, resolve_mode::load);
@@ -1972,7 +1896,7 @@ private:
   /// Relocates `id` and resolves its IFUNCs, with its read-only segments opened for that time if it has text
   /// relocations (`DT_TEXTREL`); a failure leaves them open, which does not matter: the object is discarded.
   [[nodiscard]] reloco::result<void> try_relocate_text_aware(object_id id, bool lazy) noexcept {
-    loaded_object &object = at(id);
+    loaded_object &object = at_mut(id);
     const bool text = object.dynamic.text_relocations();
     if (text) {
       auto opened = try_set_text_writable<Tag>(ctx_, object.image, true);
@@ -2177,7 +2101,7 @@ private:
     if (target == no_object || target == requester) {
       return {};
     }
-    loaded_object &from = at(requester);
+    loaded_object &from = at_mut(requester);
     if (at(target).nodelete || contains(reloco::span<const object_id>(from.needed), target) ||
         contains(reloco::span<const object_id>(from.reldeps), target)) {
       return {};
@@ -2285,7 +2209,7 @@ private:
     r_debug &list = debug_list(at(added[0]).ns); // one open fills one namespace
     debug_begin(list, RT_ADD);
     for (const object_id id : added) {
-      loaded_object &object = at(id);
+      loaded_object &object = at_mut(id);
       RELOCO_UNSAFE("link_map is the debugger ABI: raw pointers into the object, which stays put while it is loaded.") {
         object.debug.l_addr = object.image.load_bias;
         object.debug.l_name = object.path.data(); // never empty, so this is the string's own NUL-terminated buffer
@@ -2353,89 +2277,89 @@ private:
     return value == ~0UL ? 0UL : value;
   }
 
-  /// Runs `DT_INIT`, then `DT_INIT_ARRAY` in order.
-  void run_initializers(loaded_object &object) noexcept {
-    if (object.initialized) {
-      return;
+  /// The code tables an object runs, by `code_entry`.
+  enum class code_table : std::uint8_t {
+    init,    ///< `DT_INIT`, then `DT_INIT_ARRAY` in order.
+    preinit, ///< `DT_PREINIT_ARRAY` in order (the program's only).
+    fini,    ///< `DT_FINI_ARRAY` in reverse, then `DT_FINI`.
+  };
+
+  /// Marks object `id` initialized, as its initializers are about to run, and gives their arguments; none if it is
+  /// no longer loaded or was initialized already (an initializer that loads more objects must not re-enter it).
+  [[nodiscard]] reloco::optional<init_arguments> begin_initializing(object_id id) noexcept {
+    if (!live(id) || at(id).initialized) {
+      return reloco::nullopt;
     }
-    object.initialized = true; // before running: an initializer that loads more objects must not re-enter this one
+    loaded_object &object = at_mut(id);
+    object.initialized = true;
     object.init_sequence = ++init_counter_;
-    using init_function = void (*)(int, char **, char **);
-    const init_arguments arguments = options_.arguments;
-    const auto call = [&arguments](unsigned long address) noexcept {
-      RELOCO_UNSAFE("The address comes from the relocated image: running it is what loading the object means.") {
-        std::bit_cast<init_function>(address)(arguments.argc, arguments.argv, arguments.envp);
-      }
-    };
-    if (object.dynamic.init != 0U) {
-      call(object.image.runtime(object.dynamic.init));
-    }
-    for_each_table_entry(object, object.dynamic.init_array, false, call);
+    return options_.arguments;
   }
 
-  /// Runs the program's `DT_PREINIT_ARRAY`, with the initializers' arguments.
-  void run_preinitializers(const loaded_object &object) noexcept {
-    using init_function = void (*)(int, char **, char **);
-    const init_arguments arguments = options_.arguments;
-    for_each_table_entry(object, object.dynamic.preinit_array, false, [&arguments](unsigned long address) noexcept {
-      RELOCO_UNSAFE("the address comes from the relocated image's preinit array: running it is what loading the object means") {
-        std::bit_cast<init_function>(address)(arguments.argc, arguments.argv, arguments.envp);
-      }
-    });
-  }
+  /// What every initializer is passed.
+  [[nodiscard]] init_arguments arguments() const noexcept { return options_.arguments; }
 
-  /// Runs `DT_FINI_ARRAY` (in reverse), then `DT_FINI`, of every initialized object (only those `closing` if
-  /// `only_closing`), latest initialized first.
-  void run_finalizers(bool only_closing) noexcept {
-    using fini_function = void (*)();
-    const auto call = [](unsigned long address) noexcept {
-      RELOCO_UNSAFE("the address comes from the relocated image's finalizer table: running it is what unloading the object means") {
-        std::bit_cast<fini_function>(address)();
-      }
-    };
-    for (;;) {
-      // Finalizers may load objects; pick the latest initialized one each round rather than a precomputed list.
-      loaded_object *latest = nullptr;
-      for (std::size_t index = 0; index < objects_.size(); ++index) {
-        if (!objects_[index]) {
-          continue;
-        }
-        loaded_object &candidate = *objects_[index];
-        if (candidate.initialized && (!only_closing || candidate.closing) &&
-            (latest == nullptr || candidate.init_sequence > latest->init_sequence)) {
-          latest = &candidate;
-        }
-      }
-      if (latest == nullptr) {
-        return;
-      }
-      latest->initialized = false;
-      for_each_table_entry(*latest, latest->dynamic.fini_array, true, call);
-      if (latest->dynamic.fini != 0U) {
-        call(latest->image.runtime(latest->dynamic.fini));
-      }
-    }
-  }
-
-  /// Calls `fn(address)` for each code address in the word table `table`, forwards or in reverse.
-  template <typename Fn>
-  static void for_each_table_entry(const loaded_object &object, elf::table_range table, bool reverse,
-                                   const Fn &fn) noexcept {
-    const elf::image_view view = object.view();
-    const unsigned long word = view.word_size();
-    const unsigned long count = table.size / word;
-    for (unsigned long step = 0; step < count; ++step) {
-      const unsigned long slot = reverse ? count - 1U - step : step;
-      // try_check_object validated the table, so these reads succeed; a failure just skips the entry.
-      auto value = view.try_read_word(table.vaddr + slot * word);
-      if (!value.has_value()) {
+  /// The latest initialized object (only one that is `closing` if `only_closing`), marked finalized as its
+  /// finalizers are about to run; none when there is none left. Finalizers may load objects, so each round looks
+  /// afresh rather than going through a list made up front.
+  [[nodiscard]] reloco::optional<object_id> take_next_finalized(bool only_closing) noexcept {
+    object_id latest = no_object;
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (!objects_[index]) {
         continue;
       }
-      const unsigned long address = code_address(*value);
-      if (address != 0U) {
-        fn(address);
+      const loaded_object &candidate = *objects_[index];
+      if (candidate.initialized && (!only_closing || candidate.closing) &&
+          (latest == no_object || candidate.init_sequence > at(latest).init_sequence)) {
+        latest = id_of(index);
       }
     }
+    if (latest == no_object) {
+      return reloco::nullopt;
+    }
+    at_mut(latest).initialized = false;
+    return latest;
+  }
+
+  /**
+   * Entry `step` of object `id`'s code table `table`: its code address, or 0 for an entry that runs nothing (a 0 or
+   * all-ones placeholder; try_check_object validated the tables, so a read that fails is skipped too). None past the
+   * last entry, or once `id` is no longer loaded: the code that ran before may have closed it.
+   */
+  [[nodiscard]] reloco::optional<unsigned long> code_entry(object_id id, code_table table,
+                                                           unsigned long step) const noexcept {
+    if (!live(id)) {
+      return reloco::nullopt;
+    }
+    const loaded_object &object = at(id);
+    const elf::image_view view = object.view();
+    const unsigned long word = view.word_size();
+    const elf::table_range range = table == code_table::init      ? object.dynamic.init_array
+                                   : table == code_table::preinit ? object.dynamic.preinit_array
+                                                                  : object.dynamic.fini_array;
+    const unsigned long count = range.size / word;
+    const unsigned long single = table == code_table::init   ? object.dynamic.init
+                                 : table == code_table::fini ? object.dynamic.fini
+                                                             : 0UL;
+    const auto runtime_single = [&object, single]() noexcept {
+      return single != 0U ? object.image.runtime(single) : 0UL;
+    };
+    unsigned long index = step;
+    if (table == code_table::init) {
+      if (step == 0U) {
+        return runtime_single();
+      }
+      index = step - 1U;
+    }
+    if (index < count) {
+      const unsigned long slot = table == code_table::fini ? count - 1U - index : index;
+      auto value = view.try_read_word(range.vaddr + slot * word);
+      return value.has_value() ? code_address(*value) : 0UL;
+    }
+    if (table == code_table::fini && index == count) {
+      return runtime_single();
+    }
+    return reloco::nullopt;
   }
 
   /**
@@ -2444,7 +2368,7 @@ private:
    * use; one that requires static TLS (`DF_STATIC_TLS`) is refused, as existing threads have no room for it.
    */
   [[nodiscard]] reloco::result<void> try_assign_tls(object_id id) noexcept {
-    loaded_object &object = at(id);
+    loaded_object &object = at_mut(id);
     const elf::program_header &tls = object.image.tls;
     if (tls.type != elf::pt_tls) {
       return {};
@@ -2775,7 +2699,6 @@ private:
 
   /// `__tls_get_addr`'s slow path: grow the DTV, allocate a dynamic block, bring the generation up to date.
   void *tls_slow(unsigned long tp, unsigned long module, unsigned long offset) & noexcept RELOCO_LIFETIMEBOUND {
-    const loader_lock_guard<Tag> guard(lock_);
     RELOCO_ASSERT(module != 0U && module <= tls_modules_.size() && tls_modules_[module - 1U] != no_object,
                   "__tls_get_addr: unknown TLS module");
     word_type *dtv = dtv_of(tp);
@@ -2812,42 +2735,10 @@ private:
     }
   }
 
-  // The active-loader hooks (tls.hpp). `self` is the `loader` registration_ names: it is active, so alive.
-  [[nodiscard]] static loader &self_of(void *self) noexcept {
-    RELOCO_UNSAFE("self is the loader registration_ names: it is the active loader, so alive (the active-loader hooks' contract)") {
-      return *static_cast<loader *>(self);
-    }
-  }
-
-  static void *hook_tls_slow(void *self, unsigned long tp, unsigned long module, unsigned long offset) noexcept {
-    return self_of(self).tls_slow(tp, module, offset);
-  }
-  static unsigned long hook_allocate_tls(void *self, unsigned long copy_from, std::size_t tcb_size,
-                                         std::size_t tcb_align) noexcept {
-    auto tp = self_of(self).try_allocate_thread_tls(tcb_size, tcb_align, copy_from);
-    return tp.has_value() ? *tp : 0UL;
-  }
-  static void hook_free_tls(void *self, unsigned long tp) noexcept { self_of(self).free_thread_tls(tp); }
-  static void hook_thread_exit(void *self, unsigned long tp) noexcept { self_of(self).release_dynamic_tls(tp); }
-  static void hook_fork_prepare(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
-    self_of(self).lock_.fork_prepare();
-  }
-  static void hook_fork_parent(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
-    self_of(self).lock_.fork_parent();
-  }
-  static void hook_fork_child(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
-    loader &ld = self_of(self);
-    ld.lock_.fork_child();
-    if constexpr (os::can_provide_libraries<Tag>) {
-      const os::loaded_libraries<library_handle> libraries(&ld, ld.provided_.size(), &provided_entry);
-      traits::library_service_forked(ld.ctx_, libraries);
-    }
-  }
-
   /// Entry `index` of `provided_` for `os::loaded_libraries`: the handle and the name the service was asked for.
   static os::loaded_library<library_handle> provided_entry(const void *self, std::size_t index) noexcept {
     RELOCO_UNSAFE("self is the loader that handed itself to the library service, which outlives the service's use of it")
-    const loader &ld = *static_cast<const loader *>(self);
+    const loader_state &ld = *static_cast<const loader_state *>(self);
     const provided_record &record = ld.provided_[index];
     return os::loaded_library<library_handle>{.handle = record.handle, .name = ld.at(record.object).path_view()};
   }
@@ -2873,105 +2764,6 @@ private:
     return reloco::unexpected(reloco::error::invalid_argument);
   }
 
-  // Each libc entry point holds the (recursive) lock across the operation and the copy of its message.
-  static unsigned long hook_open(void *self, long lmid, reloco::string_view name, unsigned mode, unsigned long caller,
-                                 reloco::span<char> error) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    if (name.empty()) {
-      // dlopen(NULL): the program, kept loaded anyway; the open is counted so that its close balances.
-      ld.error_.clear();
-      if (ld.program_ == no_object) {
-        ld.note("no program: the loader did not start this process");
-        ld.copy_error(error);
-        return 0;
-      }
-      ++ld.at(ld.program_).open_count;
-      return std::bit_cast<unsigned long>(&ld.at(ld.program_).debug);
-    }
-    // The calling object: its paths are searched for a bare name, and MICROLINKER_NAMESPACE_CALLER is its namespace
-    // (the program's when the caller is in no loaded object, as with glibc's __LM_ID_CALLER).
-    auto from = caller != 0U ? ld.find_containing(caller) : reloco::result<object_id>(reloco::unexpected(
-                                                                reloco::error::not_found));
-    const object_id opener = from.has_value() ? *from : no_object;
-    if (lmid == MICROLINKER_NAMESPACE_CALLER) {
-      lmid = from.has_value() ? static_cast<long>(ld.at(*from).ns) : MICROLINKER_NAMESPACE_BASE;
-    }
-    // LM_ID_NEWLM is -1; any other negative or oversized id names no namespace.
-    namespace_id ns = new_namespace;
-    if (lmid != -1L) {
-      auto converted = reloco::try_from<namespace_id>(lmid);
-      ns = converted.has_value() && *converted != new_namespace ? *converted : new_namespace - 1U;
-    }
-    auto id = ld.try_open(name,
-                          open_mode{.global = (mode & MICROLINKER_OPEN_GLOBAL) != 0U,
-                                    .nodelete = (mode & MICROLINKER_OPEN_NODELETE) != 0U,
-                                    .noload = (mode & MICROLINKER_OPEN_NOLOAD) != 0U,
-                                    .deepbind = (mode & MICROLINKER_OPEN_DEEPBIND) != 0U,
-                                    .lazy = (mode & MICROLINKER_OPEN_LAZY) != 0U},
-                          ns, opener);
-    if (!id.has_value()) {
-      ld.copy_error(error);
-      return 0;
-    }
-    return std::bit_cast<unsigned long>(&ld.at(*id).debug);
-  }
-  static int hook_close(void *self, unsigned long handle, reloco::span<char> error) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    auto id = ld.find_handle(handle);
-    auto closed = id.has_value() ? ld.try_close(*id) : reloco::result<void>(reloco::unexpected(id.error()));
-    if (!closed.has_value()) {
-      ld.copy_error(error, "invalid handle");
-      return -1;
-    }
-    return 0;
-  }
-  static unsigned long hook_symbol(void *self, unsigned long handle, reloco::string_view name,
-                                   reloco::string_view version, unsigned long caller,
-                                   reloco::span<char> error) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    ld.error_.clear();
-    ld.tls_for_caller_ = true; // a libc thread: TLS variables resolve to the caller's copy
-    reloco::result<unsigned long> found = reloco::unexpected(reloco::error::invalid_argument);
-    if (handle == 0U) {
-      // The caller's own namespace; the base one for code outside any loaded object (the program, libc, ...).
-      auto from = ld.find_containing(caller);
-      found = ld.try_lookup(name, version, from.has_value() ? ld.at(*from).ns : base_namespace);
-    } else if (handle == ~0UL) {
-      found = ld.try_lookup_next(caller, name, version);
-    } else {
-      auto id = ld.find_handle(handle);
-      if (id.has_value() && *id == ld.program_) {
-        found = ld.try_lookup(name, version, base_namespace); // dlopen(NULL)'s handle: the global scope
-      } else if (id.has_value()) {
-        found = ld.try_lookup_in(*id, name, version);
-      }
-    }
-    ld.tls_for_caller_ = false;
-    if (!found.has_value()) {
-      if (found.error() == reloco::error::invalid_argument) {
-        ld.note("invalid handle");
-      } else if (found.error() == reloco::error::unsupported_operation) {
-        ld.note("invalid handle"); // not reached: TLS symbols resolve here
-      } else {
-        ld.note("undefined symbol ");
-        ld.note(name);
-      }
-      ld.copy_error(error);
-      return 0;
-    }
-    return *found;
-  }
-  static bool hook_address(void *self, unsigned long address, address_info &info) noexcept {
-    auto found = self_of(self).try_find_address(address);
-    if (!found.has_value()) {
-      return false;
-    }
-    info = *found;
-    return true;
-  }
   /// Binds PLT slot `index` of the object `cookie` names (its address, stored by `try_relocate_object`).
   [[nodiscard]] reloco::result<unsigned long> try_bind_lazy(unsigned long cookie, unsigned long index,
                                                             resolve_mode mode) noexcept {
@@ -2987,7 +2779,7 @@ private:
   }
 
   /// A PLT slot that cannot be bound: there is no caller to report to, so report it as glibc does and terminate.
-  [[noreturn]] void lazy_binding_failed(unsigned long cookie, unsigned long index) noexcept {
+  [[noreturn]] void lazy_binding_failed(unsigned long cookie, unsigned long index) const noexcept {
     RELOCO_UNSAFE("cookie is the loaded_object the PLT stub was set up with; it stays loaded while its code runs")
     const loaded_object &object = *std::bit_cast<const loaded_object *>(cookie);
     reloco::string_view name = "?";
@@ -3008,81 +2800,6 @@ private:
     microfmt::format_to(out, "microlinker: symbol lookup error: {}: undefined symbol: {}\n", object.path_view(), name);
     traits::debug_write(ctx_, line.view());
     traits::terminate(ctx_, 127);
-  }
-
-  static unsigned long hook_plt_fixup(void *self, unsigned long cookie, unsigned long index) noexcept {
-    loader &ld = self_of(self);
-    reloco::result<unsigned long> bound = reloco::unexpected(reloco::error::try_again);
-    if (!ld.lock_.held_by_current_thread()) { // the lock holder (an initializer, say) already excludes writers
-      ld.gate_.enter_read();
-      bound = ld.try_bind_lazy(cookie, index, resolve_mode::lazy_reader);
-      ld.gate_.exit_read();
-    }
-    if (!bound.has_value() && bound.error() == reloco::error::try_again) {
-      // The binding needs bookkeeping only the lock holder may do (a new `reldeps` entry): bind again under it.
-      const loader_lock_guard<Tag> guard(ld.lock_);
-      bound = ld.try_bind_lazy(cookie, index, resolve_mode::lazy_locked);
-    }
-    if (!bound.has_value()) {
-      ld.lazy_binding_failed(cookie, index);
-    }
-    return *bound;
-  }
-
-  static long hook_address_namespace(void *self, unsigned long address) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    auto id = ld.find_containing(address);
-    return id.has_value() ? static_cast<long>(ld.at(*id).ns) : -1L;
-  }
-  static long hook_handle_namespace(void *self, unsigned long handle) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    auto id = ld.find_handle(handle);
-    return id.has_value() ? static_cast<long>(ld.at(*id).ns) : -1L;
-  }
-  static int hook_handle_phdr(void *self, unsigned long handle, int (*visit)(const phdr_info &, void *) noexcept,
-                              void *data) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    auto id = ld.find_handle(handle);
-    if (!id.has_value()) {
-      return -1;
-    }
-    return visit(ld.info_of(ld.at(*id), true), data);
-  }
-  static long hook_origin(void *self, unsigned long handle, reloco::span<char> out) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    auto id = ld.find_handle(handle);
-    if (!id.has_value()) {
-      return -1L;
-    }
-    const reloco::string_view text = ld.origin(*id);
-    if (!out.empty()) {
-      const std::size_t length = text.size() < out.size() - 1U ? text.size() : out.size() - 1U;
-      out.first(length).copy_from(reloco::span<const char>(text).first(length));
-      out[length] = '\0';
-    }
-    const auto length = reloco::try_from<long>(text.size()); // a path never comes near LONG_MAX
-    return length.has_value() ? *length : -1L;
-  }
-  static int hook_search_path(void *self, unsigned long handle,
-                              int (*visit)(reloco::string_view directory, unsigned source, void *data) noexcept,
-                              void *data) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    auto id = ld.find_handle(handle);
-    if (!id.has_value()) {
-      return -1;
-    }
-    return ld.for_each_search_directory(*id, [visit, data](reloco::string_view directory, search_source source) noexcept {
-      return visit(directory, static_cast<unsigned>(source), data);
-    });
-  }
-  static int hook_iterate_phdr(void *self, int (*visit)(const phdr_info &, void *) noexcept, void *data) noexcept {
-    return self_of(self).for_each_phdr_with(
-        [visit, data](const phdr_info &info) noexcept { return visit(info, data); }, true);
   }
 
   /// A thread's `dlerror` state: a pending flag, then the NUL-terminated message.
@@ -3112,10 +2829,9 @@ private:
     return std::bit_cast<char *>(*slot);
   }
 
-  static void hook_set_thread_error(void *self, reloco::string_view message) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    char *const state = ld.thread_error_state(true);
+  /// `dlerror`'s message for the calling thread: kept until `take_thread_error`, or lost without memory for it.
+  void set_thread_error(reloco::string_view message) noexcept {
+    char *const state = thread_error_state(true);
     if (state == nullptr) {
       return; // out of memory: the error is lost, as glibc loses it when it cannot allocate the message
     }
@@ -3129,10 +2845,9 @@ private:
     }
   }
 
-  static const char *hook_take_thread_error(void *self) noexcept {
-    loader &ld = self_of(self);
-    const loader_lock_guard<Tag> guard(ld.lock_);
-    char *const state = ld.thread_error_state(false);
+  /// The calling thread's pending `dlerror` message, then none until the next error; nullptr if there is none.
+  [[nodiscard]] const char *take_thread_error() noexcept {
+    char *const state = thread_error_state(false);
     if (state == nullptr || state[0] == 0) {
       return nullptr;
     }
@@ -3142,28 +2857,98 @@ private:
     }
   }
 
-  static constexpr loader_hooks hooks_{
-      .tls_slow = &hook_tls_slow,
-      .allocate_tls = &hook_allocate_tls,
-      .free_tls = &hook_free_tls,
-      .thread_exit = &hook_thread_exit,
-      .fork_prepare = &hook_fork_prepare,
-      .fork_parent = &hook_fork_parent,
-      .fork_child = &hook_fork_child,
-      .open = &hook_open,
-      .close = &hook_close,
-      .symbol = &hook_symbol,
-      .address = &hook_address,
-      .iterate_phdr = &hook_iterate_phdr,
-      .address_namespace = &hook_address_namespace,
-      .plt_fixup = &hook_plt_fixup,
-      .handle_namespace = &hook_handle_namespace,
-      .handle_phdr = &hook_handle_phdr,
-      .origin = &hook_origin,
-      .set_thread_error = &hook_set_thread_error,
-      .take_thread_error = &hook_take_thread_error,
-      .search_path = &hook_search_path,
+  /// The handle (`link_map`) the libc interface knows object `id` by.
+  [[nodiscard]] unsigned long handle_of(object_id id) const noexcept {
+    return std::bit_cast<unsigned long>(&at(id).debug);
+  }
+
+  /// `dlopen(NULL)`: the program's handle, its open counted so that its close balances; 0, with the message in
+  /// `error`, when the loader did not start the program.
+  [[nodiscard]] unsigned long open_program(reloco::span<char> error) noexcept {
+    error_.clear();
+    if (program_ == no_object) {
+      note("no program: the loader did not start this process");
+      copy_error(error);
+      return 0;
+    }
+    ++at_mut(program_).open_count;
+    return handle_of(program_);
+  }
+
+  /// Where a libc `dlopen` opens: the calling object (none if `caller` is in no loaded object), and the namespace.
+  struct open_target {
+    object_id opener = no_object;
+    namespace_id ns = new_namespace;
   };
+
+  /// The `open_target` of a `dlopen` from `caller` into `lmid`: the caller's paths are searched for a bare name, and
+  /// MICROLINKER_NAMESPACE_CALLER is its namespace (the program's when the caller is in no loaded object, as with
+  /// glibc's __LM_ID_CALLER). LM_ID_NEWLM is -1; any other negative or oversized id names no namespace.
+  [[nodiscard]] open_target libc_open_target(long lmid, unsigned long caller) const noexcept {
+    auto from = caller != 0U ? find_containing(caller)
+                             : reloco::result<object_id>(reloco::unexpected(reloco::error::not_found));
+    open_target target{.opener = from.has_value() ? *from : no_object};
+    if (lmid == MICROLINKER_NAMESPACE_CALLER) {
+      lmid = from.has_value() ? static_cast<long>(at(*from).ns) : MICROLINKER_NAMESPACE_BASE;
+    }
+    if (lmid != -1L) {
+      auto converted = reloco::try_from<namespace_id>(lmid);
+      target.ns = converted.has_value() && *converted != new_namespace ? *converted : new_namespace - 1U;
+    }
+    return target;
+  }
+
+  /// `dlsym` / `dlvsym` for the libc interface: `handle` 0 is the caller's own namespace (the base one for code
+  /// outside any loaded object: the program, libc, ...), all-ones `RTLD_NEXT`. 0, with the message in `error`, if
+  /// there is no such symbol.
+  [[nodiscard]] unsigned long libc_symbol(unsigned long handle, reloco::string_view name, reloco::string_view version,
+                                          unsigned long caller, reloco::span<char> error) noexcept {
+    error_.clear();
+    tls_for_caller_ = true; // a libc thread: TLS variables resolve to the caller's copy
+    reloco::result<unsigned long> found = reloco::unexpected(reloco::error::invalid_argument);
+    if (handle == 0U) {
+      auto from = find_containing(caller);
+      found = try_lookup(name, version, from.has_value() ? at(*from).ns : base_namespace);
+    } else if (handle == ~0UL) {
+      found = try_lookup_next(caller, name, version);
+    } else {
+      auto id = find_handle(handle);
+      if (id.has_value() && *id == program_) {
+        found = try_lookup(name, version, base_namespace); // dlopen(NULL)'s handle: the global scope
+      } else if (id.has_value()) {
+        found = try_lookup_in(*id, name, version);
+      }
+    }
+    tls_for_caller_ = false;
+    if (found.has_value()) {
+      return *found;
+    }
+    if (found.error() == reloco::error::invalid_argument || found.error() == reloco::error::unsupported_operation) {
+      note("invalid handle"); // unsupported_operation is not reached: TLS symbols resolve here
+    } else {
+      note("undefined symbol ");
+      note(name);
+    }
+    copy_error(error);
+    return 0;
+  }
+
+  /// `dlinfo` `RTLD_DI_ORIGIN`: object `handle`'s `$ORIGIN` into `out`, NUL-terminated and truncated; its full
+  /// length, or -1 for an unknown handle.
+  [[nodiscard]] long libc_origin(unsigned long handle, reloco::span<char> out) const noexcept {
+    auto id = find_handle(handle);
+    if (!id.has_value()) {
+      return -1L;
+    }
+    const reloco::string_view text = origin(*id);
+    if (!out.empty()) {
+      const std::size_t length = text.size() < out.size() - 1U ? text.size() : out.size() - 1U;
+      out.first(length).copy_from(reloco::span<const char>(text).first(length));
+      out[length] = '\0';
+    }
+    const auto length = reloco::try_from<long>(text.size()); // a path never comes near LONG_MAX
+    return length.has_value() ? *length : -1L;
+  }
 
   /// Takes namespace `ns`'s closing objects out of its debugger list, as one change.
   void unpublish_closing(namespace_id ns) noexcept {
@@ -3276,35 +3061,39 @@ private:
     }
   }
 
-  /**
-   * Unloads every object nothing keeps loaded: not open, not `nodelete`, and not reachable from such an object
-   * through `needed` or `reldeps`. Their finalizers run first, latest initialized first; a finalizer that closes
-   * objects itself only schedules another sweep.
-   */
-  void collect() noexcept {
+  /// Starts a `loader::collect`; inside one (a finalizer closed objects) asks it for another sweep instead, and is
+  /// false.
+  [[nodiscard]] bool begin_collect() noexcept {
     if (collecting_) {
       collect_again_ = true;
-      return;
+      return false;
     }
     collecting_ = true;
-    do {
-      collect_again_ = false;
-      mark_reachable();
-      bool any = false;
-      for (std::size_t index = 0; index < objects_.size(); ++index) {
-        if (objects_[index] && !objects_[index]->reachable) {
-          objects_[index]->closing = true;
-          any = true;
-        }
-      }
-      if (!any) {
-        break;
-      }
-      run_finalizers(true);
-      unload_closing();
-    } while (collect_again_);
-    collecting_ = false;
+    return true;
   }
+
+  /// One sweep of `loader::collect`: marks `closing` every object nothing keeps loaded (not open, not `nodelete`,
+  /// and not reachable from such an object through `needed` or `reldeps`). False if there is none.
+  [[nodiscard]] bool mark_closing() noexcept {
+    collect_again_ = false;
+    mark_reachable();
+    bool any = false;
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (objects_[index] && !objects_[index]->reachable) {
+        objects_[index]->closing = true;
+        any = true;
+      }
+    }
+    return any;
+  }
+
+  /// Unloads what `mark_closing` marked, once its finalizers ran; whether a finalizer asked for another sweep.
+  [[nodiscard]] bool finish_sweep() noexcept {
+    unload_closing();
+    return collect_again_;
+  }
+
+  void end_collect() noexcept { collecting_ = false; }
 
   /// Sets `reachable` on every object that must stay loaded. Iterates to a fixed point instead of keeping a work
   /// list, so the sweep never allocates and cannot fail.
@@ -3328,7 +3117,7 @@ private:
               reloco::span<const object_id>(object.reldeps)}) {
           for (const object_id id : edges) {
             if (!at(id).reachable) {
-              at(id).reachable = true;
+              at_mut(id).reachable = true;
               changed = true;
             }
           }
@@ -3364,7 +3153,7 @@ private:
       if (!live(id) || !at(id).closing) {
         continue;
       }
-      loaded_object &object = at(id);
+      loaded_object &object = at_mut(id);
       released_tls = released_tls || object.tls_module != 0U;
       release_tls_module(object);
       // Out of every load order now: an iteration that starts from here on cannot report it. One under way may
@@ -3403,7 +3192,6 @@ private:
   object_id opener_ = no_object; ///< The object calling the open in progress (`try_open`'s `opener`).
   bool loading_program_ = false;  ///< `try_load_program` is opening the program.
   bool tls_for_caller_ = false; ///< A lookup for the libc interface: TLS symbols give the calling thread's address. ///< Base scope entries before this index came from `try_preload`.
-  loader_lock<Tag> lock_;
   lookup_gate<Tag> gate_; ///< Lazy binding reads lookup state without the lock; changes to it go through here.
   reloco::vector<reloco::unique_ptr<loaded_object>> objects_;
   /// The objects the library service provided, with its handles on them (`os::can_provide_libraries`).
@@ -3416,7 +3204,7 @@ private:
   std::uint64_t adds_ = 0;
   std::uint64_t subs_ = 0;
   /// Iterations of `for_each_phdr` under way, which may still use what they copied of unloaded objects.
-  std::atomic<std::uint32_t> iterating_{0};
+  mutable std::atomic<std::uint32_t> iterating_{0};
   /// Unloaded objects kept for those iterations (chained through `next_retired`); freed by `reclaim_retired`.
   reloco::unique_ptr<loaded_object> retired_{};
   bool collecting_ = false;    ///< `collect` is running (a finalizer may close objects).
@@ -3431,7 +3219,801 @@ private:
   unsigned long threads_ = 0;    ///< Thread pointer of the newest thread with TLS this loader set up (list head).
   word_type shared_error_ = 0;   ///< `dlerror` state of threads whose TLS this loader did not set up (0: none yet).
   os::cpu_features cpu_{};  ///< For IFUNC resolvers (`os::can_query_cpu_features`).
-  active_loader registration_{.hooks = &hooks_, .loader = this}; ///< Published by try_activate.
+  active_loader registration_; ///< Published by try_activate: the owning loader's hooks and address.
+};
+
+/**
+ * @brief Loads objects and their dependencies into one global scope.
+ *
+ * Shared between threads (`const`, Rust's `&self`): every operation takes the loader lock, which is recursive, and
+ * borrows the `loader_state` it guards exclusively for one phase at a time. Initializers and finalizers run between
+ * phases with the lock still held, so one that opens or closes objects nests its own operation inside; code that
+ * runs inside a phase (an IFUNC resolver) and calls back into the loader is stopped by the borrow check. Lazy
+ * binding and `for_each_phdr` read the state without the lock, through its `lookup_gate`.
+ */
+template <typename Tag>
+  requires os::os_backend<Tag>
+class RELOCO_OWNER loader {
+  using state_type = loader_state<Tag>;
+  using state_cell = reloco::ref_cell<state_type>;
+  using state_mutex = loader_mutex<Tag, state_cell>;
+  using state_lock = typename state_mutex::guard;
+  using init_plan = typename state_type::init_plan;
+  using code_table = typename state_type::code_table;
+  using resolve_mode = typename state_type::resolve_mode;
+
+public:
+  using traits = os::os_backend_traits<Tag>;
+  using context_type = typename traits::context_type;
+  using program_start = typename state_type::program_start;
+  using search_source = typename state_type::search_source;
+
+  /** @brief Longest message `last_error()` keeps. */
+  static constexpr std::size_t error_capacity = state_type::error_capacity;
+
+  /** @brief The state lent for reading, with the loader lock held: what `state()` returns. */
+  class RELOCO_POINTER state_ref {
+  public:
+    explicit state_ref(const state_mutex &mutex RELOCO_LIFETIMEBOUND) noexcept
+        : held_(mutex), borrowed_(borrow(held_)) {}
+    state_ref(const state_ref &) = delete;
+    state_ref(state_ref &&) = delete;
+    state_ref &operator=(const state_ref &) = delete;
+    state_ref &operator=(state_ref &&) = delete;
+    ~state_ref() = default;
+
+    [[nodiscard]] const state_type &operator*() const & noexcept RELOCO_LIFETIMEBOUND { return *borrowed_; }
+    [[nodiscard]] const state_type *operator->() const & noexcept RELOCO_LIFETIMEBOUND { return &*borrowed_; }
+
+  private:
+    [[nodiscard]] static typename state_cell::ref_guard borrow(const state_lock &held RELOCO_LIFETIMEBOUND) noexcept {
+      auto shared = held->try_borrow();
+      RELOCO_ASSERT(shared.has_value(), "loader: its state was asked for while an operation of its own changes it");
+      return std::move(shared).value();
+    }
+
+    state_lock held_;
+    typename state_cell::ref_guard borrowed_;
+  };
+
+  loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc,
+         loader_options options) noexcept
+      : alloc_(alloc),
+        state_(ctx, std::in_place, ctx, alloc, options, active_loader{.hooks = &hooks_, .loader = this}) {}
+  loader(const loader &) = delete;
+  loader(loader &&) = delete;
+  loader &operator=(const loader &) = delete;
+  loader &operator=(loader &&) = delete;
+
+  /** @brief Runs every finalizer (latest initialized first), then unmaps everything. Free thread TLS first. */
+  ~loader() {
+    const state_lock held(state_);
+    run_finalizers(false);
+  }
+
+  /**
+   * @brief The state, for reading, with the loader lock held while the result lives: the loaded objects
+   *        (`object`), why the last operation failed (`last_error`), the global scopes (`scope`), what `dladdr` and
+   *        `dlinfo` report (`try_find_address`, `describe`, `origin`, `for_each_search_directory`).
+   *
+   * Opening, closing or looking up while it lives is a borrow conflict, and asserts.
+   */
+  [[nodiscard]] state_ref state() const & noexcept RELOCO_LIFETIMEBOUND { return state_ref(state_); }
+  state_ref state() const && = delete;
+
+  /** @brief Whether the loader runs in secure mode (`loader_options::secure`, or a privileged process). */
+  [[nodiscard]] bool secure() const noexcept {
+    return read_state([](const state_type &state) noexcept { return state.secure(); });
+  }
+
+  /**
+   * @brief Makes this the process's active loader: the one behind `__tls_get_addr`, the TLS descriptors and the
+   *        libc interface (`rtld_abi.h`). A dynamic loader activates itself at startup, before libc runs.
+   *
+   * Allocating thread TLS activates the loader too. It stays active until destroyed.
+   * @return Success if this loader is (now) active, `error::already_exists` if another one is.
+   */
+  [[nodiscard]] reloco::result<void> try_activate() const noexcept {
+    return with_state([](state_type &state) noexcept { return state.try_activate(); });
+  }
+
+  /**
+   * @brief Opens `name` (`dlopen`): a path, or a file name to search for. Loads it with its dependencies if needed,
+   *        relocates them, publishes them to the debugger and runs their initializers, dependencies first.
+   *
+   * Every successful open must be matched by one `try_close`. Opening an object already loaded counts another open,
+   * and with `mode.global` (or `DF_1_GLOBAL` on the object) moves its search list into the global scope.
+   * Initializers run with the loader lock held, which is recursive: an initializer may open and close objects.
+   *
+   * `ns` is the namespace to open it in (`dlmopen`): names, dependencies and the global scope are all per
+   * namespace, so each namespace gets its own copy of a library. `new_namespace` starts a fresh one (not with
+   * `mode.global`), which ends when its last object is unloaded; the backend limits how many exist at once
+   * (`os::namespace_limit`).
+   *
+   * `opener` is the object calling `dlopen`, if known (`try_find_object` on the caller's address): a name
+   * without a `/` is then searched as one of its dependencies would be (its `DT_RPATH` if it has no
+   * `DT_RUNPATH`, the library path, its `DT_RUNPATH`, the system path), as glibc's `dlopen` does. Without it
+   * only the library path and the system path are searched.
+   * @return The object's id. On failure the loader is unchanged and `last_error()` says why. With `mode.noload`,
+   *         an object not loaded yet is `error::not_found`, without a message.
+   */
+  [[nodiscard]] reloco::result<object_id> try_open(reloco::string_view name, open_mode mode,
+                                                   namespace_id ns = base_namespace,
+                                                   object_id opener = no_object) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    const state_lock held(state_);
+    init_plan plan(alloc_);
+    auto opened = with_state([name, mode, ns, opener, &plan](state_type &state) noexcept {
+      return state.try_open(name, mode, ns, opener, plan);
+    });
+    run_initializers(plan);
+    return opened;
+  }
+
+  /** @brief `try_open(name, {.global = true})`: how a program's own dependencies are loaded. */
+  [[nodiscard]] reloco::result<object_id> try_load(reloco::string_view name) const noexcept {
+    return try_open(name, open_mode{.global = true});
+  }
+
+  /// The object holding `address` (code or data of a loaded object), e.g. a `dlopen` caller's return address.
+  [[nodiscard]] reloco::result<object_id> try_find_object(unsigned long address) const noexcept {
+    return read_state([address](const state_type &state) noexcept { return state.try_find_object(address); });
+  }
+
+  /**
+   * @brief Loads the preload list (the `LD_PRELOAD` role; the caller reads the environment): names separated by
+   *        colons or spaces, each opened global and kept loaded, and placed at the front of the base namespace's
+   *        global scope, after earlier preloads and ahead of everything else, so their definitions interpose.
+   *
+   * A name that cannot be loaded is reported on the diagnostics output and skipped, as glibc does. In secure mode
+   * names with a `/` are skipped, and bare names are found only in the system path.
+   * @return How many names were loaded.
+   */
+  [[nodiscard]] reloco::result<std::size_t> try_preload(reloco::string_view names) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    const state_lock held(state_);
+    std::size_t loaded = 0;
+    std::size_t start = 0;
+    for (;;) {
+      const reloco::string_view name =
+          with_state([names, &start](state_type &state) noexcept { return state.next_preload(names, start); });
+      if (name.empty()) {
+        return loaded;
+      }
+      const std::size_t before =
+          read_state([](const state_type &state) noexcept { return state.space(base_namespace).scope.size(); });
+      const bool opened = try_open(name, open_mode{.global = true, .nodelete = true}).has_value();
+      with_state([name, before, opened](state_type &state) noexcept {
+        if (opened) {
+          state.move_to_front(before);
+        } else {
+          state.report_preload(name, state.error_.view());
+        }
+      });
+      loaded += opened ? 1U : 0U;
+    }
+  }
+
+  /**
+   * @brief Runs the finalizers of every initialized object, latest initialized first, the program's included: the
+   *        program's exit (the `rtld_fini` the `ld.so` hands to the entry point, as glibc's `_dl_fini`). Objects
+   *        stay loaded; each object's finalizers run at most once, so a second call does nothing.
+   */
+  void run_exit_finalizers() const noexcept {
+    const state_lock held(state_);
+    run_finalizers(false);
+  }
+
+  /**
+   * @brief Loads the program (the executable) and its dependencies into the base namespace, global and kept
+   *        loaded, and runs its `DT_PREINIT_ARRAY` before any initializer, its dependencies' included (only the
+   *        program's preinit array runs, as with glibc). Once per loader.
+   * @return The program's id (also `program()`); `error::invalid_argument` if there already is one, or `path` is
+   *         loaded already.
+   */
+  [[nodiscard]] reloco::result<object_id> try_load_program(reloco::string_view path,
+                                                           program_start start = {}) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    const state_lock held(state_);
+    init_plan plan(alloc_);
+    auto loaded = with_state(
+        [path, start, &plan](state_type &state) noexcept { return state.try_load_program(path, start, plan); });
+    run_initializers(plan);
+    return loaded;
+  }
+
+  /**
+   * @brief Like `try_load_program`, for a program the caller already opened through the backend (`file`; the
+   *        kernel's `AT_EXECFD`, which binfmt_misc passes for execute-only binaries). The loader owns `file` and
+   *        closes it, whether or not the load succeeds; `path` names the program, and its directory is the
+   *        program's `$ORIGIN`.
+   */
+  [[nodiscard]] reloco::result<object_id> try_load_program_file(typename traits::file_type file,
+                                                                reloco::string_view path,
+                                                                program_start start = {}) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    const state_lock held(state_);
+    init_plan plan(alloc_);
+    auto loaded = with_state([file, path, start, &plan](state_type &state) noexcept {
+      return state.try_load_program_file(file, path, start, plan);
+    });
+    run_initializers(plan);
+    return loaded;
+  }
+
+  /**
+   * @brief Like `try_load_program`, for a program the kernel mapped already (`image`, from
+   *        `os::can_query_preloaded_images`): it is adopted, not mapped, then linked, and its initializers run
+   *        (preinit array first). `path` names it (`AT_EXECFN`).
+   */
+  [[nodiscard]] reloco::result<object_id> try_adopt_program(const os::preloaded_image &image, reloco::string_view path,
+                                                            program_start start = {}) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    const state_lock held(state_);
+    init_plan plan(alloc_);
+    auto loaded = with_state([&image, path, start, &plan](state_type &state) noexcept {
+      return state.try_adopt_program(image, path, start, plan);
+    });
+    run_initializers(plan);
+    return loaded;
+  }
+
+  /**
+   * @brief Adopts the loader's own image (`image`, already relocated by itself) as a loaded object named `path`,
+   *        kept loaded and outside the global scope: objects that name it in `DT_NEEDED` find it by its soname.
+   */
+  [[nodiscard]] reloco::result<object_id> try_adopt_loader(const os::preloaded_image &image,
+                                                           reloco::string_view path) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    const state_lock held(state_);
+    init_plan plan(alloc_);
+    auto loaded = with_state(
+        [&image, path, &plan](state_type &state) noexcept { return state.try_adopt_loader(image, path, plan); });
+    run_initializers(plan);
+    return loaded;
+  }
+
+  /** @brief The program `try_load_program` loaded, `no_object` if none. */
+  [[nodiscard]] object_id program() const noexcept {
+    return read_state([](const state_type &state) noexcept { return state.program(); });
+  }
+
+  /** @brief The namespace object `id` belongs to. Checked tier: `id` must name a loaded object. */
+  [[nodiscard]] namespace_id namespace_of(object_id id) const noexcept {
+    return read_state([id](const state_type &state) noexcept { return state.namespace_of(id); });
+  }
+
+  /**
+   * @brief Drops one open of `id` (`dlclose`), then unloads every object nothing keeps loaded any more, running
+   *        their finalizers first (latest initialized first).
+   * @return `error::invalid_argument` (with a message) if `id` is not an open object.
+   */
+  [[nodiscard]] reloco::result<void> try_close(object_id id) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    const state_lock held(state_);
+    RELOCO_RETURN_IF_ERROR(with_state([id](state_type &state) noexcept { return state.try_close(id); }));
+    collect();
+    return {};
+  }
+
+  /**
+   * @brief Run-time address of the first definition of `symbol` in namespace `ns`'s global scope
+   *        (`dlsym(RTLD_DEFAULT)`). An empty `version` asks for the default version, another the definition in
+   *        exactly that version (`dlvsym`).
+   */
+  [[nodiscard]] reloco::result<unsigned long> try_lookup(reloco::string_view symbol, reloco::string_view version = {},
+                                                         namespace_id ns = base_namespace) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    return with_state(
+        [symbol, version, ns](state_type &state) noexcept { return state.try_lookup(symbol, version, ns); });
+  }
+
+  /** @brief Like `try_lookup`, in `handle`'s search list: the object, then its dependencies (`dlsym(handle)`). */
+  [[nodiscard]] reloco::result<unsigned long> try_lookup_in(object_id handle, reloco::string_view symbol,
+                                                            reloco::string_view version = {}) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    return with_state(
+        [handle, symbol, version](state_type &state) noexcept { return state.try_lookup_in(handle, symbol, version); });
+  }
+
+  /**
+   * @brief Like `try_lookup`, for the next definition after the object holding `caller` (`dlsym(RTLD_NEXT)`): in
+   *        the search list of the root that object was loaded with, after the object itself.
+   * @return `error::invalid_argument` if `caller` is in no loaded object.
+   */
+  [[nodiscard]] reloco::result<unsigned long> try_lookup_next(unsigned long caller, reloco::string_view symbol,
+                                                              reloco::string_view version = {}) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    return with_state([caller, symbol, version](state_type &state) noexcept {
+      return state.try_lookup_next(caller, symbol, version);
+    });
+  }
+
+  /**
+   * @brief Calls `fn(const phdr_info &)` for each loaded object (`dl_iterate_phdr`), namespace by namespace, each in
+   *        load order, until it returns non-zero, and returns that value (0 if it never does).
+   *
+   * It does not take the loader lock: an unwinder walking the objects for an exception thrown on a thread that an
+   * initializer waits for does not deadlock. Each object's information is copied through the `lookup_gate`, and
+   * `fn` runs outside it, so `fn` may open or close objects. An object opened meanwhile is reported if it comes
+   * later in load order; one unloaded meanwhile is not reported any more, and what an object already reported
+   * points to (its name, its program headers) stays mapped until every iteration under way has finished.
+   */
+  template <typename Fn> int for_each_phdr(const Fn &fn) const noexcept { return for_each_phdr_with(fn, false); }
+
+  /**
+   * @brief Allocates and initializes one thread's TLS: the static blocks, a TCB of `tcb_size` bytes for libc
+   *        (aligned to `tcb_align`) and the DTV. Returns the thread pointer to install.
+   *
+   * Variant II (x86): the TCB starts at the thread pointer, with the self pointer in its first word and the DTV
+   * pointer in the second, and `tcb_size` is at least two words. Variant I (Arm, AArch64, RISC-V): the TCB sits
+   * just below the thread pointer (below the DTV word on RISC-V). The first allocation freezes the static TLS
+   * area: objects loaded later get dynamically allocated blocks, and one that requires static TLS is refused.
+   *
+   * `copy_from`, if not 0, is an existing thread pointer whose libc TCB bytes are copied into the new TCB; the
+   * words the loader owns (the self and DTV pointers) are set for the new thread afterwards.
+   *
+   * Allocating activates the loader (`try_activate`), as `__tls_get_addr` must reach it.
+   * @return The thread pointer, or `error::already_exists` if another loader is active, `error::invalid_argument`
+   *         for a bad alignment, or the allocator's error.
+   */
+  [[nodiscard]] reloco::result<unsigned long> try_allocate_thread_tls(std::size_t tcb_size, std::size_t tcb_align,
+                                                                      unsigned long copy_from = 0) const noexcept {
+    return with_state([tcb_size, tcb_align, copy_from](state_type &state) noexcept {
+      return state.try_allocate_thread_tls(tcb_size, tcb_align, copy_from);
+    });
+  }
+
+  /** @brief Frees TLS from `try_allocate_thread_tls`; `thread_pointer` must no longer be in use. */
+  void free_thread_tls(unsigned long thread_pointer) const noexcept {
+    with_state([thread_pointer](state_type &state) noexcept { state.free_thread_tls(thread_pointer); });
+  }
+
+  /**
+   * @brief Frees the dynamically allocated TLS blocks (objects loaded after threads existed) of the thread
+   *        `thread_pointer`, which is exiting; its static blocks and TCB stay until `free_thread_tls`. A later TLS
+   *        access from that thread would allocate fresh blocks.
+   */
+  void release_dynamic_tls(unsigned long thread_pointer) const noexcept {
+    with_state([thread_pointer](state_type &state) noexcept { state.release_dynamic_tls(thread_pointer); });
+  }
+
+  /** @brief Number of loaded objects. */
+  [[nodiscard]] std::size_t object_count() const noexcept {
+    return read_state([](const state_type &state) noexcept { return state.object_count(); });
+  }
+
+  /** @brief Whether `id` names a loaded object. */
+  [[nodiscard]] bool is_loaded(object_id id) const noexcept {
+    return read_state([id](const state_type &state) noexcept { return state.is_loaded(id); });
+  }
+
+private:
+  /// What a libc entry point reports when `reentered`.
+  static constexpr reloco::string_view busy_message =
+      "the loader was called back from inside one of its own operations";
+
+  /// Whether the calling thread is inside a phase of an operation of this loader: code the phase runs (an IFUNC
+  /// resolver, a `dlinfo` visit) called back. The state is borrowed then, so any operation fails.
+  [[nodiscard]] bool reentered() const noexcept {
+    if (!state_.held_by_current_thread()) {
+      return false;
+    }
+    const state_lock held(state_);
+    return !held->try_borrow_mut().has_value();
+  }
+
+  /// Copies `message` into a libc error buffer, NUL-terminated, truncated.
+  static void copy_message(reloco::span<char> out, reloco::string_view message) noexcept {
+    if (out.empty()) {
+      return;
+    }
+    const std::size_t length = message.size() < out.size() - 1U ? message.size() : out.size() - 1U;
+    out.first(length).copy_from(reloco::span<const char>(message).first(length));
+    out[length] = '\0';
+  }
+
+  /// Runs `fn(state_type &)` with the lock held and the state borrowed exclusively; returns what `fn` returns.
+  template <typename Fn> auto with_state(const Fn &fn) const noexcept {
+    const state_lock held(state_);
+    auto borrowed = held->try_borrow_mut();
+    RELOCO_ASSERT(borrowed.has_value(),
+                  "loader: called back while an operation of its own changes its state (from an IFUNC resolver?)");
+    return fn(**borrowed);
+  }
+
+  /// Runs `fn(const state_type &)` with the lock held and the state borrowed shared; returns what `fn` returns.
+  template <typename Fn> auto read_state(const Fn &fn) const noexcept {
+    const state_lock held(state_);
+    auto shared = held->try_borrow();
+    RELOCO_ASSERT(shared.has_value(),
+                  "loader: called back while an operation of its own changes its state (from an IFUNC resolver?)");
+    return fn(**shared);
+  }
+
+  /// Runs what an open left in `plan`: the program's preinit array, then each object's initializers. Lock held.
+  void run_initializers(const init_plan &plan) const noexcept {
+    if (plan.preinit != no_object) {
+      const init_arguments arguments = read_state([](const state_type &state) noexcept { return state.arguments(); });
+      run_init_table(plan.preinit, code_table::preinit, arguments);
+    }
+    for (const object_id id : reloco::span<const object_id>(plan.order)) {
+      const auto arguments = with_state([id](state_type &state) noexcept { return state.begin_initializing(id); });
+      if (arguments.has_value()) {
+        run_init_table(id, code_table::init, *arguments);
+      }
+    }
+  }
+
+  /// Calls each entry of object `id`'s initializer table `table`, reading each one afresh: the code that ran
+  /// before it may have opened or closed objects, `id` itself among them.
+  void run_init_table(object_id id, code_table table, const init_arguments &arguments) const noexcept {
+    using init_function = void (*)(int, char **, char **);
+    for (unsigned long step = 0;; ++step) {
+      const auto address =
+          read_state([id, table, step](const state_type &state) noexcept { return state.code_entry(id, table, step); });
+      if (!address.has_value()) {
+        return;
+      }
+      if (*address != 0U) {
+        RELOCO_UNSAFE(
+            "The address comes from the relocated image's initializers: running it is what loading the object means.") {
+          const init_function init = std::bit_cast<init_function>(*address);
+          init(arguments.argc, arguments.argv, arguments.envp);
+        }
+      }
+    }
+  }
+
+  /// Runs the finalizers of every initialized object (only those `closing` if `only_closing`), latest initialized
+  /// first; each object's `DT_FINI_ARRAY` in reverse, then its `DT_FINI`. Lock held.
+  void run_finalizers(bool only_closing) const noexcept {
+    using fini_function = void (*)();
+    for (;;) {
+      const auto next =
+          with_state([only_closing](state_type &state) noexcept { return state.take_next_finalized(only_closing); });
+      if (!next.has_value()) {
+        return;
+      }
+      const object_id id = *next;
+      for (unsigned long step = 0;; ++step) {
+        const auto address = read_state(
+            [id, step](const state_type &state) noexcept { return state.code_entry(id, code_table::fini, step); });
+        if (!address.has_value()) {
+          break;
+        }
+        if (*address != 0U) {
+          RELOCO_UNSAFE("the address comes from the relocated image's finalizers: running it is what unloading the "
+                        "object means") {
+            const fini_function fini = std::bit_cast<fini_function>(*address);
+            fini();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Unloads every object nothing keeps loaded: not open, not `nodelete`, and not reachable from such an object
+   * through `needed` or `reldeps`. Their finalizers run first, latest initialized first; a finalizer that closes
+   * objects itself only schedules another sweep. Lock held.
+   */
+  void collect() const noexcept {
+    if (!with_state([](state_type &state) noexcept { return state.begin_collect(); })) {
+      return;
+    }
+    for (bool again = true; again;) {
+      if (!with_state([](state_type &state) noexcept { return state.mark_closing(); })) {
+        break;
+      }
+      run_finalizers(true);
+      again = with_state([](state_type &state) noexcept { return state.finish_sweep(); });
+    }
+    with_state([](state_type &state) noexcept { state.end_collect(); });
+  }
+
+  /// `for_each_phdr`; with `thread_blocks`, each object's `tls_data` is the calling thread's block, which only a
+  /// thread whose TLS this loader set up has.
+  template <typename Fn> int for_each_phdr_with(const Fn &fn, bool thread_blocks) const noexcept {
+    // The lock holder (an initializer, say) excludes writers already: it borrows the state instead of waiting at
+    // the gate for itself.
+    const bool holder = state_.held_by_current_thread();
+    const bool in_phase = holder && reentered(); // a phase on this thread called this: it reads without the gate
+    RELOCO_UNSAFE("readers without the lock reach the state through its lookup gate: iterating_ is atomic, and "
+                  "next_phdr reads only what the lock holder changes inside the gate's write windows; what it copies "
+                  "stays mapped until iterating_ drops (retire_object)") {
+      const state_type &unlocked = *state_.unlocked_value().as_ptr();
+      // Announced before the first copy: unloading sees it and keeps what was reported (retire_object).
+      unlocked.iterating_.fetch_add(1U, std::memory_order_seq_cst);
+      typename state_type::phdr_cursor cursor{};
+      int result = 0;
+      for (;;) {
+        phdr_info info{};
+        bool found = false;
+        if (holder && !in_phase) {
+          found = read_state([&cursor, &info, thread_blocks](const state_type &state) noexcept {
+            return state.next_phdr(cursor, info, thread_blocks);
+          });
+        } else if (in_phase) {
+          found = unlocked.next_phdr(cursor, info, thread_blocks);
+        } else {
+          const lookup_read_guard<Tag> reading(unlocked.gate_);
+          found = unlocked.next_phdr(cursor, info, thread_blocks);
+        }
+        if (!found) {
+          break;
+        }
+        result = fn(info); // outside the gate and the borrow: it may open or close objects
+        if (result != 0) {
+          break;
+        }
+      }
+      unlocked.iterating_.fetch_sub(1U, std::memory_order_release); // pairs with reclaim_retired's acquire
+      return result;
+    }
+  }
+
+  // The active-loader hooks (tls.hpp). `self` is the `loader` the registration names: it is active, so alive.
+  [[nodiscard]] static const loader &self_of(void *self) noexcept {
+    RELOCO_UNSAFE("self is the loader the registration names: it is the active loader, so alive (the active-loader "
+                  "hooks' contract)") {
+      return *static_cast<const loader *>(self);
+    }
+  }
+
+  static void *hook_tls_slow(void *self, unsigned long tp, unsigned long module, unsigned long offset) noexcept {
+    const loader &ld = self_of(self);
+    if (ld.reentered()) {
+      RELOCO_UNSAFE("code a phase runs (an IFUNC resolver) touched TLS: the phase is suspended in that call on this "
+                    "thread, which holds the lock, and tls_slow changes only this thread's DTV and its own blocks") {
+        return ld.state_.unlocked_value().as_ptr()->tls_slow(tp, module, offset);
+      }
+    }
+    return ld.with_state(
+        [tp, module, offset](state_type &state) noexcept { return state.tls_slow(tp, module, offset); });
+  }
+  static unsigned long hook_allocate_tls(void *self, unsigned long copy_from, std::size_t tcb_size,
+                                         std::size_t tcb_align) noexcept {
+    auto tp = self_of(self).try_allocate_thread_tls(tcb_size, tcb_align, copy_from);
+    return tp.has_value() ? *tp : 0UL;
+  }
+  static void hook_free_tls(void *self, unsigned long tp) noexcept { self_of(self).free_thread_tls(tp); }
+  static void hook_thread_exit(void *self, unsigned long tp) noexcept { self_of(self).release_dynamic_tls(tp); }
+  static void hook_fork_prepare(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
+    self_of(self).state_.raw_lock().fork_prepare();
+  }
+  static void hook_fork_parent(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
+    self_of(self).state_.raw_lock().fork_parent();
+  }
+  static void hook_fork_child(void *self) noexcept RELOCO_NO_THREAD_SAFETY_ANALYSIS {
+    const loader &ld = self_of(self);
+    ld.state_.raw_lock().fork_child();
+    ld.with_state([](state_type &state) noexcept { state.forked(); });
+  }
+
+  // Each libc entry point holds the (recursive) lock across the operation and the copy of its message.
+  static unsigned long hook_open(void *self, long lmid, reloco::string_view name, unsigned mode, unsigned long caller,
+                                 reloco::span<char> error) noexcept {
+    const loader &ld = self_of(self);
+    if (ld.reentered()) {
+      copy_message(error, busy_message);
+      return 0;
+    }
+    const state_lock held(ld.state_);
+    if (name.empty()) {
+      return ld.with_state([error](state_type &state) noexcept { return state.open_program(error); });
+    }
+    const auto target = ld.read_state(
+        [lmid, caller](const state_type &state) noexcept { return state.libc_open_target(lmid, caller); });
+    auto id = ld.try_open(name,
+                          open_mode{.global = (mode & MICROLINKER_OPEN_GLOBAL) != 0U,
+                                    .nodelete = (mode & MICROLINKER_OPEN_NODELETE) != 0U,
+                                    .noload = (mode & MICROLINKER_OPEN_NOLOAD) != 0U,
+                                    .deepbind = (mode & MICROLINKER_OPEN_DEEPBIND) != 0U,
+                                    .lazy = (mode & MICROLINKER_OPEN_LAZY) != 0U},
+                          target.ns, target.opener);
+    return ld.read_state([&id, error](const state_type &state) noexcept {
+      if (!id.has_value()) {
+        state.copy_error(error);
+        return 0UL;
+      }
+      return state.handle_of(*id);
+    });
+  }
+  static int hook_close(void *self, unsigned long handle, reloco::span<char> error) noexcept {
+    const loader &ld = self_of(self);
+    if (ld.reentered()) {
+      copy_message(error, busy_message);
+      return -1;
+    }
+    const state_lock held(ld.state_);
+    auto id = ld.read_state([handle](const state_type &state) noexcept { return state.find_handle(handle); });
+    auto closed = id.has_value() ? ld.try_close(*id) : reloco::result<void>(reloco::unexpected(id.error()));
+    if (!closed.has_value()) {
+      ld.read_state([error](const state_type &state) noexcept { state.copy_error(error, "invalid handle"); });
+      return -1;
+    }
+    return 0;
+  }
+  static unsigned long hook_symbol(void *self, unsigned long handle, reloco::string_view name,
+                                   reloco::string_view version, unsigned long caller,
+                                   reloco::span<char> error) noexcept {
+    const loader &ld = self_of(self);
+    if (ld.reentered()) {
+      copy_message(error, busy_message);
+      return 0;
+    }
+    return ld.with_state([handle, name, version, caller, error](state_type &state) noexcept {
+      return state.libc_symbol(handle, name, version, caller, error);
+    });
+  }
+  static bool hook_address(void *self, unsigned long address, address_info &info) noexcept {
+    if (self_of(self).reentered()) {
+      return false;
+    }
+    const state_ref state = self_of(self).state();
+    auto found = state->try_find_address(address);
+    if (!found.has_value()) {
+      return false;
+    }
+    RELOCO_UNSAFE("dladdr's contract: what it reports of an object (its path, a symbol name) is valid until the object "
+                  "is unloaded, not just while the lock is held") {
+      info = *found;
+    }
+    return true;
+  }
+
+  static unsigned long hook_plt_fixup(void *self, unsigned long cookie, unsigned long index) noexcept {
+    const loader &ld = self_of(self);
+    reloco::result<unsigned long> bound = reloco::unexpected(reloco::error::try_again);
+    // The lock holder (an initializer, say) excludes writers already and borrows the state, unless a phase it is in
+    // called this (an IFUNC resolver): that reads as a reader does, without the gate, and records no `reldeps`.
+    const bool holder = ld.state_.held_by_current_thread();
+    const bool in_phase = holder && ld.reentered();
+    if (!holder || in_phase) {
+      RELOCO_UNSAFE("a lazy binder without the lock reaches the state through its lookup gate alone, and one inside a "
+                    "phase on the lock holder's thread, whose phase is suspended in this call: in lazy_reader mode it "
+                    "reads only what the lock holder changes inside the gate's write windows, and changes nothing but "
+                    "the PLT slot of the object whose code calls it") {
+        state_type &unlocked = *ld.state_.unlocked_value().as_ptr();
+        if (in_phase) {
+          bound = unlocked.try_bind_lazy(cookie, index, resolve_mode::lazy_reader);
+        } else {
+          const lookup_read_guard<Tag> reading(unlocked.gate_);
+          bound = unlocked.try_bind_lazy(cookie, index, resolve_mode::lazy_reader);
+        }
+      }
+    }
+    if (!in_phase && !bound.has_value() && bound.error() == reloco::error::try_again) {
+      // The binding needs bookkeeping only the lock holder may do (a new `reldeps` entry): bind again under it.
+      bound = ld.with_state([cookie, index](state_type &state) noexcept {
+        return state.try_bind_lazy(cookie, index, resolve_mode::lazy_locked);
+      });
+    }
+    if (!bound.has_value()) {
+      RELOCO_UNSAFE("the binding failed, so the process ends here: lazy_binding_failed only reads the object the PLT "
+                    "stub names, which stays loaded while its code runs") {
+        ld.state_.unlocked_value().as_ptr()->lazy_binding_failed(cookie, index);
+      }
+    }
+    return *bound;
+  }
+
+  static long hook_address_namespace(void *self, unsigned long address) noexcept {
+    if (self_of(self).reentered()) {
+      return -1L;
+    }
+    return self_of(self).read_state([address](const state_type &state) noexcept {
+      auto id = state.find_containing(address);
+      return id.has_value() ? static_cast<long>(state.at(*id).ns) : -1L;
+    });
+  }
+  static long hook_handle_namespace(void *self, unsigned long handle) noexcept {
+    if (self_of(self).reentered()) {
+      return -1L;
+    }
+    return self_of(self).read_state([handle](const state_type &state) noexcept {
+      auto id = state.find_handle(handle);
+      return id.has_value() ? static_cast<long>(state.at(*id).ns) : -1L;
+    });
+  }
+  static int hook_handle_phdr(void *self, unsigned long handle, int (*visit)(const phdr_info &, void *) noexcept,
+                              void *data) noexcept {
+    if (self_of(self).reentered()) {
+      return -1;
+    }
+    const state_ref state = self_of(self).state();
+    auto id = state->find_handle(handle);
+    if (!id.has_value()) {
+      return -1;
+    }
+    return visit(state->info_of(state->at(*id), true), data);
+  }
+  static long hook_origin(void *self, unsigned long handle, reloco::span<char> out) noexcept {
+    if (self_of(self).reentered()) {
+      return -1L;
+    }
+    return self_of(self).read_state(
+        [handle, out](const state_type &state) noexcept { return state.libc_origin(handle, out); });
+  }
+  static int hook_search_path(void *self, unsigned long handle,
+                              int (*visit)(reloco::string_view directory, unsigned source, void *data) noexcept,
+                              void *data) noexcept {
+    if (self_of(self).reentered()) {
+      return -1;
+    }
+    const state_ref state = self_of(self).state();
+    auto id = state->find_handle(handle);
+    if (!id.has_value()) {
+      return -1;
+    }
+    return state->for_each_search_directory(
+        *id, [visit, data](reloco::string_view directory, search_source source) noexcept {
+          return visit(directory, static_cast<unsigned>(source), data);
+        });
+  }
+  static int hook_iterate_phdr(void *self, int (*visit)(const phdr_info &, void *) noexcept, void *data) noexcept {
+    return self_of(self).for_each_phdr_with([visit, data](const phdr_info &info) noexcept { return visit(info, data); },
+                                            true);
+  }
+  static void hook_set_thread_error(void *self, reloco::string_view message) noexcept {
+    if (self_of(self).reentered()) {
+      return; // lost, as when there is no memory for it
+    }
+    self_of(self).with_state([message](state_type &state) noexcept { state.set_thread_error(message); });
+  }
+  static const char *hook_take_thread_error(void *self) noexcept {
+    if (self_of(self).reentered()) {
+      return nullptr;
+    }
+    return self_of(self).with_state([](state_type &state) noexcept { return state.take_thread_error(); });
+  }
+
+  static constexpr loader_hooks hooks_{
+      .tls_slow = &hook_tls_slow,
+      .allocate_tls = &hook_allocate_tls,
+      .free_tls = &hook_free_tls,
+      .thread_exit = &hook_thread_exit,
+      .fork_prepare = &hook_fork_prepare,
+      .fork_parent = &hook_fork_parent,
+      .fork_child = &hook_fork_child,
+      .open = &hook_open,
+      .close = &hook_close,
+      .symbol = &hook_symbol,
+      .address = &hook_address,
+      .iterate_phdr = &hook_iterate_phdr,
+      .address_namespace = &hook_address_namespace,
+      .plt_fixup = &hook_plt_fixup,
+      .handle_namespace = &hook_handle_namespace,
+      .handle_phdr = &hook_handle_phdr,
+      .origin = &hook_origin,
+      .set_thread_error = &hook_set_thread_error,
+      .take_thread_error = &hook_take_thread_error,
+      .search_path = &hook_search_path,
+  };
+
+  reloco::allocator_ref alloc_; ///< What `init_plan`s allocate from: the state's allocator.
+  state_mutex state_;
 };
 
 } // namespace microlinker::rtld

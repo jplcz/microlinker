@@ -59,7 +59,7 @@ protected:
 TEST_F(Preinit, TheProgramsPreinitArrayRunsBeforeEveryInitializer) {
   EXPECT_EQ(ld_->program(), rtld::no_object);
   auto program = ld_->try_load_program(MICROLINKER_FIXTURE_PREINIT_EXE);
-  ASSERT_TRUE(program.has_value()) << str(ld_->last_error());
+  ASSERT_TRUE(program.has_value()) << str(ld_->state()->last_error());
   EXPECT_EQ(ld_->program(), *program);
   EXPECT_EQ(log(), "pli"); // preinit, then the dependency's initializer, then the program's
 }
@@ -77,9 +77,9 @@ TEST_F(Preinit, TheProgramCanComeFromAnOpenFile) {
   ASSERT_TRUE(file.has_value());
   const int fd = file->fd;
   auto program = ld_->try_load_program_file(*file, MICROLINKER_FIXTURE_PREINIT_EXE); // $ORIGIN comes from it
-  ASSERT_TRUE(program.has_value()) << str(ld_->last_error());
+  ASSERT_TRUE(program.has_value()) << str(ld_->state()->last_error());
   EXPECT_EQ(ld_->program(), *program);
-  EXPECT_EQ(str(ld_->object(*program).path_view()), MICROLINKER_FIXTURE_PREINIT_EXE);
+  EXPECT_EQ(str(ld_->state()->object(*program).path_view()), MICROLINKER_FIXTURE_PREINIT_EXE);
   EXPECT_EQ(log(), "pli");
   EXPECT_EQ(::fcntl(fd, F_GETFD), -1); // closed
 }
@@ -113,11 +113,11 @@ TEST_F(Preinit, LibcOpensTheProgramItself) {
   EXPECT_STREQ(error.data(), "no program: the loader did not start this process");
 
   auto program = ld_->try_load_program(MICROLINKER_FIXTURE_PREINIT_EXE);
-  ASSERT_TRUE(program.has_value()) << str(ld_->last_error());
+  ASSERT_TRUE(program.has_value()) << str(ld_->state()->last_error());
   void *const self = ops->open(MICROLINKER_NAMESPACE_BASE, nullptr, 0, error.data(), error.size());
   ASSERT_NE(self, nullptr) << error.data();
   EXPECT_STREQ(error.data(), "");
-  EXPECT_EQ(self, static_cast<const void *>(&ld_->object(*program).debug));
+  EXPECT_EQ(self, static_cast<const void *>(&ld_->state()->object(*program).debug));
   EXPECT_EQ(ops->open(MICROLINKER_NAMESPACE_BASE, "", 0, error.data(), error.size()), self); // "" too
 
   // A library opened RTLD_GLOBAL later is not among the program's dependencies, yet its handle finds it.

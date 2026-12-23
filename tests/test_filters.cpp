@@ -43,7 +43,7 @@ protected:
 
   rtld::object_id open(reloco::string_view path) {
     auto id = ld_->try_open(path, {});
-    EXPECT_TRUE(id.has_value()) << str(ld_->last_error());
+    EXPECT_TRUE(id.has_value()) << str(ld_->state()->last_error());
     return id.has_value() ? *id : rtld::no_object;
   }
 
@@ -77,15 +77,15 @@ TEST_F(Filters, AnAuxiliaryFilterFallsBackToItsOwnDefinitions) {
 TEST_F(Filters, AMissingAuxiliaryFilteeIsLeftOut) {
   const rtld::object_id filter = open(MICROLINKER_FIXTURE_FILTER_AUX_MISSING);
   EXPECT_EQ(ld_->object_count(), 1U);
-  EXPECT_TRUE(ld_->last_error().empty());
+  EXPECT_TRUE(ld_->state()->last_error().empty());
   EXPECT_EQ(call(filter, "filter_answer"), 1);
 }
 
 TEST_F(Filters, AMissingStandardFilteeFailsTheLoad) {
   auto filter = ld_->try_open(MICROLINKER_FIXTURE_FILTER_STD_MISSING, {});
   ASSERT_FALSE(filter.has_value());
-  EXPECT_NE(str(ld_->last_error()).find("cannot load filtee libmicrolinker_nowhere.so"), std::string::npos)
-      << str(ld_->last_error());
+  EXPECT_NE(str(ld_->state()->last_error()).find("cannot load filtee libmicrolinker_nowhere.so"), std::string::npos)
+      << str(ld_->state()->last_error());
   EXPECT_EQ(ld_->object_count(), 0U);
 }
 

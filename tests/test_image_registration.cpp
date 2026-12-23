@@ -123,14 +123,15 @@ protected:
 
 TEST_F(ImageRegistration, EveryMappedImageIsRegisteredAsItIsMapped) {
   auto top = ld_->try_open(MICROLINKER_FIXTURE_TOP, {});
-  ASSERT_TRUE(top.has_value()) << str(ld_->last_error());
+  ASSERT_TRUE(top.has_value()) << str(ld_->state()->last_error());
   EXPECT_EQ(names(), (std::vector<std::string>{"libmicrolinker_dep_a.so", "libmicrolinker_dep_b.so",
                                                "libmicrolinker_top.so"}));
   for (const auto &[id, image] : registry().live) {
     if (file_name(image.path) != "libmicrolinker_top.so") {
       continue;
     }
-    const rtld::loaded_object &object = ld_->object(*top);
+    const auto state = ld_->state();
+    const rtld::loaded_object &object = state->object(*top);
     EXPECT_EQ(image.path, MICROLINKER_FIXTURE_TOP);
     EXPECT_EQ(image.soname, "libmicrolinker_top.so");
     EXPECT_EQ(image.mapping.base, object.image.reservation.base);
@@ -143,7 +144,7 @@ TEST_F(ImageRegistration, EveryMappedImageIsRegisteredAsItIsMapped) {
 
 TEST_F(ImageRegistration, ReopeningRegistersNothingAndUnloadingUnregistersEverything) {
   auto top = ld_->try_open(MICROLINKER_FIXTURE_TOP, {});
-  ASSERT_TRUE(top.has_value()) << str(ld_->last_error());
+  ASSERT_TRUE(top.has_value()) << str(ld_->state()->last_error());
   ASSERT_TRUE(ld_->try_open(MICROLINKER_FIXTURE_TOP, {}).has_value());
   EXPECT_EQ(registry().live.size(), 3U);
   ASSERT_TRUE(ld_->try_close(*top).has_value());
@@ -156,8 +157,8 @@ TEST_F(ImageRegistration, ReopeningRegistersNothingAndUnloadingUnregistersEveryt
 TEST_F(ImageRegistration, ARefusalFailsTheLoadAndLeavesNothingRegistered) {
   registry().refuse = "libmicrolinker_dep_a.so"; // the last of the three to be mapped
   EXPECT_FALSE(ld_->try_open(MICROLINKER_FIXTURE_TOP, {}).has_value());
-  EXPECT_NE(str(ld_->last_error()).find("the kernel refused to register the image"), std::string::npos)
-      << str(ld_->last_error());
+  EXPECT_NE(str(ld_->state()->last_error()).find("the kernel refused to register the image"), std::string::npos)
+      << str(ld_->state()->last_error());
   EXPECT_TRUE(registry().live.empty()); // the two registered before the refusal were unregistered in the rollback
   EXPECT_EQ(registry().unregistered.size(), 2U);
 }

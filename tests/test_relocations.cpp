@@ -45,7 +45,7 @@ protected:
 
   void load(reloco::string_view path) {
     auto id = loader_->try_load(path);
-    ASSERT_TRUE(id.has_value()) << str(loader_->last_error());
+    ASSERT_TRUE(id.has_value()) << str(loader_->state()->last_error());
   }
 
   template <typename Fn> Fn function(reloco::string_view name) {

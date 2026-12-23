@@ -74,9 +74,10 @@ TEST_F(Preload, PreloadsInterposeWhatWasLoadedBefore) {
   ASSERT_TRUE(loaded.has_value());
   EXPECT_EQ(*loaded, 1U);
   EXPECT_EQ(which(), 1); // scope_a is first now
-  const auto scope = ld_->scope();
+  const auto state = ld_->state();
+  const auto scope = state->scope();
   ASSERT_FALSE(scope.empty());
-  EXPECT_EQ(str(rtld::file_name_of(ld_->object(scope[0]).path_view())), "libmicrolinker_scope_a.so");
+  EXPECT_EQ(str(rtld::file_name_of(ld_->state()->object(scope[0]).path_view())), "libmicrolinker_scope_a.so");
 }
 
 TEST_F(Preload, NamesThatCannotBeLoadedAreSkipped) {

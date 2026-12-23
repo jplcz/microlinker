@@ -52,13 +52,13 @@ protected:
 
   rtld::object_id open(reloco::string_view path, rtld::open_mode mode = {}) {
     auto id = ld_->try_open(path, mode);
-    EXPECT_TRUE(id.has_value()) << str(ld_->last_error());
+    EXPECT_TRUE(id.has_value()) << str(ld_->state()->last_error());
     return id.has_value() ? *id : rtld::no_object;
   }
 
   void close(rtld::object_id id) {
     auto closed = ld_->try_close(id);
-    EXPECT_TRUE(closed.has_value()) << str(ld_->last_error());
+    EXPECT_TRUE(closed.has_value()) << str(ld_->state()->last_error());
   }
 
   static unsigned long address(reloco::result<unsigned long> found) {
@@ -71,7 +71,7 @@ protected:
     return address.has_value() ? std::bit_cast<Fn>(*address) : nullptr;
   }
 
-  std::string file_of(rtld::object_id id) { return str(rtld::file_name_of(ld_->object(id).path_view())); }
+  std::string file_of(rtld::object_id id) { return str(rtld::file_name_of(ld_->state()->object(id).path_view())); }
 
   backend::context_type context_{};
   std::unique_ptr<rtld::loader_heap<tag>> heap_;
@@ -81,14 +81,14 @@ protected:
 TEST_F(Lifetime, LocalGroupsStayOutOfTheGlobalScope) {
   const rtld::object_id a = open(MICROLINKER_FIXTURE_SCOPE_A);
   const rtld::object_id b = open(MICROLINKER_FIXTURE_SCOPE_B);
-  EXPECT_TRUE(ld_->scope().empty());
+  EXPECT_TRUE(ld_->state()->scope().empty());
   EXPECT_EQ(ld_->try_lookup("scope_which").error(), reloco::error::not_found);
   EXPECT_EQ(as<int_function>(ld_->try_lookup_in(a, "scope_which"))(), 1);
   EXPECT_EQ(as<int_function>(ld_->try_lookup_in(b, "scope_which"))(), 2);
   // Neither group is visible to an object loaded on its own.
   auto user = ld_->try_open(MICROLINKER_FIXTURE_SCOPE_USER, {});
   ASSERT_FALSE(user.has_value());
-  EXPECT_NE(str(ld_->last_error()).find("undefined symbol scope_which"), std::string::npos);
+  EXPECT_NE(str(ld_->state()->last_error()).find("undefined symbol scope_which"), std::string::npos);
   EXPECT_EQ(ld_->object_count(), 2U);
 }
 
@@ -100,7 +100,7 @@ TEST_F(Lifetime, OpeningAgainAsGlobalPromotesTheGroupAndCountsTheOpen) {
   EXPECT_TRUE(ld_->is_loaded(a)); // one open left
   close(a);
   EXPECT_FALSE(ld_->is_loaded(a));
-  EXPECT_TRUE(ld_->scope().empty());
+  EXPECT_TRUE(ld_->state()->scope().empty());
 }
 
 TEST_F(Lifetime, ClosingRunsFinalizersUnpublishesAndReusesTheSlot) {
@@ -163,7 +163,7 @@ TEST_F(Lifetime, NoloadOnlyReopens) {
   auto missing = ld_->try_open(MICROLINKER_FIXTURE_SCOPE_A, {.noload = true});
   ASSERT_FALSE(missing.has_value());
   EXPECT_EQ(missing.error(), reloco::error::not_found);
-  EXPECT_TRUE(ld_->last_error().empty());
+  EXPECT_TRUE(ld_->state()->last_error().empty());
   EXPECT_EQ(ld_->object_count(), 0U);
   const rtld::object_id a = open(MICROLINKER_FIXTURE_SCOPE_A);
   EXPECT_EQ(open("libmicrolinker_scope_a.so", {.noload = true}), a); // by soname
@@ -176,7 +176,7 @@ TEST_F(Lifetime, NoopenObjectsCannotBeOpened) {
   auto opened = ld_->try_open(MICROLINKER_FIXTURE_NOOPEN, {});
   ASSERT_FALSE(opened.has_value());
   EXPECT_EQ(opened.error(), reloco::error::permission_denied);
-  EXPECT_NE(str(ld_->last_error()).find("DF_1_NOOPEN"), std::string::npos);
+  EXPECT_NE(str(ld_->state()->last_error()).find("DF_1_NOOPEN"), std::string::npos);
   EXPECT_EQ(ld_->object_count(), 0U);
 }
 
@@ -210,7 +210,8 @@ TEST_F(Lifetime, FindAddressNamesTheObjectAndTheSymbol) {
   const rtld::object_id a = open(MICROLINKER_FIXTURE_SCOPE_A);
   const unsigned long function = address(ld_->try_lookup_in(a, "scope_a_only"));
   for (const unsigned long address : {function, function + 1U}) {
-    auto info = ld_->try_find_address(address);
+    const auto state = ld_->state();
+    auto info = state->try_find_address(address);
     ASSERT_TRUE(info.has_value());
     EXPECT_EQ(info->object, a);
     EXPECT_EQ(str(rtld::file_name_of(info->path)), "libmicrolinker_scope_a.so");
@@ -219,7 +220,7 @@ TEST_F(Lifetime, FindAddressNamesTheObjectAndTheSymbol) {
     EXPECT_EQ(info->symbol_address, function);
   }
   int outside = 0;
-  EXPECT_EQ(ld_->try_find_address(std::bit_cast<unsigned long>(&outside)).error(), reloco::error::not_found);
+  EXPECT_EQ(ld_->state()->try_find_address(std::bit_cast<unsigned long>(&outside)).error(), reloco::error::not_found);
   close(a);
 }
 

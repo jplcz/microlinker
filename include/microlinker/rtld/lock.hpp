@@ -37,6 +37,7 @@
 #include <atomic>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 namespace microlinker::rtld {
 
@@ -57,7 +58,10 @@ struct saved_signals<Tag> {
 
 } // namespace detail
 
-/** @brief The recursive, signal-masking, fork-aware loader lock. */
+/**
+ * @brief The recursive, signal-masking, fork-aware loader lock. Shared (`const`) like Rust's lock types: every
+ *        operation goes through `&self`, the owner-only bookkeeping through owner-only cells.
+ */
 template <typename Tag>
   requires os::os_backend<Tag>
 class RELOCO_POINTER RELOCO_CAPABILITY("mutex") loader_lock {
@@ -72,7 +76,7 @@ public:
   loader_lock &operator=(loader_lock &&) = delete;
   ~loader_lock() = default;
 
-  void lock() noexcept RELOCO_ACQUIRE() {
+  void lock() const noexcept RELOCO_ACQUIRE() {
     const unsigned long self = current_thread();
     if (owner_.load(std::memory_order_relaxed) == self) {
       ++depth_; // only the owner reads or writes depth_
@@ -92,7 +96,7 @@ public:
     enter(self, saved);
   }
 
-  [[nodiscard]] bool try_lock() noexcept RELOCO_TRY_ACQUIRE(true) {
+  [[nodiscard]] bool try_lock() const noexcept RELOCO_TRY_ACQUIRE(true) {
     const unsigned long self = current_thread();
     if (owner_.load(std::memory_order_relaxed) == self) {
       ++depth_;
@@ -108,7 +112,7 @@ public:
     return true;
   }
 
-  void unlock() noexcept RELOCO_RELEASE() {
+  void unlock() const noexcept RELOCO_RELEASE() {
     RELOCO_ASSERT(held_by_current_thread(), "loader_lock: unlock() by a thread that does not hold the lock");
     --depth_;
     if (depth_ != 0U) {
@@ -128,16 +132,16 @@ public:
   }
 
   /** @brief Before `fork`: hold the lock so the child sees a consistent loader state. */
-  void fork_prepare() noexcept RELOCO_ACQUIRE() { lock(); }
+  void fork_prepare() const noexcept RELOCO_ACQUIRE() { lock(); }
 
   /** @brief In the parent after `fork` (successful or not). */
-  void fork_parent() noexcept RELOCO_RELEASE() { unlock(); }
+  void fork_parent() const noexcept RELOCO_RELEASE() { unlock(); }
 
   /**
    * @brief In the child after `fork`: the lock was held by the forking thread, now the child's only thread, under
    *        a different identity. Reinitializes it unlocked and restores the signal mask saved by `fork_prepare`.
    */
-  void fork_child() noexcept RELOCO_RELEASE() {
+  void fork_child() const noexcept RELOCO_RELEASE() {
     const saved_type saved = saved_;
     depth_ = 0;
     owner_.store(0, std::memory_order_relaxed);
@@ -156,7 +160,7 @@ private:
     return traits::current_thread(reloco::value_ref<const context_type>(*ctx_));
   }
 
-  [[nodiscard]] saved_type block_signals() noexcept {
+  [[nodiscard]] saved_type block_signals() const noexcept {
     if constexpr (os::can_mask_signals<Tag>) {
       return traits::block_signals(ctx_);
     } else {
@@ -164,7 +168,7 @@ private:
     }
   }
 
-  void restore_signals(saved_type saved) noexcept {
+  void restore_signals(saved_type saved) const noexcept {
     if constexpr (os::can_mask_signals<Tag>) {
       traits::restore_signals(ctx_, saved);
     } else {
@@ -172,34 +176,95 @@ private:
     }
   }
 
-  void enter(unsigned long self, saved_type saved) noexcept {
+  void enter(unsigned long self, saved_type saved) const noexcept {
     owner_.store(self, std::memory_order_relaxed);
     depth_ = 1;
     saved_ = saved;
   }
 
   reloco::value_ref<context_type> ctx_;
-  os::wait_word state_{unlocked};
-  std::atomic<unsigned long> owner_{0};
-  std::uint32_t depth_ = 0;  ///< Recursion depth; owner only.
-  saved_type saved_{};       ///< Signal mask from before the outermost acquisition; owner only.
+  mutable os::wait_word state_{unlocked};
+  mutable std::atomic<unsigned long> owner_{0};
+  /// Recursion depth.
+  RELOCO_UNSAFE("owner-only: read and written only by the thread that holds the lock (owner_), as a lock's bookkeeping is")
+  mutable std::uint32_t depth_ = 0;
+  /// Signal mask from before the outermost acquisition.
+  RELOCO_UNSAFE("owner-only: written by the acquiring thread before it publishes itself in owner_, read by the owner")
+  mutable saved_type saved_{};
 };
 
 /** @brief Holds a `loader_lock` for a scope. */
 template <typename Tag> class RELOCO_POINTER RELOCO_SCOPED_CAPABILITY loader_lock_guard {
 public:
-  explicit loader_lock_guard(loader_lock<Tag> &lock RELOCO_LIFETIMEBOUND) noexcept RELOCO_ACQUIRE(lock)
+  explicit loader_lock_guard(const loader_lock<Tag> &lock RELOCO_LIFETIMEBOUND) noexcept RELOCO_ACQUIRE(lock)
       : lock_(lock) {
-    lock_->lock();
+    lock_.lock();
   }
   loader_lock_guard(const loader_lock_guard &) = delete;
   loader_lock_guard(loader_lock_guard &&) = delete;
   loader_lock_guard &operator=(const loader_lock_guard &) = delete;
   loader_lock_guard &operator=(loader_lock_guard &&) = delete;
-  ~loader_lock_guard() RELOCO_RELEASE() { lock_->unlock(); }
+  ~loader_lock_guard() RELOCO_RELEASE() { lock_.unlock(); }
 
 private:
-  reloco::value_ref<loader_lock<Tag>> lock_;
+  const loader_lock<Tag> &lock_;
+};
+
+/**
+ * @brief A value only the holder of a `loader_lock` reaches: Rust's `ReentrantMutex<T>`. The lock is recursive, so
+ *        the holder gets shared access (`const T &`), as `ReentrantMutexGuard` derefs to `&T`; mutation goes
+ *        through `T`'s own interior mutability (a `reloco::ref_cell`, whose borrow count catches re-entry).
+ */
+template <typename Tag, typename T>
+  requires os::os_backend<Tag>
+class RELOCO_OWNER loader_mutex {
+public:
+  using context_type = typename os::os_backend_traits<Tag>::context_type;
+
+  template <typename... Args>
+  explicit loader_mutex(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, Args &&...args) noexcept
+      : lock_(ctx), value_(std::forward<Args>(args)...) {}
+  loader_mutex(const loader_mutex &) = delete;
+  loader_mutex(loader_mutex &&) = delete;
+  loader_mutex &operator=(const loader_mutex &) = delete;
+  loader_mutex &operator=(loader_mutex &&) = delete;
+  ~loader_mutex() = default;
+
+  /** @brief The lock held for a scope, lending the value. */
+  class RELOCO_POINTER RELOCO_SCOPED_CAPABILITY guard {
+  public:
+    explicit guard(const loader_mutex &mutex RELOCO_LIFETIMEBOUND) noexcept RELOCO_ACQUIRE(mutex.lock_)
+        : held_(mutex.lock_), value_(mutex.value_) {}
+    guard(const guard &) = delete;
+    guard(guard &&) = delete;
+    guard &operator=(const guard &) = delete;
+    guard &operator=(guard &&) = delete;
+    ~guard() RELOCO_RELEASE() = default;
+
+    [[nodiscard]] const T &operator*() const & noexcept RELOCO_LIFETIMEBOUND { return value_; }
+    [[nodiscard]] const T *operator->() const & noexcept RELOCO_LIFETIMEBOUND { return &value_; }
+
+  private:
+    loader_lock_guard<Tag> held_;
+    const T &value_;
+  };
+
+  /** @brief Whether the calling thread holds the lock. */
+  [[nodiscard]] bool held_by_current_thread() const noexcept { return lock_.held_by_current_thread(); }
+
+  /** @brief The lock itself, for the fork hooks, which hold it across `fork`. */
+  [[nodiscard]] const loader_lock<Tag> &raw_lock() const & noexcept RELOCO_LIFETIMEBOUND { return lock_; }
+
+  /**
+   * @brief The value without the lock, for readers whose own protocol (a `lookup_gate`) keeps them clear of what
+   *        the holder writes: Rust's `data_ptr()`. Unsafe: nothing but that protocol keeps the holder's writes away.
+   */
+  RELOCO_UNSAFE("callers keep clear of what the lock holder writes, by a protocol of their own such as a lookup_gate")
+  [[nodiscard]] const T &unlocked_value() const & noexcept RELOCO_LIFETIMEBOUND { return value_; }
+
+private:
+  loader_lock<Tag> lock_;
+  T value_;
 };
 
 /**
@@ -213,7 +278,7 @@ private:
  * writes). A reader on the thread that holds the loader lock must not use the gate: it already excludes writers.
  *
  * Readers and the writer meet Dekker-style through sequentially consistent operations: a reader announces itself,
- * then checks for a writer; the writer announces itself, then checks for readers.
+ * then checks for a writer; the writer announces itself, then checks for readers. Shared (`const`) like a lock.
  */
 template <typename Tag>
   requires os::os_backend<Tag>
@@ -229,7 +294,7 @@ public:
   lookup_gate &operator=(lookup_gate &&) = delete;
   ~lookup_gate() = default;
 
-  void enter_read() noexcept {
+  void enter_read() const noexcept {
     for (;;) {
       readers_.fetch_add(1, std::memory_order_seq_cst);
       if (writing_.load(std::memory_order_seq_cst) == 0U) {
@@ -240,10 +305,10 @@ public:
     }
   }
 
-  void exit_read() noexcept { leave(); }
+  void exit_read() const noexcept { leave(); }
 
   /// Caller holds the loader lock.
-  void begin_write() noexcept {
+  void begin_write() const noexcept {
     if (depth_++ != 0U) {
       return;
     }
@@ -255,7 +320,7 @@ public:
   }
 
   /// Caller holds the loader lock.
-  void end_write() noexcept {
+  void end_write() const noexcept {
     RELOCO_ASSERT(depth_ != 0U, "lookup_gate: end_write without begin_write");
     if (--depth_ != 0U) {
       return;
@@ -265,32 +330,50 @@ public:
   }
 
 private:
-  void leave() noexcept {
+  void leave() const noexcept {
     if (readers_.fetch_sub(1, std::memory_order_seq_cst) == 1U && writing_.load(std::memory_order_seq_cst) != 0U) {
       traits::wake_all(ctx_, readers_); // the last reader out lets the writer in
     }
   }
 
   reloco::value_ref<context_type> ctx_;
-  os::wait_word readers_{0};
-  os::wait_word writing_{0};
-  std::uint32_t depth_ = 0; ///< Nesting of the writer's windows; loader-lock holder only.
+  mutable os::wait_word readers_{0};
+  mutable os::wait_word writing_{0};
+  /// Nesting of the writer's windows.
+  RELOCO_UNSAFE("loader-lock holder only: begin_write and end_write are called by the thread that holds the loader lock")
+  mutable std::uint32_t depth_ = 0;
 };
 
 /** @brief A writer's window of a `lookup_gate` for a scope. Caller holds the loader lock. */
 template <typename Tag> class RELOCO_POINTER lookup_write_guard {
 public:
-  explicit lookup_write_guard(lookup_gate<Tag> &gate RELOCO_LIFETIMEBOUND) noexcept : gate_(gate) {
-    gate_->begin_write();
+  explicit lookup_write_guard(const lookup_gate<Tag> &gate RELOCO_LIFETIMEBOUND) noexcept : gate_(gate) {
+    gate_.begin_write();
   }
   lookup_write_guard(const lookup_write_guard &) = delete;
   lookup_write_guard(lookup_write_guard &&) = delete;
   lookup_write_guard &operator=(const lookup_write_guard &) = delete;
   lookup_write_guard &operator=(lookup_write_guard &&) = delete;
-  ~lookup_write_guard() { gate_->end_write(); }
+  ~lookup_write_guard() { gate_.end_write(); }
 
 private:
-  reloco::value_ref<lookup_gate<Tag>> gate_;
+  const lookup_gate<Tag> &gate_;
+};
+
+/** @brief A reader's visit through a `lookup_gate` for a scope (a reader without the loader lock). */
+template <typename Tag> class RELOCO_POINTER lookup_read_guard {
+public:
+  explicit lookup_read_guard(const lookup_gate<Tag> &gate RELOCO_LIFETIMEBOUND) noexcept : gate_(gate) {
+    gate_.enter_read();
+  }
+  lookup_read_guard(const lookup_read_guard &) = delete;
+  lookup_read_guard(lookup_read_guard &&) = delete;
+  lookup_read_guard &operator=(const lookup_read_guard &) = delete;
+  lookup_read_guard &operator=(lookup_read_guard &&) = delete;
+  ~lookup_read_guard() { gate_.exit_read(); }
+
+private:
+  const lookup_gate<Tag> &gate_;
 };
 
 } // namespace microlinker::rtld

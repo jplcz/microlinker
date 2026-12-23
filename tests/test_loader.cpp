@@ -53,19 +53,21 @@ protected:
   }
 
   static std::string name_of(loader &ld, rtld::object_id id) {
-    const reloco::string_view path = rtld::file_name_of(ld.object(id).path_view());
+    const auto state = ld.state();
+    const reloco::string_view path = rtld::file_name_of(state->object(id).path_view());
     return {path.begin(), path.end()};
   }
 
   static std::vector<std::string> scope_names(loader &ld) {
     std::vector<std::string> names;
-    for (const rtld::object_id id : ld.scope()) {
+    const auto state = ld.state();
+    for (const rtld::object_id id : state->scope()) {
       names.push_back(name_of(ld, id));
     }
     return names;
   }
 
-  static std::string error_of(loader &ld) { return {ld.last_error().begin(), ld.last_error().end()}; }
+  static std::string error_of(loader &ld) { return {ld.state()->last_error().begin(), ld.state()->last_error().end()}; }
 
   backend::context_type context_{};
   std::unique_ptr<rtld::loader_heap<tag>> heap_;
@@ -80,8 +82,8 @@ TEST_F(Loader, LoadsADiamondBreadthFirstThroughRunpath) {
   EXPECT_EQ(scope_names(*ld), (std::vector<std::string>{"libmicrolinker_top.so", "libmicrolinker_dep_b.so",
                                                          "libmicrolinker_dep_a.so"}));
   // dep_b's own DT_NEEDED resolved to the dep_a that top's list had already loaded.
-  ASSERT_EQ(ld->object(1).needed.size(), 1U);
-  EXPECT_EQ(ld->object(1).needed[0], 2U);
+  ASSERT_EQ(ld->state()->object(1).needed.size(), 1U);
+  EXPECT_EQ(ld->state()->object(1).needed[0], 2U);
 
   using unary = int (*)(int);
   using nullary = int (*)();
@@ -141,7 +143,7 @@ TEST_F(Loader, MissingDependencyRollsBackEverythingThisLoadMapped) {
   EXPECT_EQ(loaded.error(), reloco::error::not_found);
   EXPECT_NE(error_of(*ld).find("cannot load libmicrolinker_missing_stub.so"), std::string::npos) << error_of(*ld);
   EXPECT_EQ(ld->object_count(), 3U); // the earlier load is untouched
-  EXPECT_EQ(ld->scope().size(), 3U);
+  EXPECT_EQ(ld->state()->scope().size(), 3U);
   using unary = int (*)(int);
   EXPECT_EQ(function<unary>(*ld, "top_entry")(2), 4 + 1 + 7);
 }
@@ -171,7 +173,7 @@ TEST_F(Loader, PublishesObjectsToTheDebuggerAndRemovesThemOnUnload) {
     EXPECT_EQ(_r_debug.r_state, RT_CONSISTENT);
     const link_map *first = _r_debug.r_map;
     ASSERT_NE(first, nullptr);
-    EXPECT_EQ(first->l_addr, static_cast<std::uintptr_t>(ld->object(0).image.load_bias));
+    EXPECT_EQ(first->l_addr, static_cast<std::uintptr_t>(ld->state()->object(0).image.load_bias));
     EXPECT_EQ(first->l_prev, nullptr);
     ASSERT_NE(first->l_next, nullptr);
     EXPECT_EQ(first->l_next->l_prev, first);
@@ -209,7 +211,7 @@ protected:
 TEST_F(FileIdentity, OneFileUnderOtherNamesIsLoadedOnce) {
   auto ld = make();
   auto original = ld->try_open(MICROLINKER_FIXTURE_GNU, {});
-  ASSERT_TRUE(original.has_value()) << std::string(ld->last_error().begin(), ld->last_error().end());
+  ASSERT_TRUE(original.has_value()) << std::string(ld->state()->last_error().begin(), ld->state()->last_error().end());
   const std::string alias = link("alias.so");
   const std::string hard = link("hard.so");
   auto via_symlink = ld->try_open(reloco::string_view(alias.c_str()), {});
@@ -218,7 +220,7 @@ TEST_F(FileIdentity, OneFileUnderOtherNamesIsLoadedOnce) {
   ASSERT_TRUE(via_hard_link.has_value());
   EXPECT_EQ(*via_symlink, *original);
   EXPECT_EQ(*via_hard_link, *original);
-  EXPECT_EQ(ld->object(*original).open_count, 3U); // every open counted, so every close balances one
+  EXPECT_EQ(ld->state()->object(*original).open_count, 3U); // every open counted, so every close balances one
   EXPECT_TRUE(ld->try_close(*original).has_value());
   EXPECT_TRUE(ld->try_close(*original).has_value());
   EXPECT_TRUE(ld->try_close(*original).has_value());
@@ -242,9 +244,9 @@ TEST_F(FileIdentity, EachNamespaceStillLoadsItsOwnCopy) {
   ASSERT_TRUE(base.has_value());
   const std::string alias = link("alias.so");
   auto other = ld->try_open(reloco::string_view(alias.c_str()), {}, rtld::new_namespace);
-  ASSERT_TRUE(other.has_value()) << std::string(ld->last_error().begin(), ld->last_error().end());
+  ASSERT_TRUE(other.has_value()) << std::string(ld->state()->last_error().begin(), ld->state()->last_error().end());
   EXPECT_NE(*other, *base);
-  EXPECT_NE(ld->object(*other).image.load_bias, ld->object(*base).image.load_bias);
+  EXPECT_NE(ld->state()->object(*other).image.load_bias, ld->state()->object(*base).image.load_bias);
 }
 
 } // namespace

@@ -79,7 +79,8 @@ protected:
 
   /// Start of the RELRO page of `id`, or 0 if the object has no whole RELRO page.
   static std::uintptr_t relro_page(loader &ld, rtld::object_id id) {
-    const rtld::mapped_image &image = ld.object(id).image;
+    const auto state = ld.state();
+    const rtld::mapped_image &image = state->object(id).image;
     const unsigned long page = 4096;
     const unsigned long start = image.relro.vaddr & ~(page - 1U);
     const unsigned long end = (image.relro.vaddr + image.relro.size) & ~(page - 1U);
@@ -96,13 +97,14 @@ protected:
 TEST_F(Lifecycle, RelroIsReadOnlyOnceRelocated) {
   auto ld = make(rtld::loader_options{});
   auto top = ld->try_load(MICROLINKER_FIXTURE_TOP);
-  ASSERT_TRUE(top.has_value()) << str(ld->last_error());
+  ASSERT_TRUE(top.has_value()) << str(ld->state()->last_error());
   for (rtld::object_id id = 0; id < ld->object_count(); ++id) {
     const std::uintptr_t page = relro_page(*ld, id);
-    ASSERT_NE(page, 0U) << str(ld->object(id).path_view());
-    EXPECT_EQ(permissions_at(page), "r--p") << str(ld->object(id).path_view());
+    ASSERT_NE(page, 0U) << str(ld->state()->object(id).path_view());
+    EXPECT_EQ(permissions_at(page), "r--p") << str(ld->state()->object(id).path_view());
     // The loader's own view refuses writes there too.
-    const rtld::loaded_object &object = ld->object(id);
+    const auto state = ld->state();
+    const rtld::loaded_object &object = state->object(id);
     auto write = object.view().try_write_word(object.image.relro.vaddr, 0);
     ASSERT_FALSE(write.has_value());
     EXPECT_EQ(write.error(), reloco::error::permission_denied);
@@ -115,7 +117,7 @@ TEST_F(Lifecycle, RelroIsReadOnlyOnceRelocated) {
 
 TEST_F(Lifecycle, RelroOffLeavesThePagesWritable) {
   auto ld = make(rtld::loader_options{.relro = relro_mode::off});
-  ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_TOP).has_value()) << str(ld->last_error());
+  ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_TOP).has_value()) << str(ld->state()->last_error());
   const std::uintptr_t page = relro_page(*ld, 0);
   ASSERT_NE(page, 0U);
   EXPECT_EQ(permissions_at(page), "rw-p");
@@ -126,13 +128,14 @@ TEST_F(Lifecycle, ExecutableStackIsRefused) {
   auto loaded = ld->try_load(MICROLINKER_FIXTURE_EXECSTACK);
   ASSERT_FALSE(loaded.has_value());
   EXPECT_EQ(loaded.error(), reloco::error::security_violation);
-  EXPECT_NE(str(ld->last_error()).find("requires an executable stack"), std::string::npos) << str(ld->last_error());
+  EXPECT_NE(str(ld->state()->last_error()).find("requires an executable stack"), std::string::npos)
+      << str(ld->state()->last_error());
   EXPECT_EQ(ld->object_count(), 0U);
 }
 
 TEST_F(Lifecycle, InitializersRunDependenciesFirstAndFinalizersInReverse) {
   auto ld = make(logging());
-  ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_TOP).has_value()) << str(ld->last_error());
+  ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_TOP).has_value()) << str(ld->state()->last_error());
   EXPECT_STREQ(log_, "bmtu"); // base, mid, then top's two constructors in DT_INIT_ARRAY order
   ld.reset();
   EXPECT_STREQ(log_, "bmtuUTMB"); // top's destructors (DT_FINI_ARRAY reversed), mid, base
@@ -140,9 +143,9 @@ TEST_F(Lifecycle, InitializersRunDependenciesFirstAndFinalizersInReverse) {
 
 TEST_F(Lifecycle, ObjectsAlreadyInitializedAreNotInitializedAgain) {
   auto ld = make(logging());
-  ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_BASE).has_value()) << str(ld->last_error());
+  ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_BASE).has_value()) << str(ld->state()->last_error());
   EXPECT_STREQ(log_, "b");
-  ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_TOP).has_value()) << str(ld->last_error());
+  ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_TOP).has_value()) << str(ld->state()->last_error());
   EXPECT_STREQ(log_, "bmtu");
   ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_TOP).has_value());
   EXPECT_STREQ(log_, "bmtu");

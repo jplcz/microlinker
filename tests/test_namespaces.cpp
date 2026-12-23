@@ -55,7 +55,7 @@ protected:
 
   rtld::object_id open(reloco::string_view path, rtld::open_mode mode, rtld::namespace_id ns) {
     auto id = ld_->try_open(path, mode, ns);
-    EXPECT_TRUE(id.has_value()) << str(ld_->last_error());
+    EXPECT_TRUE(id.has_value()) << str(ld_->state()->last_error());
     return id.has_value() ? *id : rtld::no_object;
   }
 
@@ -75,7 +75,7 @@ TEST_F(Namespaces, EachNamespaceLoadsItsOwnCopyWithItsOwnScope) {
   ASSERT_NE(other, base); // a second copy, not the base namespace's
   const rtld::namespace_id ns = ld_->namespace_of(other);
   EXPECT_NE(ns, rtld::base_namespace);
-  EXPECT_NE(ld_->object(other).image.load_bias, ld_->object(base).image.load_bias);
+  EXPECT_NE(ld_->state()->object(other).image.load_bias, ld_->state()->object(base).image.load_bias);
   // The new copy is local in its namespace; the base namespace's global scope does not reach it.
   EXPECT_EQ(ld_->try_lookup("scope_which", {}, ns).error(), reloco::error::not_found);
   const unsigned long in_base = address(ld_->try_lookup("scope_which"));
@@ -83,15 +83,16 @@ TEST_F(Namespaces, EachNamespaceLoadsItsOwnCopyWithItsOwnScope) {
   const unsigned long in_other = address(ld_->try_lookup("scope_which", {}, ns));
   EXPECT_NE(in_base, in_other);
   EXPECT_EQ(std::bit_cast<int_function>(in_other)(), 1);
-  EXPECT_EQ(ld_->scope(ns).size(), 1U);
-  EXPECT_EQ(ld_->scope().size(), 1U);
+  EXPECT_EQ(ld_->state()->scope(ns).size(), 1U);
+  EXPECT_EQ(ld_->state()->scope().size(), 1U);
 }
 
 TEST_F(Namespaces, DependenciesAreResolvedInsideTheNamespace) {
   open(MICROLINKER_FIXTURE_SCOPE_A, {.global = true}, rtld::base_namespace);
   const rtld::object_id top = open(MICROLINKER_FIXTURE_NEXT_TOP, {}, rtld::new_namespace);
   EXPECT_EQ(ld_->object_count(), 4U); // next_top with its own scope_a and scope_b
-  for (const rtld::object_id id : ld_->object(top).needed) {
+  const auto state = ld_->state();
+  for (const rtld::object_id id : state->object(top).needed) {
     EXPECT_EQ(ld_->namespace_of(id), ld_->namespace_of(top));
   }
 }

@@ -106,20 +106,25 @@ TEST_F(OpenFrom, TheCallersNamespaceIsWhereTheCallerLives) {
 
 TEST_F(OpenFrom, TheCppApiTakesTheOpener) {
   auto top = ld_->try_open(MICROLINKER_FIXTURE_TOP, {});
-  ASSERT_TRUE(top.has_value()) << str(ld_->last_error());
-  const rtld::loaded_object &object = ld_->object(*top);
-  auto opener = ld_->try_find_object(object.image.runtime(object.image.phdr));
+  ASSERT_TRUE(top.has_value()) << str(ld_->state()->last_error());
+  unsigned long phdr = 0;
+  {
+    const auto state = ld_->state();
+    const rtld::loaded_object &object = state->object(*top);
+    phdr = object.image.runtime(object.image.phdr);
+  }
+  auto opener = ld_->try_find_object(phdr);
   ASSERT_TRUE(opener.has_value());
   EXPECT_EQ(*opener, *top);
   auto dep = ld_->try_open("libmicrolinker_dep_a.so", {}, rtld::new_namespace, *opener);
-  ASSERT_TRUE(dep.has_value()) << str(ld_->last_error());
+  ASSERT_TRUE(dep.has_value()) << str(ld_->state()->last_error());
   EXPECT_TRUE(ld_->try_close(*dep).has_value());
   EXPECT_FALSE(ld_->try_open("libmicrolinker_dep_a.so", {}, rtld::new_namespace).has_value());
   // The opener's DT_RUNPATH finds the root only, as with glibc: dep_b's own dependency is searched in dep_b's
   // paths (it has none), so it is not found.
   EXPECT_FALSE(ld_->try_open("libmicrolinker_dep_b.so", {}, rtld::new_namespace, *opener).has_value());
-  EXPECT_NE(str(ld_->last_error()).find("cannot load libmicrolinker_dep_a.so (needed by"), std::string::npos)
-      << str(ld_->last_error());
+  EXPECT_NE(str(ld_->state()->last_error()).find("cannot load libmicrolinker_dep_a.so (needed by"), std::string::npos)
+      << str(ld_->state()->last_error());
   EXPECT_TRUE(ld_->try_close(*top).has_value());
 }
 

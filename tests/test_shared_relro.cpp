@@ -161,10 +161,10 @@ TEST_F(SharedRelro, TheLoaderPublishesAndReattachesRelocatedRelro) {
   {
     loader ld(reloco::value_ref<backend::context_type>(context_), heap->ref(), options);
     auto id = ld.try_open(MICROLINKER_FIXTURE_RELRO_BIG, {});
-    ASSERT_TRUE(id.has_value()) << str(ld.last_error());
-    EXPECT_NE(ld.object(*id).image.build_id.size, 0U);
+    ASSERT_TRUE(id.has_value()) << str(ld.state()->last_error());
+    EXPECT_NE(ld.state()->object(*id).image.build_id.size, 0U);
     EXPECT_EQ(files(), 1U);
-    first_bias = ld.object(*id).image.load_bias;
+    first_bias = ld.state()->object(*id).image.load_bias;
     auto read = ld.try_lookup_in(*id, "relro_read");
     ASSERT_TRUE(read.has_value());
     EXPECT_EQ(std::bit_cast<int (*)(int)>(*read)(4000), 7);
@@ -172,11 +172,17 @@ TEST_F(SharedRelro, TheLoaderPublishesAndReattachesRelocatedRelro) {
   // Loaded again: at the same address (usual, as the hole is reused) the published pages are attached.
   loader ld(reloco::value_ref<backend::context_type>(context_), heap->ref(), options);
   auto id = ld.try_open(MICROLINKER_FIXTURE_RELRO_BIG, {});
-  ASSERT_TRUE(id.has_value()) << str(ld.last_error());
-  const rtld::mapped_image &image = ld.object(*id).image;
-  const os::address_range relro = rtld::relro_pages(image, page_);
+  ASSERT_TRUE(id.has_value()) << str(ld.state()->last_error());
+  os::address_range relro{};
+  unsigned long load_bias = 0;
+  {
+    const auto state = ld.state();
+    const rtld::mapped_image &image = state->object(*id).image;
+    relro = rtld::relro_pages(image, page_);
+    load_bias = image.load_bias;
+  }
   ASSERT_NE(relro.size, 0U);
-  if (image.load_bias == first_bias) {
+  if (load_bias == first_bias) {
     EXPECT_EQ(files(), 1U);
     EXPECT_NE(maps_line_of(relro.base).find(directory_), std::string::npos) << maps_line_of(relro.base);
   } else {

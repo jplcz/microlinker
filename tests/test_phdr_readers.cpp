@@ -96,13 +96,13 @@ protected:
 
   rtld::object_id open(reloco::string_view path) {
     auto id = ld_->try_open(path, {});
-    EXPECT_TRUE(id.has_value()) << str(ld_->last_error());
+    EXPECT_TRUE(id.has_value()) << str(ld_->state()->last_error());
     return id.has_value() ? *id : rtld::no_object;
   }
 
   void close(rtld::object_id id) {
     auto closed = ld_->try_close(id);
-    EXPECT_TRUE(closed.has_value()) << str(ld_->last_error());
+    EXPECT_TRUE(closed.has_value()) << str(ld_->state()->last_error());
   }
 
   backend::context_type context_{};

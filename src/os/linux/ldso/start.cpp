@@ -351,7 +351,7 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   }
   const os::preloaded_image self{.role = os::image_role::loader, .header = base, .relocated = true};
   if (!ld.try_adopt_loader(self, loader_path).has_value()) {
-    die(context, "cannot adopt the loader's own image: ", ld.last_error());
+    die(context, "cannot adopt the loader's own image: ", ld.state()->last_error());
   }
 
   const loader_type::program_start start{.lazy = true, // allow_lazy decides
@@ -375,9 +375,10 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
     }
   }
   if (!program.has_value()) {
-    die(context, "cannot start the program: ", ld.last_error());
+    die(context, "cannot start the program: ", ld.state()->last_error());
   }
-  const rtld::loaded_object &object = ld.object(*program);
+  const auto loaded = ld.state();
+  const rtld::loaded_object &object = loaded->object(*program);
   const unsigned long entry = object.image.runtime(object.image.entry);
   if (direct) {
     // What libc reads about the program describes the program, not the loader.

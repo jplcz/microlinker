@@ -48,7 +48,7 @@ protected:
 
   rtld::object_id load(reloco::string_view path) {
     auto id = loader_->try_load(path);
-    EXPECT_TRUE(id.has_value()) << str(loader_->last_error());
+    EXPECT_TRUE(id.has_value()) << str(loader_->state()->last_error());
     return id.has_value() ? *id : 0U;
   }
 
@@ -71,26 +71,30 @@ protected:
 
 TEST_F(Versions, ReadsDefinitionsAndRequirements) {
   const rtld::object_id lib = load(MICROLINKER_FIXTURE_VER_LIB);
-  const rtld::loaded_object &object = loader_->object(lib);
-  std::vector<std::string> defined;
-  auto collect = [&defined](const elf::version_definition &definition) noexcept -> reloco::result<bool> {
-    EXPECT_EQ(definition.hash, elf::sysv_hash(definition.name));
-    defined.push_back(str(definition.name) + ((definition.flags & elf::ver_flg_base) != 0U ? "(base)" : ""));
-    return true;
-  };
-  ASSERT_TRUE(elf::try_for_each_version_definition(object.view(), object.dynamic, collect).has_value());
-  EXPECT_EQ(defined, (std::vector<std::string>{"libmicrolinker_ver_lib.so(base)", "VER_1", "VER_2"}));
+  {
+    const auto state = loader_->state();
+    const rtld::loaded_object &object = state->object(lib);
+    std::vector<std::string> defined;
+    auto collect = [&defined](const elf::version_definition &definition) noexcept -> reloco::result<bool> {
+      EXPECT_EQ(definition.hash, elf::sysv_hash(definition.name));
+      defined.push_back(str(definition.name) + ((definition.flags & elf::ver_flg_base) != 0U ? "(base)" : ""));
+      return true;
+    };
+    ASSERT_TRUE(elf::try_for_each_version_definition(object.view(), object.dynamic, collect).has_value());
+    EXPECT_EQ(defined, (std::vector<std::string>{"libmicrolinker_ver_lib.so(base)", "VER_1", "VER_2"}));
 
-  auto by_name = elf::try_find_version_definition(object.view(), object.dynamic, "VER_2", elf::sysv_hash("VER_2"));
-  ASSERT_TRUE(by_name.has_value());
-  auto by_index = elf::try_find_version_definition(object.view(), object.dynamic, by_name->index);
-  ASSERT_TRUE(by_index.has_value());
-  EXPECT_EQ(str(by_index->name), "VER_2");
-  EXPECT_FALSE(elf::try_find_version_definition(object.view(), object.dynamic, "VER_9", elf::sysv_hash("VER_9"))
-                   .has_value());
+    auto by_name = elf::try_find_version_definition(object.view(), object.dynamic, "VER_2", elf::sysv_hash("VER_2"));
+    ASSERT_TRUE(by_name.has_value());
+    auto by_index = elf::try_find_version_definition(object.view(), object.dynamic, by_name->index);
+    ASSERT_TRUE(by_index.has_value());
+    EXPECT_EQ(str(by_index->name), "VER_2");
+    EXPECT_FALSE(
+        elf::try_find_version_definition(object.view(), object.dynamic, "VER_9", elf::sysv_hash("VER_9")).has_value());
+  }
 
   const rtld::object_id user = load(MICROLINKER_FIXTURE_VER_USER);
-  const rtld::loaded_object &user_object = loader_->object(user);
+  const auto state = loader_->state();
+  const rtld::loaded_object &user_object = state->object(user);
   std::vector<std::string> required;
   auto needs = [&required](const elf::version_requirement &requirement) noexcept -> reloco::result<bool> {
     required.push_back(str(requirement.file) + ":" + str(requirement.name));
@@ -133,8 +137,9 @@ TEST_F(Versions, MissingRequiredVersionFailsTheLoad) {
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_VER_NEEDS_NEW);
   ASSERT_FALSE(loaded.has_value());
   EXPECT_EQ(loaded.error(), reloco::error::not_found);
-  EXPECT_EQ(str(loader_->last_error()).find("libmicrolinker_ver_lib.so: version VER_3 not found (required by "), 0U)
-      << str(loader_->last_error());
+  EXPECT_EQ(
+      str(loader_->state()->last_error()).find("libmicrolinker_ver_lib.so: version VER_3 not found (required by "), 0U)
+      << str(loader_->state()->last_error());
   EXPECT_EQ(loader_->object_count(), 0U);
 }
 

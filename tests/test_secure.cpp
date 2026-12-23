@@ -75,16 +75,16 @@ TEST_F(Secure, TheLibraryPathIsIgnored) {
   EXPECT_TRUE(make({.library_path = fixtures()}).try_open("libmicrolinker_scope_a.so", {}).has_value());
   EXPECT_FALSE(make({.library_path = fixtures(), .secure = true}).try_open("libmicrolinker_scope_a.so", {}).has_value());
   auto system = make({.system_path = fixtures(), .secure = true}).try_open("libmicrolinker_scope_a.so", {});
-  EXPECT_TRUE(system.has_value()) << str(ld_->last_error());
+  EXPECT_TRUE(system.has_value()) << str(ld_->state()->last_error());
 }
 
 TEST_F(Secure, OriginInAnObjectsSearchPathIsNotTrusted) {
   EXPECT_TRUE(make({}).try_open(MICROLINKER_FIXTURE_NEXT_TOP, {}).has_value()); // DT_RUNPATH $ORIGIN
   auto refused = make({.secure = true}).try_open(MICROLINKER_FIXTURE_NEXT_TOP, {});
   ASSERT_FALSE(refused.has_value());
-  EXPECT_NE(str(ld_->last_error()).find("libmicrolinker_scope_a.so"), std::string::npos);
+  EXPECT_NE(str(ld_->state()->last_error()).find("libmicrolinker_scope_a.so"), std::string::npos);
   auto system = make({.system_path = fixtures(), .secure = true}).try_open(MICROLINKER_FIXTURE_NEXT_TOP, {});
-  EXPECT_TRUE(system.has_value()) << str(ld_->last_error());
+  EXPECT_TRUE(system.has_value()) << str(ld_->state()->last_error());
 }
 
 } // namespace

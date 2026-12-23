@@ -122,9 +122,9 @@ TEST_F(LibraryService, ProvidesRootsAndDependenciesAndGetsTheHandlesBack) {
   service().files["provided_top"] = MICROLINKER_FIXTURE_NEXT_TOP;
   service().files["libmicrolinker_scope_a.so"] = MICROLINKER_FIXTURE_SCOPE_A;
   auto top = ld_->try_open("provided_top", {});
-  ASSERT_TRUE(top.has_value()) << str(ld_->last_error());
+  ASSERT_TRUE(top.has_value()) << str(ld_->state()->last_error());
   EXPECT_EQ(ld_->object_count(), 3U); // scope_b, which the service does not have, came from the library path
-  EXPECT_EQ(str(ld_->object(*top).path_view()), "provided_top");
+  EXPECT_EQ(str(ld_->state()->object(*top).path_view()), "provided_top");
   auto which = ld_->try_lookup_in(*top, "scope_which");
   ASSERT_TRUE(which.has_value());
   EXPECT_EQ(std::bit_cast<int_function>(*which)(), 1);
@@ -138,7 +138,7 @@ TEST_F(LibraryService, ProvidesRootsAndDependenciesAndGetsTheHandlesBack) {
 
 TEST_F(LibraryService, UnknownNamesAreSearchedAsUsual) {
   auto a = ld_->try_open(MICROLINKER_FIXTURE_SCOPE_A, {});
-  ASSERT_TRUE(a.has_value()) << str(ld_->last_error());
+  ASSERT_TRUE(a.has_value()) << str(ld_->state()->last_error());
   EXPECT_EQ(service().next_handle, 1);
   ld_.reset();
   EXPECT_TRUE(service().released.empty());

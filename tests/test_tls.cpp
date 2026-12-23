@@ -132,7 +132,7 @@ protected:
 
   void load(reloco::string_view path) {
     auto id = loader_->try_load(path);
-    ASSERT_TRUE(id.has_value()) << str(loader_->last_error());
+    ASSERT_TRUE(id.has_value()) << str(loader_->state()->last_error());
   }
 
   std::uintptr_t new_thread() {
@@ -210,13 +210,16 @@ protected:
 TEST_F(Tls, ObjectsLoadedBeforeThreadsGetStaticBlocks) {
   load(MICROLINKER_FIXTURE_TLS_USER);
   ASSERT_EQ(loader_->object_count(), 2U);
-  const rtld::loaded_object &user = loader_->object(0);
-  const rtld::loaded_object &lib = loader_->object(1);
-  EXPECT_EQ(user.tls_module, 1U);
-  EXPECT_EQ(lib.tls_module, 2U);
-  EXPECT_TRUE(user.tls_static);
-  EXPECT_TRUE(lib.tls_static);
-  EXPECT_NE(user.tls_offset, lib.tls_offset);
+  {
+    const auto state = loader_->state();
+    const rtld::loaded_object &user = state->object(0);
+    const rtld::loaded_object &lib = state->object(1);
+    EXPECT_EQ(user.tls_module, 1U);
+    EXPECT_EQ(lib.tls_module, 2U);
+    EXPECT_TRUE(user.tls_static);
+    EXPECT_TRUE(lib.tls_static);
+    EXPECT_NE(user.tls_offset, lib.tls_offset);
+  }
   // A TLS variable has no thread-free address: only lookups through the libc interface answer (with the caller's).
   EXPECT_FALSE(loader_->try_lookup("tls_counter").has_value());
 }
@@ -243,8 +246,8 @@ TEST_F(Tls, ObjectsLoadedAfterThreadsGetBlocksOnFirstUse) {
   const std::uintptr_t tp = new_thread(); // freezes the static TLS area
   ASSERT_NE(tp, 0U);
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN);
-  ASSERT_TRUE(loaded.has_value()) << str(loader_->last_error());
-  EXPECT_FALSE(loader_->object(*loaded).tls_static);
+  ASSERT_TRUE(loaded.has_value()) << str(loader_->state()->last_error());
+  EXPECT_FALSE(loader_->state()->object(*loaded).tls_static);
   EXPECT_EQ(run(tp, {"tls_dyn_get", "tls_dyn_bump", "tls_dyn_get", "tls_dyn_big_sum", "tls_dyn_live"}),
             (std::vector<int>{11, 12, 12, 0, 72}));
   EXPECT_EQ(run(tp, {"tls_dyn_get"}), std::vector<int>{12}); // the block stays allocated
@@ -368,13 +371,13 @@ TEST_F(Tls, ClosingAModuleFreesItsIdAndThreadsDropItsBlocks) {
   const std::uintptr_t tp = new_thread();
   ASSERT_NE(tp, 0U);
   auto first = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN);
-  ASSERT_TRUE(first.has_value()) << str(loader_->last_error());
-  const unsigned long module = loader_->object(*first).tls_module;
+  ASSERT_TRUE(first.has_value()) << str(loader_->state()->last_error());
+  const unsigned long module = loader_->state()->object(*first).tls_module;
   EXPECT_EQ(run(tp, {"tls_dyn_bump", "tls_dyn_bump"}), (std::vector<int>{12, 13}));
   ASSERT_TRUE(loader_->try_close(*first).has_value());
   auto second = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN);
-  ASSERT_TRUE(second.has_value()) << str(loader_->last_error());
-  EXPECT_EQ(loader_->object(*second).tls_module, module); // the freed id, reused
+  ASSERT_TRUE(second.has_value()) << str(loader_->state()->last_error());
+  EXPECT_EQ(loader_->state()->object(*second).tls_module, module); // the freed id, reused
   // The thread still held the closed module's block in that slot; it starts over from the initialization image.
   EXPECT_EQ(run(tp, {"tls_dyn_get"}), std::vector<int>{11});
 }
@@ -404,8 +407,8 @@ TEST_F(Tls, ForkHooksLeaveTheLoaderUsableInParentAndChild) {
 // allocated on first use, registers preserved) once it is frozen.
 TEST_F(Tls, DescriptorsReachStaticBlocks) {
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN_DESC);
-  ASSERT_TRUE(loaded.has_value()) << str(loader_->last_error());
-  EXPECT_TRUE(loader_->object(*loaded).tls_static);
+  ASSERT_TRUE(loaded.has_value()) << str(loader_->state()->last_error());
+  EXPECT_TRUE(loader_->state()->object(*loaded).tls_static);
   const std::uintptr_t tp = new_thread();
   ASSERT_NE(tp, 0U);
   EXPECT_EQ(run(tp, {"tls_dyn_get", "tls_dyn_bump", "tls_dyn_live", "tls_dyn_big_sum"}),
@@ -416,8 +419,8 @@ TEST_F(Tls, DescriptorsReachBlocksAllocatedOnFirstUse) {
   const std::uintptr_t tp = new_thread();
   ASSERT_NE(tp, 0U);
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN_DESC);
-  ASSERT_TRUE(loaded.has_value()) << str(loader_->last_error());
-  EXPECT_FALSE(loader_->object(*loaded).tls_static);
+  ASSERT_TRUE(loaded.has_value()) << str(loader_->state()->last_error());
+  EXPECT_FALSE(loader_->state()->object(*loaded).tls_static);
   EXPECT_EQ(run(tp, {"tls_dyn_live", "tls_dyn_get", "tls_dyn_bump", "tls_dyn_live", "tls_dyn_big_sum"}),
             (std::vector<int>{72, 11, 12, 72, 0}));
   const std::uintptr_t other = new_thread();
@@ -430,8 +433,8 @@ TEST_F(Tls, StaticTlsObjectsLoadedOnceThreadsExistTakeTheSurplus) {
   const std::uintptr_t before = new_thread();
   ASSERT_NE(before, 0U);
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_LIB); // initial-exec: DF_STATIC_TLS
-  ASSERT_TRUE(loaded.has_value()) << str(loader_->last_error());
-  EXPECT_TRUE(loader_->object(*loaded).tls_static);
+  ASSERT_TRUE(loaded.has_value()) << str(loader_->state()->last_error());
+  EXPECT_TRUE(loader_->state()->object(*loaded).tls_static);
   const std::uintptr_t after = new_thread();
   ASSERT_NE(after, 0U);
   // Initial-exec and __tls_get_addr accesses reach the same, initialized, block in either thread.
@@ -447,9 +450,10 @@ TEST_F(Tls, StaticTlsObjectsCannotBeLoadedOnceTheSurplusIsUsedUp) {
   auto loaded = loader_->try_load(MICROLINKER_FIXTURE_TLS_LIB);
   ASSERT_FALSE(loaded.has_value());
   EXPECT_EQ(loaded.error(), reloco::error::resource_exhausted);
-  EXPECT_NE(str(loader_->last_error()).find("needs static TLS, but threads already exist and the surplus has no room"),
+  EXPECT_NE(str(loader_->state()->last_error())
+                .find("needs static TLS, but threads already exist and the surplus has no room"),
             std::string::npos)
-      << str(loader_->last_error());
+      << str(loader_->state()->last_error());
   EXPECT_EQ(loader_->object_count(), 0U);
 }
 

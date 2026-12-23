@@ -148,7 +148,8 @@ TEST_F(Dlinfo, HandlePhdrDescribesTheObject) {
   EXPECT_EQ(ops_->handle_phdr(top, record, &seen), 5);
   auto id = ld_->try_open(MICROLINKER_FIXTURE_TOP, {.noload = true});
   ASSERT_TRUE(id.has_value());
-  const rtld::loaded_object &object = ld_->object(*id);
+  const auto state = ld_->state();
+  const rtld::loaded_object &object = state->object(*id);
   EXPECT_EQ(seen.phdr, reinterpret_cast<const void *>(object.image.runtime(object.image.phdr)));
   EXPECT_EQ(seen.phnum, object.image.phnum);
   EXPECT_EQ(seen.modid, 0U); // no PT_TLS
@@ -159,10 +160,10 @@ TEST_F(Dlinfo, HandlePhdrDescribesTheObject) {
 
 TEST_F(Dlinfo, TlsObjectsReportTheirModule) {
   auto tls = ld_->try_open(MICROLINKER_FIXTURE_TLS_LIB, {});
-  ASSERT_TRUE(tls.has_value()) << str(ld_->last_error());
-  EXPECT_EQ(ld_->describe(*tls).tls_module, ld_->object(*tls).tls_module);
-  EXPECT_NE(ld_->describe(*tls).tls_module, 0U);
-  EXPECT_EQ(str(ld_->origin(*tls)), directory(MICROLINKER_FIXTURE_TLS_LIB));
+  ASSERT_TRUE(tls.has_value()) << str(ld_->state()->last_error());
+  EXPECT_EQ(ld_->state()->describe(*tls).tls_module, ld_->state()->object(*tls).tls_module);
+  EXPECT_NE(ld_->state()->describe(*tls).tls_module, 0U);
+  EXPECT_EQ(str(ld_->state()->origin(*tls)), directory(MICROLINKER_FIXTURE_TLS_LIB));
 }
 
 } // namespace

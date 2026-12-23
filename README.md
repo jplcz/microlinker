@@ -290,6 +290,13 @@ works before any threading library exists. FreeBSD's rtld, by contrast, has to b
   loader. `fork_parent()` releases it in the parent. `fork_child()` reinitializes it for the child's single
   thread, whose identity differs from the forking thread's.
 
+The lock guards a `loader_state`, Rust's `ReentrantMutex<RefCell<State>>` (`loader_mutex`): every operation of the
+`loader` is `const` and borrows the state exclusively for one phase at a time. Initializers and finalizers run
+between phases, with the lock still held, so one that calls `dlopen` nests its own operation instead of aliasing a
+borrow in progress. Code that runs inside a phase (an IFUNC resolver) and calls back into the loader fails the
+borrow check and asserts. `loader::state()` lends the state for reading, with the lock held while it lives: the
+loaded objects, `last_error`, the scopes, and what `dladdr` and `dlinfo` report.
+
 Lazy binding does not take the lock. It reads the scopes through a `lookup_gate` (`rtld/lock.hpp`): readers
 register, and a writer, already holding the lock, brackets each change to what readers see with a short window
 that waits for registered readers to leave and holds new ones back. The windows run no user code and nothing that
@@ -664,8 +671,8 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 ### Public API and the libc contract
 
 - In C++: `try_open` (with an optional opener, `dlopen`'s caller: its paths are searched for a bare name) /
-  `try_close` / `try_lookup` / `try_lookup_in` / `try_lookup_next` / `try_find_address` / `try_find_object` /
-  `for_each_phdr`.
+  `try_close` / `try_lookup` / `try_lookup_in` / `try_lookup_next` / `try_find_object` / `for_each_phdr`, and
+  through `state()`, `try_find_address`, `object`, `scope` and `last_error`.
 - The `ld.so`'s own `dl*` exports (`MICROLINKER_1.1`, design point 14), with a per-thread `dlerror`.
 - `microlinker_rtld_interface` (`<microlinker/rtld_abi.h>`), all through the one active loader
   (`loader::try_activate`):
@@ -680,8 +687,8 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   - `getauxval` and `program_name`, from what the `ld.so` received at startup;
   - the rest of `dlinfo`: `handle_phdr` (`RTLD_DI_PHDR`, `RTLD_DI_TLS_MODID`, `RTLD_DI_TLS_DATA`), `origin`
     (`RTLD_DI_ORIGIN`) and `search_path` (`RTLD_DI_SERINFO` / `RTLD_DI_SERINFOSIZE`, the directories in search
-    order with glibc's `LA_SER_*` flags, as secure mode and `$ORIGIN` leave them). In C++: `describe`, `origin`,
-    `for_each_search_directory`;
+    order with glibc's `LA_SER_*` flags, as secure mode and `$ORIGIN` leave them). In C++, through `state()`:
+    `describe`, `origin`, `for_each_search_directory`;
   - `open_from`: `dlopen` and `dlmopen` on behalf of a caller (its namespace, its `DT_RPATH` / `DT_RUNPATH`),
     as glibc does.
 

@@ -58,7 +58,7 @@ protected:
 
   rtld::object_id open(reloco::string_view path, rtld::open_mode mode) {
     auto id = ld_->try_open(path, mode);
-    EXPECT_TRUE(id.has_value()) << str(ld_->last_error());
+    EXPECT_TRUE(id.has_value()) << str(ld_->state()->last_error());
     return id.has_value() ? *id : rtld::no_object;
   }
 
@@ -75,7 +75,7 @@ protected:
 
 TEST_F(Lazy, SlotsAreBoundOnTheFirstCallWithTheArgumentsIntact) {
   const rtld::object_id user = open(MICROLINKER_FIXTURE_LAZY_USER, {.global = true, .lazy = true});
-  EXPECT_GT(ld_->object(user).lazy_slots, 0U);
+  EXPECT_GT(ld_->state()->object(user).lazy_slots, 0U);
   EXPECT_EQ(function<int_function>(user, "lazy_user_initial")(), 7); // bound from the initializer, lock held
   EXPECT_EQ(function<int_function>(user, "lazy_user_call")(), 8);
   EXPECT_EQ(function<int_function>(user, "lazy_user_call")(), 8); // bound now
@@ -86,14 +86,14 @@ TEST_F(Lazy, ImmediateBindingUnlessAskedAndAllowed) {
   // lazy_user references functions nothing defines: binding them at once fails the open.
   auto eager = ld_->try_open(MICROLINKER_FIXTURE_LAZY_USER, {});
   ASSERT_FALSE(eager.has_value());
-  EXPECT_NE(str(ld_->last_error()).find("undefined symbol"), std::string::npos);
+  EXPECT_NE(str(ld_->state()->last_error()).find("undefined symbol"), std::string::npos);
   make_loader({.allow_lazy = false}); // LD_BIND_NOW
   auto refused = ld_->try_open(MICROLINKER_FIXTURE_LAZY_USER, {.lazy = true});
   ASSERT_FALSE(refused.has_value());
-  EXPECT_NE(str(ld_->last_error()).find("undefined symbol"), std::string::npos);
+  EXPECT_NE(str(ld_->state()->last_error()).find("undefined symbol"), std::string::npos);
   // What it needs binds lazily or at once alike.
   const rtld::object_id lib = open(MICROLINKER_FIXTURE_SCOPE_A, {.lazy = true});
-  EXPECT_EQ(ld_->object(lib).lazy_slots, 0U);
+  EXPECT_EQ(ld_->state()->object(lib).lazy_slots, 0U);
 }
 
 TEST_F(Lazy, AnUndefinedFunctionFailsOnlyWhenCalled) {
