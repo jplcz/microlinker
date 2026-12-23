@@ -78,7 +78,8 @@ public:
   using traits = os::os_backend_traits<Tag>;
   using context_type = typename traits::context_type;
 
-  explicit logger(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, level threshold = level::info) noexcept
+  explicit logger(reloco::value_ref<const context_type> ctx RELOCO_LIFETIMEBOUND,
+                  level threshold = level::info) noexcept
       : ctx_(ctx), threshold_(threshold) {}
 
   /** @brief Messages below `threshold` are dropped. */
@@ -119,7 +120,7 @@ public:
   }
 
 private:
-  reloco::value_ref<context_type> ctx_;
+  reloco::value_ref<const context_type> ctx_;
   level threshold_ = level::info;
 };
 

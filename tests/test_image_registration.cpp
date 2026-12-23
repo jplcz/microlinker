@@ -62,7 +62,7 @@ template <> struct os_backend_traits<registry_tag> : os_backend_traits<linux_bac
     int id = 0;
   };
 
-  static reloco::result<image_handle_type> try_register_image(reloco::value_ref<context_type>,
+  static reloco::result<image_handle_type> try_register_image(reloco::value_ref<const context_type>,
                                                               const image_info &info) noexcept {
     const std::string path = str(info.path);
     if (!registry().refuse.empty() && file_name(path) == registry().refuse) {
@@ -78,7 +78,7 @@ template <> struct os_backend_traits<registry_tag> : os_backend_traits<linux_bac
     return image_handle_type{.id = id};
   }
 
-  static void unregister_image(reloco::value_ref<context_type>, image_handle_type handle) noexcept {
+  static void unregister_image(reloco::value_ref<const context_type>, image_handle_type handle) noexcept {
     registry().live.erase(handle.id);
     registry().unregistered.push_back(handle.id);
   }

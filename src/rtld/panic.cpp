@@ -20,7 +20,7 @@ namespace {
 // briefly pair one backend's function with the other's context only if their tags differ, which the loader
 // never does.
 constinit std::atomic<detail::panic_hook::report_fn> g_report{nullptr};
-constinit std::atomic<void *> g_context{nullptr};
+constinit std::atomic<const void *> g_context{nullptr};
 
 } // namespace
 

@@ -55,7 +55,8 @@ class RELOCO_POINTER page_allocator_context {
 public:
   using traits = os::os_backend_traits<Tag>;
 
-  explicit page_allocator_context(reloco::value_ref<typename traits::context_type> ctx RELOCO_LIFETIMEBOUND) noexcept
+  explicit page_allocator_context(
+      reloco::value_ref<const typename traits::context_type> ctx RELOCO_LIFETIMEBOUND) noexcept
       : ctx_(ctx) {}
 
   /** @brief `bytes` rounded up to whole pages. */
@@ -71,7 +72,8 @@ public:
   }
 
   /** @brief Readable and writable pages covering at least `bytes`, aligned to at least `alignment`. */
-  [[nodiscard]] reloco::result<os::address_range> try_allocate(std::size_t bytes, std::size_t alignment) noexcept {
+  [[nodiscard]] reloco::result<os::address_range> try_allocate(std::size_t bytes,
+                                                               std::size_t alignment) const noexcept {
     if (bytes == 0U) {
       return reloco::unexpected(reloco::error::invalid_argument);
     }
@@ -91,8 +93,8 @@ public:
   }
 
   /** @brief Moves a block to new pages of at least `new_size` bytes, copying what fits, and frees the old ones. */
-  [[nodiscard]] reloco::result<os::address_range> try_reallocate(unsigned long base, std::size_t old_size,
-                                                                 std::size_t new_size, std::size_t alignment) noexcept {
+  [[nodiscard]] reloco::result<os::address_range>
+  try_reallocate(unsigned long base, std::size_t old_size, std::size_t new_size, std::size_t alignment) const noexcept {
     const os::address_range fresh = RELOCO_TRY(try_allocate(new_size, alignment));
     const std::size_t count = old_size < new_size ? old_size : new_size;
     RELOCO_UNSAFE("Both blocks are pages this allocator handed out and that are still mapped read-write.") {
@@ -105,7 +107,7 @@ public:
   }
 
   /** @brief Gives back the pages of a block of `bytes` at `base` (as allocated: the size rounds the same way). */
-  void deallocate(unsigned long base, std::size_t bytes) noexcept {
+  void deallocate(unsigned long base, std::size_t bytes) const noexcept {
     const auto size = try_round(bytes);
     if (size.has_value()) {
       traits::release(ctx_, os::address_range{.base = base, .size = *size});
@@ -113,7 +115,7 @@ public:
   }
 
 private:
-  reloco::value_ref<typename traits::context_type> ctx_;
+  reloco::value_ref<const typename traits::context_type> ctx_;
 };
 
 /**
@@ -126,7 +128,7 @@ template <typename Tag>
 class RELOCO_OWNER loader_heap {
 public:
   explicit loader_heap(
-      reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx RELOCO_LIFETIMEBOUND) noexcept
+      reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx RELOCO_LIFETIMEBOUND) noexcept
       : pages_(ctx), buckets_(min_alignment, reloco::allocator_ref(page_allocator_tag<Tag>{}, pages_),
                               pages_.page_size(), std::in_place, ctx) {}
   loader_heap(const loader_heap &) = delete;
@@ -136,14 +138,14 @@ public:
   ~loader_heap() = default;
 
   /** @brief Small objects first, whole pages for anything larger than the biggest size class. */
-  [[nodiscard]] reloco::allocator_ref ref() & noexcept RELOCO_LIFETIMEBOUND { return buckets_.ref(); }
-  reloco::allocator_ref ref() && = delete;
+  [[nodiscard]] reloco::allocator_ref ref() const & noexcept RELOCO_LIFETIMEBOUND { return buckets_.ref(); }
+  reloco::allocator_ref ref() const && = delete;
 
   /** @brief Whole pages only. */
-  [[nodiscard]] reloco::allocator_ref pages() & noexcept RELOCO_LIFETIMEBOUND {
+  [[nodiscard]] reloco::allocator_ref pages() const & noexcept RELOCO_LIFETIMEBOUND {
     return reloco::allocator_ref(page_allocator_tag<Tag>{}, pages_);
   }
-  reloco::allocator_ref pages() && = delete;
+  reloco::allocator_ref pages() const && = delete;
 
 private:
   static constexpr std::size_t min_alignment = 16;
@@ -168,7 +170,7 @@ struct RELOCO_UNSAFE("ctx_ only reaches a Sync backend context, through calls th
 template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_allocator_tag<Tag>> {
   using context_type = microlinker::rtld::page_allocator_context<Tag>;
 
-  [[nodiscard]] static result<mem_block> allocate(value_ref<context_type> ctx, std::size_t bytes,
+  [[nodiscard]] static result<mem_block> allocate(value_ref<const context_type> ctx, std::size_t bytes,
                                                   std::size_t alignment) noexcept {
     const microlinker::os::address_range range = RELOCO_TRY(ctx->try_allocate(bytes, alignment));
     RELOCO_UNSAFE("reloco's allocator contract passes blocks as raw pointers: this one is the range just allocated") {
@@ -176,17 +178,17 @@ template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_
     }
   }
 
-  static void deallocate(value_ref<context_type> ctx, void *ptr, std::size_t bytes) noexcept {
+  static void deallocate(value_ref<const context_type> ctx, void *ptr, std::size_t bytes) noexcept {
     ctx->deallocate(std::bit_cast<unsigned long>(ptr), bytes);
   }
 
-  [[nodiscard]] static result<std::size_t> expand_in_place(value_ref<context_type> ctx, void *ptr, std::size_t old_size,
-                                                           std::size_t new_size) noexcept {
+  [[nodiscard]] static result<std::size_t> expand_in_place(value_ref<const context_type> ctx, void *ptr,
+                                                           std::size_t old_size, std::size_t new_size) noexcept {
     static_cast<void>(ptr); // the answer depends only on the page rounding
     return ctx->try_expand_in_place(old_size, new_size);
   }
 
-  [[nodiscard]] static result<mem_block> reallocate(value_ref<context_type> ctx, void *ptr, std::size_t old_size,
+  [[nodiscard]] static result<mem_block> reallocate(value_ref<const context_type> ctx, void *ptr, std::size_t old_size,
                                                     std::size_t new_size, std::size_t alignment) noexcept {
     const microlinker::os::address_range range =
         RELOCO_TRY(ctx->try_reallocate(std::bit_cast<unsigned long>(ptr), old_size, new_size, alignment));

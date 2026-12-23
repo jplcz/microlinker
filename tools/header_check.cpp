@@ -61,7 +61,7 @@ template class microlinker::rtld::loader<microlinker::os::archetype_backend_tag>
 namespace microlinker::header_check {
 
 /// Instantiates the logger's formatting path and the panic installer against the archetype backend.
-void instantiate(reloco::value_ref<os::os_backend_traits<os::archetype_backend_tag>::context_type> ctx) noexcept {
+void instantiate(reloco::value_ref<const os::os_backend_traits<os::archetype_backend_tag>::context_type> ctx) noexcept {
   const log::logger<os::archetype_backend_tag> logger{ctx, log::level::trace};
   logger.trace("{} {}", 1, "two");
   logger.debug("{}", std::size_t{3});
@@ -72,9 +72,10 @@ void instantiate(reloco::value_ref<os::os_backend_traits<os::archetype_backend_t
 }
 
 /// Instantiates the mapper and the relocator against the archetype backend.
-reloco::result<std::size_t> instantiate_loader(
-    reloco::value_ref<os::os_backend_traits<os::archetype_backend_tag>::context_type> ctx,
-    os::os_backend_traits<os::archetype_backend_tag>::file_type file, const elf::elf_file &elf) noexcept {
+reloco::result<std::size_t>
+instantiate_loader(reloco::value_ref<const os::os_backend_traits<os::archetype_backend_tag>::context_type> ctx,
+                   os::os_backend_traits<os::archetype_backend_tag>::file_type file,
+                   const elf::elf_file &elf) noexcept {
   rtld::loader_lock<os::archetype_backend_tag> lock(ctx);
   const rtld::loader_lock_guard<os::archetype_backend_tag> guard(lock);
   rtld::loader_heap<os::archetype_backend_tag> heap(ctx);

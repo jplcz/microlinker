@@ -46,7 +46,7 @@ struct loaded {
   rtld::relocation_stats stats{};
 };
 
-reloco::result<elf::elf_file> read_headers(reloco::value_ref<backend::context_type> ctx, backend::file_type file,
+reloco::result<elf::elf_file> read_headers(reloco::value_ref<const backend::context_type> ctx, backend::file_type file,
                                            reloco::span<std::byte> header) noexcept {
   const std::uint64_t size = RELOCO_TRY(backend::try_file_size(ctx, file));
   const std::size_t prefix = size < header.size() ? static_cast<std::size_t>(size) : header.size();
@@ -54,7 +54,7 @@ reloco::result<elf::elf_file> read_headers(reloco::value_ref<backend::context_ty
   return elf::elf_file::try_parse(reloco::span<const std::byte>(header).first(read), size);
 }
 
-reloco::result<rtld::mapped_image> map(reloco::value_ref<backend::context_type> ctx, reloco::string_view path,
+reloco::result<rtld::mapped_image> map(reloco::value_ref<const backend::context_type> ctx, reloco::string_view path,
                                        reloco::allocator_ref alloc) noexcept {
   const backend::file_type file = RELOCO_TRY(backend::try_open(ctx, path));
   reloco::array<std::byte, header_bytes> header{};

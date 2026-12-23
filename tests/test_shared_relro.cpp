@@ -159,7 +159,7 @@ TEST_F(SharedRelro, TheLoaderPublishesAndReattachesRelocatedRelro) {
   const rtld::loader_options options{.publish_to_debugger = false, .relro = microlinker::relro_mode::share};
   unsigned long first_bias = 0;
   {
-    loader ld(reloco::value_ref<backend::context_type>(context_), heap->ref(), options);
+    loader ld(reloco::value_ref<const backend::context_type>(context_), heap->ref(), options);
     auto id = ld.try_open(MICROLINKER_FIXTURE_RELRO_BIG, {});
     ASSERT_TRUE(id.has_value()) << str(ld.state()->last_error());
     EXPECT_NE(ld.state()->object(*id).image.build_id.size, 0U);
@@ -170,7 +170,7 @@ TEST_F(SharedRelro, TheLoaderPublishesAndReattachesRelocatedRelro) {
     EXPECT_EQ(std::bit_cast<int (*)(int)>(*read)(4000), 7);
   }
   // Loaded again: at the same address (usual, as the hole is reused) the published pages are attached.
-  loader ld(reloco::value_ref<backend::context_type>(context_), heap->ref(), options);
+  loader ld(reloco::value_ref<const backend::context_type>(context_), heap->ref(), options);
   auto id = ld.try_open(MICROLINKER_FIXTURE_RELRO_BIG, {});
   ASSERT_TRUE(id.has_value()) << str(ld.state()->last_error());
   os::address_range relro{};

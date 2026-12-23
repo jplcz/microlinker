@@ -28,6 +28,10 @@ target_link_libraries(jplcz_microlinker_tests PRIVATE
     jplcz_microlinker_warnings
     GTest::gtest_main
 )
+# The capture backend's context is Sync (os_backend requires it): its output sits in a guarded_mutex, whose guard
+# Clang's static lock analysis does not follow out of lock().
+set_source_files_properties(test_log.cpp PROPERTIES COMPILE_OPTIONS
+    "$<$<CXX_COMPILER_ID:Clang>:-Wno-thread-safety-analysis>")
 
 if(TARGET jplcz_microlinker_os_linux)
     target_sources(jplcz_microlinker_tests PRIVATE test_os_linux.cpp test_load_fixture.cpp test_rtld_lock.cpp)

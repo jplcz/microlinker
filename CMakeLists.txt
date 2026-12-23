@@ -147,6 +147,8 @@ if(JPLCZ_MICROLINKER_OS STREQUAL "linux")
     )
     target_compile_options(jplcz_microlinker_os_linux PRIVATE -fno-exceptions -fno-rtti ${_jplcz_microlinker_no_simd}
     ${_jplcz_microlinker_no_static_init})
+    # Linked into the ld.so, which cannot link libstdc++: no debug-mode assertions, as in the core.
+    target_compile_definitions(jplcz_microlinker_os_linux PRIVATE _GLIBCXX_NO_ASSERTIONS)
 
     # The program interpreter (PT_INTERP): microlinker-ld.so. It relocates itself before running any other code,
     # so it must hold relative relocations only: -Bsymbolic binds its own definitions, -z now leaves no PLT, and

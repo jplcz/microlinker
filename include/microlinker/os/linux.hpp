@@ -34,6 +34,7 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -47,6 +48,25 @@ template <> struct os_backend_traits<linux_backend_tag> {
   static constexpr std::size_t max_preloaded_images = 3;
 
   /// Process facts read from the auxiliary vector by `try_create_context`.
+  /// `AT_EXECFD`, taken over once from whichever thread asks first; copied by value with the context.
+  class exec_file_slot {
+  public:
+    constexpr exec_file_slot() noexcept = default;
+    explicit constexpr exec_file_slot(int fd) noexcept : fd_(fd) {}
+    exec_file_slot(const exec_file_slot &other) noexcept : fd_(other.fd_.load(std::memory_order_relaxed)) {}
+    exec_file_slot &operator=(const exec_file_slot &other) noexcept {
+      fd_.store(other.fd_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      return *this;
+    }
+    ~exec_file_slot() = default;
+
+    /** @brief The descriptor, or -1 if there is none or it was taken; the slot is empty afterwards. */
+    [[nodiscard]] int take() const noexcept { return fd_.exchange(-1, std::memory_order_acq_rel); }
+
+  private:
+    mutable std::atomic<int> fd_{-1};
+  };
+
   struct context_type {
     std::size_t page_size = 0;
     reloco::array<preloaded_image, max_preloaded_images> preloaded{};
@@ -55,7 +75,7 @@ template <> struct os_backend_traits<linux_backend_tag> {
     bool secure = false;    ///< `AT_SECURE`.
     /// `AT_EXECFD`: the program, already open, when binfmt_misc started the loader with the `O` (open-binary)
     /// flag; -1 if none. Taken over once (`take_exec_file`).
-    int exec_fd = -1;
+    exec_file_slot exec_file{};
     /// Directory of shared RELRO copies, NUL-terminated; empty turns sharing off. Fixed size: the context is
     /// copied around and owns no memory.
     reloco::array<char, 64> relro_directory{'/', 'd', 'e', 'v', '/', 's', 'h', 'm', '\0'};
@@ -78,48 +98,47 @@ template <> struct os_backend_traits<linux_backend_tag> {
   [[nodiscard]] static reloco::result<context_type> try_create_context(reloco::span<const unsigned long> auxv) noexcept;
 
   [[nodiscard]] static std::size_t page_size(reloco::value_ref<const context_type> ctx) noexcept;
-  [[nodiscard]] static reloco::result<address_range> try_allocate(reloco::value_ref<context_type> ctx,
+  [[nodiscard]] static reloco::result<address_range> try_allocate(reloco::value_ref<const context_type> ctx,
                                                                   std::size_t size, std::size_t alignment,
                                                                   memory_protection protection,
                                                                   reloco::string_view name) noexcept;
-  static void release(reloco::value_ref<context_type> ctx, address_range range) noexcept;
-  [[nodiscard]] static reloco::result<address_range> try_reserve(reloco::value_ref<context_type> ctx,
+  static void release(reloco::value_ref<const context_type> ctx, address_range range) noexcept;
+  [[nodiscard]] static reloco::result<address_range> try_reserve(reloco::value_ref<const context_type> ctx,
                                                                  std::size_t size, std::size_t alignment) noexcept;
-  [[nodiscard]] static reloco::result<void> try_allocate_at(reloco::value_ref<context_type> ctx, address_range range,
-                                                            memory_protection protection,
+  [[nodiscard]] static reloco::result<void> try_allocate_at(reloco::value_ref<const context_type> ctx,
+                                                            address_range range, memory_protection protection,
                                                             reloco::string_view name) noexcept;
-  static void unreserve(reloco::value_ref<context_type> ctx, address_range range) noexcept;
-  [[nodiscard]] static reloco::result<file_type> try_open(reloco::value_ref<context_type> ctx,
+  static void unreserve(reloco::value_ref<const context_type> ctx, address_range range) noexcept;
+  [[nodiscard]] static reloco::result<file_type> try_open(reloco::value_ref<const context_type> ctx,
                                                           reloco::string_view path) noexcept;
-  [[nodiscard]] static reloco::result<std::uint64_t> try_file_size(reloco::value_ref<context_type> ctx,
+  [[nodiscard]] static reloco::result<std::uint64_t> try_file_size(reloco::value_ref<const context_type> ctx,
                                                                    file_type file) noexcept;
-  [[nodiscard]] static reloco::result<std::size_t> try_read(reloco::value_ref<context_type> ctx, file_type file,
-                                                            std::uint64_t offset,
-                                                            reloco::span<std::byte> out) noexcept;
-  static void close(reloco::value_ref<context_type> ctx, file_type file) noexcept;
+  [[nodiscard]] static reloco::result<std::size_t> try_read(reloco::value_ref<const context_type> ctx, file_type file,
+                                                            std::uint64_t offset, reloco::span<std::byte> out) noexcept;
+  static void close(reloco::value_ref<const context_type> ctx, file_type file) noexcept;
 
-  [[nodiscard]] static reloco::result<void> try_map_file(reloco::value_ref<context_type> ctx, file_type file,
+  [[nodiscard]] static reloco::result<void> try_map_file(reloco::value_ref<const context_type> ctx, file_type file,
                                                          std::uint64_t offset, address_range range,
                                                          memory_protection protection,
                                                          reloco::string_view name) noexcept;
   /// `mprotect`.
-  [[nodiscard]] static reloco::result<void> try_protect(reloco::value_ref<context_type> ctx, address_range range,
+  [[nodiscard]] static reloco::result<void> try_protect(reloco::value_ref<const context_type> ctx, address_range range,
                                                         memory_protection protection) noexcept;
-  [[nodiscard]] static reloco::result<void> try_set_thread_pointer(reloco::value_ref<context_type> ctx,
+  [[nodiscard]] static reloco::result<void> try_set_thread_pointer(reloco::value_ref<const context_type> ctx,
                                                                    unsigned long address) noexcept;
-  static void debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text) noexcept;
-  [[noreturn]] static void terminate(reloco::value_ref<context_type> ctx, int status) noexcept;
+  static void debug_write(reloco::value_ref<const context_type> ctx, reloco::string_view text) noexcept;
+  [[noreturn]] static void terminate(reloco::value_ref<const context_type> ctx, int status) noexcept;
 
   /// Private futexes (`FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE`).
-  static void wait(reloco::value_ref<context_type> ctx, const wait_word &word, std::uint32_t expected) noexcept;
-  static void wake_one(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept;
-  static void wake_all(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept;
+  static void wait(reloco::value_ref<const context_type> ctx, const wait_word &word, std::uint32_t expected) noexcept;
+  static void wake_one(reloco::value_ref<const context_type> ctx, const wait_word &word) noexcept;
+  static void wake_all(reloco::value_ref<const context_type> ctx, const wait_word &word) noexcept;
   /// The kernel thread id (`gettid`); it changes in a forked child.
   [[nodiscard]] static unsigned long current_thread(reloco::value_ref<const context_type> ctx) noexcept;
 
   /// Blocks every signal except the synchronous fault signals (SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS).
-  [[nodiscard]] static signal_mask_type block_signals(reloco::value_ref<context_type> ctx) noexcept;
-  static void restore_signals(reloco::value_ref<context_type> ctx, signal_mask_type saved) noexcept;
+  [[nodiscard]] static signal_mask_type block_signals(reloco::value_ref<const context_type> ctx) noexcept;
+  static void restore_signals(reloco::value_ref<const context_type> ctx, signal_mask_type saved) noexcept;
 
   [[nodiscard]] static std::size_t preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static cpu_features query_cpu_features(reloco::value_ref<const context_type> ctx) noexcept;
@@ -129,16 +148,15 @@ template <> struct os_backend_traits<linux_backend_tag> {
    *        The caller owns it from then on (`close`, or hand it to `loader::try_load_program_file`); later calls
    *        return `error::not_found`.
    */
-  [[nodiscard]] static reloco::result<file_type> try_take_exec_file(reloco::value_ref<context_type> ctx) noexcept;
+  [[nodiscard]] static reloco::result<file_type> try_take_exec_file(reloco::value_ref<const context_type> ctx) noexcept;
   /// The device (`stx_dev_major:minor`) and inode of an open file (`statx`).
-  [[nodiscard]] static reloco::result<file_identity> try_file_identity(reloco::value_ref<context_type> ctx,
+  [[nodiscard]] static reloco::result<file_identity> try_file_identity(reloco::value_ref<const context_type> ctx,
                                                                        file_type file) noexcept;
 
   /// Shared RELRO through files in `context_type::relro_directory` (see the file comment).
-  [[nodiscard]] static reloco::result<bool> try_attach_shared_relro(reloco::value_ref<context_type> ctx,
-                                                                    const relro_key &key,
-                                                                    address_range range) noexcept;
-  [[nodiscard]] static reloco::result<void> try_publish_shared_relro(reloco::value_ref<context_type> ctx,
+  [[nodiscard]] static reloco::result<bool> try_attach_shared_relro(reloco::value_ref<const context_type> ctx,
+                                                                    const relro_key &key, address_range range) noexcept;
+  [[nodiscard]] static reloco::result<void> try_publish_shared_relro(reloco::value_ref<const context_type> ctx,
                                                                      const relro_key &key,
                                                                      address_range range) noexcept;
 

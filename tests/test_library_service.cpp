@@ -58,7 +58,7 @@ template <> struct os_backend_traits<service_tag> : os_backend_traits<linux_back
   };
 
   static reloco::result<provided_library<file_type, library_handle_type>>
-  try_provide_library(reloco::value_ref<context_type> ctx, reloco::string_view name) noexcept {
+  try_provide_library(reloco::value_ref<const context_type> ctx, reloco::string_view name) noexcept {
     const auto known = service().files.find(str(name));
     if (known == service().files.end()) {
       return reloco::unexpected(reloco::error::not_found);
@@ -68,11 +68,11 @@ template <> struct os_backend_traits<service_tag> : os_backend_traits<linux_back
                                                             .handle = {.id = service().next_handle++}};
   }
 
-  static void release_library(reloco::value_ref<context_type>, library_handle_type handle) noexcept {
+  static void release_library(reloco::value_ref<const context_type>, library_handle_type handle) noexcept {
     service().released.push_back(handle.id);
   }
 
-  static void library_service_forked(reloco::value_ref<context_type>,
+  static void library_service_forked(reloco::value_ref<const context_type>,
                                      const loaded_libraries<library_handle_type> &libraries) noexcept {
     ++service().forks;
     service().forked.clear();

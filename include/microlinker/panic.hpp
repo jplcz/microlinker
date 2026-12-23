@@ -41,10 +41,10 @@ namespace detail {
 // RELOCO_KERNEL_PANIC boundary (src/rtld/panic.cpp) and is stored in atomics, so it is a plain function pointer
 // plus an untyped context pointer, the same shape as microfmt::sink.
 struct RELOCO_POINTER panic_hook {
-  using report_fn = void (*)(void *context, const panic_report &report) noexcept;
+  using report_fn = void (*)(const void *context, const panic_report &report) noexcept;
 
   report_fn report = nullptr;
-  void *context = nullptr;
+  const void *context = nullptr;
 };
 
 /// Replaces the hook `microlinker_panic` uses (src/rtld/panic.cpp).
@@ -54,11 +54,12 @@ template <typename Tag> struct backend_panic {
   using traits = os::os_backend_traits<Tag>;
   using context_type = typename traits::context_type;
 
-  static void report(void *context, const panic_report &report) noexcept {
+  static void report(const void *context, const panic_report &report) noexcept {
     // The type-erasure boundary.
-    RELOCO_UNSAFE("the context was stored from a value_ref<context_type> by install_panic_backend, so the pointer is "
-                  "non-null, correctly typed and outlives the hook (its documented precondition)")
-    reloco::value_ref<context_type> ctx(*static_cast<context_type *>(context));
+    RELOCO_UNSAFE(
+        "the context was stored from a value_ref<const context_type> by install_panic_backend, so the pointer is "
+        "non-null, correctly typed and outlives the hook (its documented precondition)")
+    reloco::value_ref<const context_type> ctx(*static_cast<const context_type *>(context));
     microfmt::buffer_sink<log::line_capacity> line;
     const microfmt::sink out = line.as_sink();
     microfmt::format_to(out, "microlinker: fatal: {} ({}:{})", report.expression, report.file, report.line);
@@ -70,7 +71,7 @@ template <typename Tag> struct backend_panic {
     traits::terminate(ctx, 127);
   }
 
-  static panic_hook hook(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND) noexcept {
+  static panic_hook hook(reloco::value_ref<const context_type> ctx RELOCO_LIFETIMEBOUND) noexcept {
     RELOCO_UNSAFE("report reads the context back as a context_type, which is what ctx points at") {
       return panic_hook{&report, ctx.get()};
     }
@@ -88,7 +89,7 @@ template <typename Tag> struct backend_panic {
 template <typename Tag>
   requires os::os_backend<Tag>
 RELOCO_UNSAFE("callers pass a context that outlives every later panic: one with static storage duration")
-void install_panic_backend(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx) noexcept {
+void install_panic_backend(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx) noexcept {
   detail::set_panic_hook(detail::backend_panic<Tag>::hook(ctx));
 }
 

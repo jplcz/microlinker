@@ -293,7 +293,7 @@ public:
 
   /// `gate` is the owning loader's lookup gate, and `registration` what `try_activate` publishes: the loader's hooks
   /// and address.
-  loader_state(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND,
+  loader_state(reloco::value_ref<const context_type> ctx RELOCO_LIFETIMEBOUND,
                const lookup_gate<Tag> &gate RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND,
                loader_options options RELOCO_LIFETIMEBOUND, active_loader registration RELOCO_LIFETIMEBOUND) noexcept
       : ctx_(ctx), alloc_(alloc), options_(options), gate_(gate), objects_(alloc), provided_(alloc), registered_(alloc),
@@ -1164,7 +1164,7 @@ private:
       unmap_image<Tag>(ctx_, object->image);
     }
     if constexpr (os::can_provide_libraries<Tag>) {
-      const reloco::value_ref<context_type> ctx = ctx_;
+      const reloco::value_ref<const context_type> ctx = ctx_;
       provided_.retain([ctx](const provided_record &record) noexcept {
         if (record.object != no_object) {
           return true;
@@ -3342,7 +3342,7 @@ private:
     }
   }
 
-  reloco::value_ref<context_type> ctx_;
+  reloco::value_ref<const context_type> ctx_;
   reloco::allocator_ref alloc_{};
   loader_options options_{};
   bool secure_ = false; ///< Secure mode: `options_.secure`, or the backend says the process is privileged.
@@ -3441,8 +3441,8 @@ public:
     typename state_cell::ref_guard borrowed_;
   };
 
-  loader(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND,
-         loader_options options RELOCO_LIFETIMEBOUND) noexcept
+  loader(reloco::value_ref<const context_type> ctx RELOCO_LIFETIMEBOUND,
+         reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, loader_options options RELOCO_LIFETIMEBOUND) noexcept
       : alloc_(alloc), gate_(ctx), state_(ctx, std::in_place, ctx, gate_, alloc, options, registration_of(*this)) {}
   loader(const loader &) = delete;
   loader(loader &&) = delete;

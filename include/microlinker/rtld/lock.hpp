@@ -70,7 +70,7 @@ public:
   using traits = os::os_backend_traits<Tag>;
   using context_type = typename traits::context_type;
 
-  explicit loader_lock(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND) noexcept : ctx_(ctx) {}
+  explicit loader_lock(reloco::value_ref<const context_type> ctx RELOCO_LIFETIMEBOUND) noexcept : ctx_(ctx) {}
   loader_lock(const loader_lock &) = delete;
   loader_lock(loader_lock &&) = delete;
   loader_lock &operator=(const loader_lock &) = delete;
@@ -183,7 +183,7 @@ private:
     saved_ = saved;
   }
 
-  reloco::value_ref<context_type> ctx_;
+  reloco::value_ref<const context_type> ctx_;
   mutable os::wait_word state_{unlocked};
   mutable std::atomic<unsigned long> owner_{0};
   /// Recursion depth.
@@ -234,7 +234,7 @@ public:
   using context_type = typename os::os_backend_traits<Tag>::context_type;
 
   template <typename... Args>
-  explicit loader_mutex(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND, Args &&...args) noexcept
+  explicit loader_mutex(reloco::value_ref<const context_type> ctx RELOCO_LIFETIMEBOUND, Args &&...args) noexcept
       : lock_(ctx), value_(std::forward<Args>(args)...) {}
   loader_mutex(const loader_mutex &) = delete;
   loader_mutex(loader_mutex &&) = delete;
@@ -299,7 +299,7 @@ public:
   using traits = os::os_backend_traits<Tag>;
   using context_type = typename traits::context_type;
 
-  explicit lookup_gate(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND) noexcept : ctx_(ctx) {}
+  explicit lookup_gate(reloco::value_ref<const context_type> ctx RELOCO_LIFETIMEBOUND) noexcept : ctx_(ctx) {}
   lookup_gate(const lookup_gate &) = delete;
   lookup_gate(lookup_gate &&) = delete;
   lookup_gate &operator=(const lookup_gate &) = delete;
@@ -348,7 +348,7 @@ private:
     }
   }
 
-  reloco::value_ref<context_type> ctx_;
+  reloco::value_ref<const context_type> ctx_;
   mutable os::wait_word readers_{0};
   mutable os::wait_word writing_{0};
   /// Nesting of the writer's windows.

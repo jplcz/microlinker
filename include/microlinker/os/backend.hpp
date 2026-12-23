@@ -19,8 +19,9 @@
  * - an empty tag names the backend;
  * - `os_backend_traits<Tag>` declares `context_type` (the backend's state, held by value by its owner) and
  *   `file_type` (an open-file handle), and provides static operations;
- * - mutating operations take `reloco::value_ref<context_type>`, read-only ones
- *   `reloco::value_ref<const context_type>`.
+ * - every operation takes the context shared, as `reloco::value_ref<const context_type>` (Rust's `&self`): the
+ *   loader, its locks and its heap all hold it at once, from any thread, so the context is Sync and whatever it
+ *   changes sits in an atomic or a lock (`ctx` and `cctx` below are the same type).
  *
  * Addresses are integers (`address_range`), not pointers: the backend may manage memory the loader cannot touch
  * directly yet, and a homebrew kernel may load images into another address space.
@@ -30,42 +31,54 @@
  * | Operation | Purpose |
  * |---|---|
  * | `page_size(cctx) -> std::size_t` | Mapping granularity |
- * | `try_allocate(ctx, size, alignment, protection, name) -> result<address_range>` | New zeroed memory anywhere (Haiku `create_area(B_ANY_ADDRESS)`, `mmap`) |
- * | `release(ctx, range) -> void` | Free memory from `try_allocate` |
- * | `try_reserve(ctx, size, alignment) -> result<address_range>` | Keep an address range free for exact placements; no memory, nothing accessible (Haiku `_kern_reserve_address_range`, `mmap(PROT_NONE)`) |
- * | `try_allocate_at(ctx, range, protection, name) -> result<void>` | New zeroed memory at exactly `range`, inside a reservation (`create_area(B_EXACT_ADDRESS)`, `mmap(MAP_FIXED)`) |
- * | `unreserve(ctx, range) -> void` | Give back a reservation together with everything allocated or mapped inside it |
- * | `try_open(ctx, path) -> result<file_type>` | Open an image file by path |
- * | `try_file_size(ctx, file) -> result<std::uint64_t>` | Size of an open file |
- * | `try_read(ctx, file, offset, out) -> result<std::size_t>` | Read up to `out.size()` bytes at `offset` |
- * | `close(ctx, file) -> void` | Close an open file |
- * | `try_set_thread_pointer(ctx, address) -> result<void>` | Install the calling thread's TLS thread pointer (a register write, `arch_prctl`, `set_thread_area`, ...) |
- * | `debug_write(ctx, text) -> void` | Write diagnostics text (a console, serial port or kernel log); may drop it |
- * | `terminate(ctx, status) -> void` | End the process after a fatal error; `[[noreturn]]` |
+ * | `try_allocate(ctx, size, alignment, protection, name) -> result<address_range>` | New zeroed memory anywhere (Haiku
+ * `create_area(B_ANY_ADDRESS)`, `mmap`) | | `release(ctx, range) -> void` | Free memory from `try_allocate` | |
+ * `try_reserve(ctx, size, alignment) -> result<address_range>` | Keep an address range free for exact placements; no
+ * memory, nothing accessible (Haiku `_kern_reserve_address_range`, `mmap(PROT_NONE)`) | | `try_allocate_at(ctx, range,
+ * protection, name) -> result<void>` | New zeroed memory at exactly `range`, inside a reservation
+ * (`create_area(B_EXACT_ADDRESS)`, `mmap(MAP_FIXED)`) | | `unreserve(ctx, range) -> void` | Give back a reservation
+ * together with everything allocated or mapped inside it | | `try_open(ctx, path) -> result<file_type>` | Open an image
+ * file by path | | `try_file_size(ctx, file) -> result<std::uint64_t>` | Size of an open file | | `try_read(ctx, file,
+ * offset, out) -> result<std::size_t>` | Read up to `out.size()` bytes at `offset` | | `close(ctx, file) -> void` |
+ * Close an open file | | `try_set_thread_pointer(ctx, address) -> result<void>` | Install the calling thread's TLS
+ * thread pointer (a register write, `arch_prctl`, `set_thread_area`, ...) | | `debug_write(ctx, text) -> void` | Write
+ * diagnostics text (a console, serial port or kernel log); may drop it | | `terminate(ctx, status) -> void` | End the
+ * process after a fatal error; `[[noreturn]]` |
  *
  * Optional operations are detected at compile time. Omit one entirely rather than stubbing it to fail, so that
  * "unsupported" and "failed this time" stay distinguishable (CODING_STANDARDS 7.7):
  *
  * | Operation | Concept | Purpose |
  * |---|---|---|
- * | `try_map_file(ctx, file, offset, range, protection, name) -> result<void>` | `can_map_file` | Map file pages at exactly `range`, inside a reservation, instead of copying (Haiku `_kern_map_file(B_EXACT_ADDRESS)`) |
- * | `try_protect(ctx, range, protection) -> result<void>` | `can_change_protection` | Change the access of memory already allocated or mapped (`mprotect`, Haiku `_kern_set_memory_protection`) |
- * | `try_register_image(ctx, info) -> result<image_handle_type>` and `unregister_image(ctx, handle) -> void` | `can_register_images` | Tell the kernel about a loaded image (as Haiku does) |
- * | `preloaded_image_count(cctx) -> std::size_t` and `try_preloaded_image(cctx, index) -> result<preloaded_image>` | `can_query_preloaded_images` | Images the kernel mapped before the loader ran: the application, the loader itself, preloaded libraries, a vDSO |
- * | `try_attach_shared_relro(ctx, key, range) -> result<bool>` and `try_publish_shared_relro(ctx, key, range) -> result<void>` | `can_share_relro` | Reuse one relocated copy of an image's RELRO pages across processes |
- * | `query_cpu_features(cctx) -> cpu_features` | `can_query_cpu_features` | The CPU's capability bits (Linux `AT_HWCAP` / `AT_HWCAP2`), passed to IFUNC resolvers |
- * | `try_provide_library(ctx, name) -> result<provided_library<file_type, library_handle_type>>`, `release_library(ctx, handle) -> void` and `library_service_forked(ctx, libraries) -> void` | `can_provide_libraries` | A service that loads or fetches libraries on demand (over IPC, from the network, ...) instead of, or before, the file system |
- * | `try_file_identity(ctx, file) -> result<file_identity>` | `can_identify_files` | Which file an open file is (device and inode), so one file reached by two names (symlinks, hard links) is loaded once |
- * | `is_secure(cctx) -> bool` | `can_query_security` | The process runs with more privilege than its invoker (setuid / setgid, Linux `AT_SECURE`): the loader then trusts only system directories (secure mode) |
- * | `static constexpr std::size_t namespace_limit` | `can_isolate_namespaces` | Link-map namespaces (`dlmopen`): how many may exist at once, the base one included. Without it, only the base namespace exists |
+ * | `try_map_file(ctx, file, offset, range, protection, name) -> result<void>` | `can_map_file` | Map file pages at
+ * exactly `range`, inside a reservation, instead of copying (Haiku `_kern_map_file(B_EXACT_ADDRESS)`) | |
+ * `try_protect(ctx, range, protection) -> result<void>` | `can_change_protection` | Change the access of memory already
+ * allocated or mapped (`mprotect`, Haiku `_kern_set_memory_protection`) | | `try_register_image(ctx, info) ->
+ * result<image_handle_type>` and `unregister_image(ctx, handle) -> void` | `can_register_images` | Tell the kernel
+ * about a loaded image (as Haiku does) | | `preloaded_image_count(cctx) -> std::size_t` and `try_preloaded_image(cctx,
+ * index) -> result<preloaded_image>` | `can_query_preloaded_images` | Images the kernel mapped before the loader ran:
+ * the application, the loader itself, preloaded libraries, a vDSO | | `try_attach_shared_relro(ctx, key, range) ->
+ * result<bool>` and `try_publish_shared_relro(ctx, key, range) -> result<void>` | `can_share_relro` | Reuse one
+ * relocated copy of an image's RELRO pages across processes | | `query_cpu_features(cctx) -> cpu_features` |
+ * `can_query_cpu_features` | The CPU's capability bits (Linux `AT_HWCAP` / `AT_HWCAP2`), passed to IFUNC resolvers | |
+ * `try_provide_library(ctx, name) -> result<provided_library<file_type, library_handle_type>>`, `release_library(ctx,
+ * handle) -> void` and `library_service_forked(ctx, libraries) -> void` | `can_provide_libraries` | A service that
+ * loads or fetches libraries on demand (over IPC, from the network, ...) instead of, or before, the file system | |
+ * `try_file_identity(ctx, file) -> result<file_identity>` | `can_identify_files` | Which file an open file is (device
+ * and inode), so one file reached by two names (symlinks, hard links) is loaded once | | `is_secure(cctx) -> bool` |
+ * `can_query_security` | The process runs with more privilege than its invoker (setuid / setgid, Linux `AT_SECURE`):
+ * the loader then trusts only system directories (secure mode) | | `static constexpr std::size_t namespace_limit` |
+ * `can_isolate_namespaces` | Link-map namespaces (`dlmopen`): how many may exist at once, the base one included.
+ * Without it, only the base namespace exists |
  *
  * Memory is created with its access, as kernels that only have "create an area" and "map a file" calls (Haiku)
  * need. A reservation holds no memory: it only keeps a range free for one image's segments, and the only thing the
  * loader does with it is place memory at exact addresses inside it (`try_allocate_at`, `try_map_file`, the
  * `MAP_FIXED` / `B_EXACT_ADDRESS` equivalents) and give it back (`unreserve`). It never changes the access of the
- * reservation itself: `try_protect` applies only to memory placed in it. Changing access afterwards is optional (`can_change_protection`). Without it, RELRO stays writable,
- * objects with text relocations are refused, and an image can be loaded only if every segment that is not
- * writable is mapped from the file (`can_map_file`) and has no zero-filled tail in its last file page.
+ * reservation itself: `try_protect` applies only to memory placed in it. Changing access afterwards is optional
+ * (`can_change_protection`). Without it, RELRO stays writable, objects with text relocations are refused, and an image
+ * can be loaded only if every segment that is not writable is mapped from the file (`can_map_file`) and has no
+ * zero-filled tail in its last file page.
  *
  * Region names: `try_allocate`, `try_allocate_at` and `try_map_file` take a `name` saying what the memory holds
  * (a library's file name and segment, the loader heap), for systems that name memory regions (Haiku areas, Linux
@@ -223,7 +236,7 @@ concept os_backend =
     } &&
     // Every thread reaches the context: through the loader's hooks, its lock and its heap (Rust: `Context: Sync`).
     reloco::is_sync_v<typename os_backend_traits<Tag>::context_type> &&
-    requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx,
+    requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx,
              reloco::value_ref<const typename os_backend_traits<Tag>::context_type> cctx,
              typename os_backend_traits<Tag>::file_type file, std::size_t size, std::uint64_t offset,
              address_range range, memory_protection protection, reloco::string_view path, reloco::span<std::byte> out,
@@ -266,24 +279,21 @@ concept os_backend =
  * readers only.
  */
 template <typename Tag>
-concept can_mask_signals =
-    os_backend<Tag> &&
-    requires { typename os_backend_traits<Tag>::signal_mask_type; } &&
-    requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx,
-             typename os_backend_traits<Tag>::signal_mask_type saved) {
-      {
-        os_backend_traits<Tag>::block_signals(ctx)
-      } noexcept -> std::same_as<typename os_backend_traits<Tag>::signal_mask_type>;
-      { os_backend_traits<Tag>::restore_signals(ctx, saved) } noexcept -> std::same_as<void>;
-    };
+concept can_mask_signals = os_backend<Tag> && requires { typename os_backend_traits<Tag>::signal_mask_type; } &&
+                           requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx,
+                                    typename os_backend_traits<Tag>::signal_mask_type saved) {
+                             {
+                               os_backend_traits<Tag>::block_signals(ctx)
+                             } noexcept -> std::same_as<typename os_backend_traits<Tag>::signal_mask_type>;
+                             { os_backend_traits<Tag>::restore_signals(ctx, saved) } noexcept -> std::same_as<void>;
+                           };
 
 /** @brief The backend can map file pages directly into a reservation. */
 template <typename Tag>
 concept can_map_file =
-    os_backend<Tag> &&
-    requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx,
-             typename os_backend_traits<Tag>::file_type file, std::uint64_t offset, address_range range,
-             memory_protection protection, reloco::string_view name) {
+    os_backend<Tag> && requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx,
+                                typename os_backend_traits<Tag>::file_type file, std::uint64_t offset,
+                                address_range range, memory_protection protection, reloco::string_view name) {
       {
         os_backend_traits<Tag>::try_map_file(ctx, file, offset, range, protection, name)
       } noexcept -> std::same_as<reloco::result<void>>;
@@ -375,7 +385,7 @@ private:
 template <typename Tag>
 concept can_provide_libraries =
     os_backend<Tag> && requires { typename os_backend_traits<Tag>::library_handle_type; } &&
-    requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx, reloco::string_view name,
+    requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx, reloco::string_view name,
              typename os_backend_traits<Tag>::library_handle_type handle,
              const loaded_libraries<typename os_backend_traits<Tag>::library_handle_type> &libraries) {
       {
@@ -389,7 +399,7 @@ concept can_provide_libraries =
 /** @brief Memory access can be changed after the memory was created (RELRO, text relocations). */
 template <typename Tag>
 concept can_change_protection =
-    os_backend<Tag> && requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx,
+    os_backend<Tag> && requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx,
                                 address_range range, memory_protection protection) {
       { os_backend_traits<Tag>::try_protect(ctx, range, protection) } noexcept -> std::same_as<reloco::result<void>>;
     };
@@ -402,7 +412,7 @@ concept can_change_protection =
  */
 template <typename Tag>
 concept can_identify_files =
-    os_backend<Tag> && requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx,
+    os_backend<Tag> && requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx,
                                 typename os_backend_traits<Tag>::file_type file) {
       { os_backend_traits<Tag>::try_file_identity(ctx, file) } noexcept -> std::same_as<reloco::result<file_identity>>;
     };
@@ -410,9 +420,8 @@ concept can_identify_files =
 /** @brief The kernel wants to know about every image the loader maps (Haiku-style image registration). */
 template <typename Tag>
 concept can_register_images =
-    os_backend<Tag> &&
-    requires { typename os_backend_traits<Tag>::image_handle_type; } &&
-    requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx, const image_info &info,
+    os_backend<Tag> && requires { typename os_backend_traits<Tag>::image_handle_type; } &&
+    requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx, const image_info &info,
              typename os_backend_traits<Tag>::image_handle_type handle) {
       {
         os_backend_traits<Tag>::try_register_image(ctx, info)
@@ -490,10 +499,11 @@ concept can_query_preloaded_images =
  */
 template <typename Tag>
 concept can_share_relro =
-    os_backend<Tag> &&
-    requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx, const relro_key &key,
-             address_range range) {
-      { os_backend_traits<Tag>::try_attach_shared_relro(ctx, key, range) } noexcept -> std::same_as<reloco::result<bool>>;
+    os_backend<Tag> && requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx,
+                                const relro_key &key, address_range range) {
+      {
+        os_backend_traits<Tag>::try_attach_shared_relro(ctx, key, range)
+      } noexcept -> std::same_as<reloco::result<bool>>;
       {
         os_backend_traits<Tag>::try_publish_shared_relro(ctx, key, range)
       } noexcept -> std::same_as<reloco::result<void>>;

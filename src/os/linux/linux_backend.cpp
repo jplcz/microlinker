@@ -424,7 +424,7 @@ reloco::result<traits::context_type> traits::try_create_context(reloco::span<con
 #endif
   context.secure = getauxval(AT_SECURE) != 0U;
   if (auxv_has(auxv, AT_EXECFD)) {
-    context.exec_fd = RELOCO_TRY(reloco::try_from<int>(getauxval(AT_EXECFD)));
+    context.exec_file = exec_file_slot(RELOCO_TRY(reloco::try_from<int>(getauxval(AT_EXECFD))));
   }
   if (!is_power_of_two(context.page_size)) {
     return reloco::unexpected(reloco::error::invalid_state);
@@ -460,20 +460,19 @@ cpu_features traits::query_cpu_features(reloco::value_ref<const context_type> ct
 
 bool traits::is_secure(reloco::value_ref<const context_type> ctx) noexcept { return ctx->secure; }
 
-reloco::result<file_identity> traits::try_file_identity(reloco::value_ref<context_type> /*ctx*/,
+reloco::result<file_identity> traits::try_file_identity(reloco::value_ref<const context_type> /*ctx*/,
                                                         file_type file) noexcept {
   const struct statx info = RELOCO_TRY(sys_statx(file.fd));
   return file_identity{.device = (std::uint64_t{info.stx_dev_major} << 32U) | std::uint64_t{info.stx_dev_minor},
                        .object = std::uint64_t{info.stx_ino}};
 }
 
-reloco::result<traits::file_type> traits::try_take_exec_file(reloco::value_ref<context_type> ctx) noexcept {
-  if (ctx->exec_fd < 0) {
+reloco::result<traits::file_type> traits::try_take_exec_file(reloco::value_ref<const context_type> ctx) noexcept {
+  const int fd = ctx->exec_file.take();
+  if (fd < 0) {
     return reloco::unexpected(reloco::error::not_found);
   }
-  const file_type file{.fd = ctx->exec_fd};
-  ctx->exec_fd = -1;
-  return file;
+  return file_type{.fd = fd};
 }
 
 namespace {
@@ -597,7 +596,7 @@ void sys_publish(const reloco::array<char, PATH_MAX> &temporary, const reloco::a
 
 } // namespace
 
-reloco::result<bool> traits::try_attach_shared_relro(reloco::value_ref<context_type> ctx, const relro_key &key,
+reloco::result<bool> traits::try_attach_shared_relro(reloco::value_ref<const context_type> ctx, const relro_key &key,
                                                      address_range range) noexcept {
   const std::size_t page = ctx->page_size;
   if ((range.base & (page - 1U)) != 0U || (range.size & (page - 1U)) != 0U || range.size == 0U) {
@@ -628,7 +627,7 @@ reloco::result<bool> traits::try_attach_shared_relro(reloco::value_ref<context_t
   return true; // a copy exists, whether or not it was usable: it is not published again
 }
 
-reloco::result<void> traits::try_publish_shared_relro(reloco::value_ref<context_type> ctx, const relro_key &key,
+reloco::result<void> traits::try_publish_shared_relro(reloco::value_ref<const context_type> ctx, const relro_key &key,
                                                       address_range range) noexcept {
   const relro_path path(*ctx, key, range.size, false);
   const relro_path temporary(*ctx, key, range.size, true);
@@ -706,7 +705,7 @@ reloco::result<address_range> try_map_aligned(std::size_t page, std::size_t size
 
 } // namespace
 
-reloco::result<address_range> traits::try_allocate(reloco::value_ref<context_type> ctx, std::size_t size,
+reloco::result<address_range> traits::try_allocate(reloco::value_ref<const context_type> ctx, std::size_t size,
                                                    std::size_t alignment, memory_protection protection,
                                                    reloco::string_view name) noexcept {
   const address_range range = RELOCO_TRY(try_map_aligned(ctx->page_size, size, alignment, to_prot(protection)));
@@ -714,17 +713,17 @@ reloco::result<address_range> traits::try_allocate(reloco::value_ref<context_typ
   return range;
 }
 
-void traits::release(reloco::value_ref<context_type> ctx, address_range range) noexcept {
+void traits::release(reloco::value_ref<const context_type> ctx, address_range range) noexcept {
   static_cast<void>(ctx); // Unmapping needs no backend state.
   sys_munmap(range.base, range.size);
 }
 
-reloco::result<address_range> traits::try_reserve(reloco::value_ref<context_type> ctx, std::size_t size,
+reloco::result<address_range> traits::try_reserve(reloco::value_ref<const context_type> ctx, std::size_t size,
                                                   std::size_t alignment) noexcept {
   return try_map_aligned(ctx->page_size, size, alignment, PROT_NONE);
 }
 
-reloco::result<void> traits::try_allocate_at(reloco::value_ref<context_type> ctx, address_range range,
+reloco::result<void> traits::try_allocate_at(reloco::value_ref<const context_type> ctx, address_range range,
                                              memory_protection protection, reloco::string_view name) noexcept {
   const std::size_t mask = ctx->page_size - 1U;
   if (range.size == 0U || (range.base & mask) != 0U || (range.size & mask) != 0U) {
@@ -735,18 +734,18 @@ reloco::result<void> traits::try_allocate_at(reloco::value_ref<context_type> ctx
   return {};
 }
 
-void traits::unreserve(reloco::value_ref<context_type> ctx, address_range range) noexcept {
+void traits::unreserve(reloco::value_ref<const context_type> ctx, address_range range) noexcept {
   static_cast<void>(ctx); // One munmap drops the reservation and everything mapped in it.
   sys_munmap(range.base, range.size);
 }
 
-reloco::result<void> traits::try_protect(reloco::value_ref<context_type> ctx, address_range range,
+reloco::result<void> traits::try_protect(reloco::value_ref<const context_type> ctx, address_range range,
                                          memory_protection protection) noexcept {
   static_cast<void>(ctx); // The protection change needs no backend state.
   return sys_mprotect(range, to_prot(protection));
 }
 
-reloco::result<traits::file_type> traits::try_open(reloco::value_ref<context_type> ctx,
+reloco::result<traits::file_type> traits::try_open(reloco::value_ref<const context_type> ctx,
                                                    reloco::string_view path) noexcept {
   static_cast<void>(ctx); // Opening a file needs no backend state.
   if (path.empty() || path.size() > max_path_length) {
@@ -764,12 +763,13 @@ reloco::result<traits::file_type> traits::try_open(reloco::value_ref<context_typ
   return file_type{.fd = fd};
 }
 
-reloco::result<std::uint64_t> traits::try_file_size(reloco::value_ref<context_type> ctx, file_type file) noexcept {
+reloco::result<std::uint64_t> traits::try_file_size(reloco::value_ref<const context_type> ctx,
+                                                    file_type file) noexcept {
   static_cast<void>(ctx); // fstat needs no backend state.
   return sys_file_size(file.fd);
 }
 
-reloco::result<std::size_t> traits::try_read(reloco::value_ref<context_type> ctx, file_type file,
+reloco::result<std::size_t> traits::try_read(reloco::value_ref<const context_type> ctx, file_type file,
                                              std::uint64_t offset, reloco::span<std::byte> out) noexcept {
   static_cast<void>(ctx); // pread needs no backend state.
   if (out.empty()) {
@@ -778,14 +778,14 @@ reloco::result<std::size_t> traits::try_read(reloco::value_ref<context_type> ctx
   return sys_pread(file.fd, out, offset);
 }
 
-void traits::close(reloco::value_ref<context_type> ctx, file_type file) noexcept {
+void traits::close(reloco::value_ref<const context_type> ctx, file_type file) noexcept {
   static_cast<void>(ctx); // close needs no backend state.
   // A read-only descriptor has no buffered data to lose, so a failed close needs no handling.
   sys_close(file.fd);
 }
 
-reloco::result<void> traits::try_map_file(reloco::value_ref<context_type> ctx, file_type file, std::uint64_t offset,
-                                          address_range range, memory_protection protection,
+reloco::result<void> traits::try_map_file(reloco::value_ref<const context_type> ctx, file_type file,
+                                          std::uint64_t offset, address_range range, memory_protection protection,
                                           reloco::string_view name) noexcept {
   static_cast<void>(name); // Linux lists file mappings by their file; only anonymous memory takes a name.
   const std::size_t page = ctx->page_size;
@@ -796,13 +796,13 @@ reloco::result<void> traits::try_map_file(reloco::value_ref<context_type> ctx, f
   return sys_mmap_file(file.fd, offset, range, to_prot(protection));
 }
 
-reloco::result<void> traits::try_set_thread_pointer(reloco::value_ref<context_type> ctx,
+reloco::result<void> traits::try_set_thread_pointer(reloco::value_ref<const context_type> ctx,
                                                     unsigned long address) noexcept {
   static_cast<void>(ctx); // Installing the thread pointer needs no backend state.
   return sys_set_thread_pointer(address);
 }
 
-void traits::debug_write(reloco::value_ref<context_type> ctx, reloco::string_view text) noexcept {
+void traits::debug_write(reloco::value_ref<const context_type> ctx, reloco::string_view text) noexcept {
   static_cast<void>(ctx); // Writing to standard error needs no backend state.
   reloco::string_view rest = text;
   while (!rest.empty()) {
@@ -818,7 +818,7 @@ void traits::debug_write(reloco::value_ref<context_type> ctx, reloco::string_vie
   }
 }
 
-void traits::terminate(reloco::value_ref<context_type> ctx, int status) noexcept {
+void traits::terminate(reloco::value_ref<const context_type> ctx, int status) noexcept {
   static_cast<void>(ctx); // exit_group needs no backend state.
   sys_exit_group(status);
 }
@@ -838,17 +838,17 @@ constexpr std::uint64_t asynchronous_signals =
 
 } // namespace
 
-void traits::wait(reloco::value_ref<context_type> ctx, const wait_word &word, std::uint32_t expected) noexcept {
+void traits::wait(reloco::value_ref<const context_type> ctx, const wait_word &word, std::uint32_t expected) noexcept {
   static_cast<void>(ctx); // Futexes need no backend state.
   sys_futex(word, FUTEX_WAIT_PRIVATE, expected);
 }
 
-void traits::wake_one(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept {
+void traits::wake_one(reloco::value_ref<const context_type> ctx, const wait_word &word) noexcept {
   static_cast<void>(ctx);
   sys_futex(word, FUTEX_WAKE_PRIVATE, 1U);
 }
 
-void traits::wake_all(reloco::value_ref<context_type> ctx, const wait_word &word) noexcept {
+void traits::wake_all(reloco::value_ref<const context_type> ctx, const wait_word &word) noexcept {
   static_cast<void>(ctx);
   sys_futex(word, FUTEX_WAKE_PRIVATE, 0x7fffffffU); // INT_MAX: every waiter
 }
@@ -858,12 +858,12 @@ unsigned long traits::current_thread(reloco::value_ref<const context_type> ctx) 
   return sys_gettid();
 }
 
-traits::signal_mask_type traits::block_signals(reloco::value_ref<context_type> ctx) noexcept {
+traits::signal_mask_type traits::block_signals(reloco::value_ref<const context_type> ctx) noexcept {
   static_cast<void>(ctx);
   return signal_mask_type{.bits = sys_sigprocmask(signal_block, asynchronous_signals)};
 }
 
-void traits::restore_signals(reloco::value_ref<context_type> ctx, signal_mask_type saved) noexcept {
+void traits::restore_signals(reloco::value_ref<const context_type> ctx, signal_mask_type saved) noexcept {
   static_cast<void>(ctx);
   static_cast<void>(sys_sigprocmask(signal_setmask, saved.bits));
 }

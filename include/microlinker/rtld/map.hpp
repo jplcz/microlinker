@@ -128,7 +128,7 @@ template <typename Tag> class reservation_guard {
 public:
   using traits = os::os_backend_traits<Tag>;
 
-  reservation_guard(reloco::value_ref<typename traits::context_type> ctx RELOCO_LIFETIMEBOUND,
+  reservation_guard(reloco::value_ref<const typename traits::context_type> ctx RELOCO_LIFETIMEBOUND,
                     os::address_range range) noexcept
       : ctx_(ctx), range_(range) {}
   reservation_guard(const reservation_guard &) = delete;
@@ -144,16 +144,17 @@ public:
   void commit() && noexcept { committed_ = true; }
 
 private:
-  reloco::value_ref<typename traits::context_type> ctx_;
+  reloco::value_ref<const typename traits::context_type> ctx_;
   os::address_range range_{};
   bool committed_ = false;
 };
 
 /// Reads `out.size()` bytes of `file` at `offset`, looping over short reads.
 template <typename Tag>
-[[nodiscard]] reloco::result<void> try_read_exact(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
-                                                  typename os::os_backend_traits<Tag>::file_type file,
-                                                  unsigned long offset, reloco::span<std::byte> out) noexcept {
+[[nodiscard]] reloco::result<void>
+try_read_exact(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
+               typename os::os_backend_traits<Tag>::file_type file, unsigned long offset,
+               reloco::span<std::byte> out) noexcept {
   std::size_t done = 0;
   while (done < out.size()) {
     const reloco::span<std::byte> rest = RELOCO_TRY(out.try_subspan(done));
@@ -320,7 +321,7 @@ try_adopt_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::con
 template <typename Tag>
   requires os::os_backend<Tag>
 [[nodiscard]] reloco::result<mapped_image>
-try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
+try_map_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
               typename os::os_backend_traits<Tag>::file_type file, const elf::elf_file &elf,
               reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, reloco::string_view name = {}) noexcept {
   using traits = os::os_backend_traits<Tag>;
@@ -484,8 +485,9 @@ namespace detail {
 
 template <typename Tag>
   requires os::can_change_protection<Tag>
-[[nodiscard]] reloco::result<void> try_protect_relro_now(
-    reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image) noexcept {
+[[nodiscard]] reloco::result<void>
+try_protect_relro_now(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
+                      mapped_image &image) noexcept {
   using traits = os::os_backend_traits<Tag>;
   if (image.relro.size == 0U) {
     return {};
@@ -550,8 +552,9 @@ template <typename Tag>
  */
 template <typename Tag>
   requires os::os_backend<Tag>
-[[nodiscard]] reloco::result<void> try_protect_relro(
-    reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image) noexcept {
+[[nodiscard]] reloco::result<void>
+try_protect_relro(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
+                  mapped_image &image) noexcept {
   if constexpr (os::can_change_protection<Tag>) {
     return detail::try_protect_relro_now<Tag>(ctx, image);
   } else {
@@ -566,8 +569,8 @@ namespace detail {
 template <typename Tag>
   requires os::can_change_protection<Tag>
 [[nodiscard]] reloco::result<void>
-try_set_text_writable_now(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image,
-                      bool writable) noexcept {
+try_set_text_writable_now(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
+                          mapped_image &image, bool writable) noexcept {
   using traits = os::os_backend_traits<Tag>;
   const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(ctx));
   const unsigned long load_bias = image.load_bias; // read before the segments are borrowed to change them
@@ -602,8 +605,8 @@ try_set_text_writable_now(reloco::value_ref<typename os::os_backend_traits<Tag>:
 template <typename Tag>
   requires os::os_backend<Tag>
 [[nodiscard]] reloco::result<void>
-try_set_text_writable(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image,
-                      bool writable) noexcept {
+try_set_text_writable(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
+                      mapped_image &image, bool writable) noexcept {
   if constexpr (os::can_change_protection<Tag>) {
     return detail::try_set_text_writable_now<Tag>(ctx, image, writable);
   } else {
@@ -617,7 +620,7 @@ try_set_text_writable(reloco::value_ref<typename os::os_backend_traits<Tag>::con
 /** @brief Unmaps an image mapped by `try_map_image`. */
 template <typename Tag>
   requires os::os_backend<Tag>
-void unmap_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
+void unmap_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
                  const mapped_image &image) noexcept {
   if (!image.adopted) {
     os::os_backend_traits<Tag>::unreserve(ctx, image.reservation); // with every segment placed in it

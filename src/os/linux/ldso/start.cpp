@@ -26,6 +26,8 @@
 #include <microlinker/rtld_abi.h>
 
 #include <reloco/array.hpp>
+#include <reloco/lifetime.hpp>
+#include <reloco/optional.hpp>
 #include <reloco/span.hpp>
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
@@ -35,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#include <utility>
 
 // The entry stubs: the initial stack pointer and a two-word slot to microlinker_ldso_start, which returns the
 // entry point and fills the slot with the program's stack pointer (the kernel's, or past the loader's own argv[0]
@@ -171,21 +174,24 @@ constexpr unsigned long at_phdr = 3;
 constexpr unsigned long at_phnum = 5;
 constexpr unsigned long at_entry = 9;
 
-
-/// The NUL-terminated string at `text`, bounded.
-reloco::string_view c_string(const char *text) noexcept {
+/// The NUL-terminated string at `text`, bounded; empty for null. The string lives as long as the process.
+RELOCO_UNSAFE("callers pass null or a NUL-terminated string that lives as long as the process")
+RELOCO_UNBOUND_RESULT reloco::string_view c_string(const char *text) noexcept {
   if (text == nullptr) {
     return {};
   }
-  std::size_t length = 0;
-  while (length < 65536U && text[length] != '\0') {
-    ++length;
+  RELOCO_UNSAFE("text is a NUL-terminated string (this function's contract): the loop stops at its NUL") {
+    std::size_t length = 0;
+    while (length < 65536U && text[length] != '\0') {
+      ++length;
+    }
+    return reloco::string_view(reloco::span<const char>(text, length));
   }
-  return reloco::string_view(reloco::span<const char>(text, length));
 }
 
 /// The program's `PT_INTERP` string (the path the kernel found the loader by), from the program headers at
 /// `phdr` (`AT_PHDR`, `phnum` of them); empty if there is none.
+RELOCO_UNSAFE("callers pass AT_PHDR and AT_PHNUM of the program the kernel mapped, which stays mapped")
 reloco::string_view interpreter_path(unsigned long phdr, unsigned long phnum) noexcept {
   constexpr bool elf64 = sizeof(unsigned long) == 8U;
   constexpr unsigned long entry_size = elf64 ? 56U : 32U;
@@ -197,8 +203,12 @@ reloco::string_view interpreter_path(unsigned long phdr, unsigned long phnum) no
   bool has_bias = false;
   for (unsigned long index = 0; index < phnum; ++index) {
     const unsigned long entry = phdr + (index * entry_size);
-    const std::uint32_t type = *std::bit_cast<const std::uint32_t *>(entry);
-    const unsigned long vaddr = *std::bit_cast<const unsigned long *>(entry + vaddr_at);
+    std::uint32_t type = 0;
+    unsigned long vaddr = 0;
+    RELOCO_UNSAFE("entry is one of the phnum program headers at phdr (this function's contract)") {
+      type = *std::bit_cast<const std::uint32_t *>(entry);
+      vaddr = *std::bit_cast<const unsigned long *>(entry + vaddr_at);
+    }
     if (type == pt_phdr) {
       bias = phdr - vaddr;
       has_bias = true;
@@ -206,21 +216,101 @@ reloco::string_view interpreter_path(unsigned long phdr, unsigned long phnum) no
       interp = vaddr;
     }
   }
-  return has_bias && interp != 0U ? c_string(std::bit_cast<const char *>(bias + interp)) : reloco::string_view();
+  if (!has_bias || interp == 0U) {
+    return {};
+  }
+  RELOCO_UNSAFE("PT_INTERP names a NUL-terminated string in the mapped program, which stays mapped") {
+    return c_string(std::bit_cast<const char *>(bias + interp));
+  }
 }
 
-/// The value of environment variable `name` in `envp`, empty if unset.
-reloco::string_view environment(char **envp, reloco::string_view name) noexcept {
-  for (char **entry = envp; *entry != nullptr; ++entry) {
-    const reloco::string_view text = c_string(*entry);
-    if (text.size() > name.size() && text.substr(0, name.size()) == name && text[name.size()] == '=') {
-      return text.substr(name.size() + 1U);
+/// The initial stack the kernel built: argc, argv[], NULL, envp[], NULL, auxv pairs up to AT_NULL. It and the
+/// strings it points to live as long as the process.
+class initial_stack {
+public:
+  /** @brief The stack at `sp`. */
+  RELOCO_UNSAFE("callers pass the stack pointer the kernel entered the process with")
+  RELOCO_UNBOUND_RESULT static initial_stack read(unsigned long *sp) noexcept {
+    RELOCO_UNSAFE("the kernel's initial stack layout: argc, argc pointers and a NULL, the environment pointers "
+                  "and a NULL, then auxiliary vector pairs up to AT_NULL") {
+      const auto argc = static_cast<std::size_t>(sp[0]);
+      char **const argv = std::bit_cast<char **>(sp + 1);
+      char **const envp = argv + argc + 1;
+      std::size_t environment_count = 0;
+      while (envp[environment_count] != nullptr) {
+        ++environment_count;
+      }
+      unsigned long *const auxv = std::bit_cast<unsigned long *>(envp + environment_count + 1);
+      std::size_t auxv_words = 0;
+      while (auxv[auxv_words] != at_null) {
+        auxv_words += 2U;
+      }
+      auxv_words += 2U;
+      const std::size_t stack_words = static_cast<std::size_t>(auxv + auxv_words - sp);
+      return initial_stack(reloco::span<unsigned long>(sp, stack_words), reloco::span<char *>(argv, argc),
+                           reloco::span<char *>(envp, environment_count),
+                           reloco::span<unsigned long>(auxv, auxv_words));
     }
   }
-  return {};
-}
 
-[[noreturn]] void die(traits::context_type &context, reloco::string_view message, reloco::string_view detail) {
+  [[nodiscard]] std::size_t argument_count() const noexcept { return arguments_.size(); }
+
+  /** @brief `argv[index]`; `index` must be below argument_count() (checked). */
+  [[nodiscard]] reloco::string_view argument(std::size_t index) const noexcept {
+    const char *const text = arguments_[index];
+    RELOCO_UNSAFE("argv's strings are the kernel's, on the initial stack, NUL-terminated") { return c_string(text); }
+  }
+
+  /** @brief The value of environment variable `name`, empty if unset. */
+  [[nodiscard]] reloco::string_view environment(reloco::string_view name) const noexcept {
+    for (const char *const entry : environment_) {
+      reloco::string_view text;
+      RELOCO_UNSAFE("envp's strings are the kernel's, on the initial stack, NUL-terminated") { text = c_string(entry); }
+      if (text.size() > name.size() && text.substr(0, name.size()) == name && text[name.size()] == '=') {
+        return text.substr(name.size() + 1U);
+      }
+    }
+    return {};
+  }
+
+  /** @brief The auxiliary vector, up to and with its AT_NULL pair. */
+  [[nodiscard]] reloco::span<unsigned long> auxv() const noexcept { return auxv_; }
+
+  /** @brief Drops argv[0], as when the loader runs the program it was given: the program's stack then starts one
+   *         word up, with argc one less in that word. */
+  void drop_first_argument() noexcept {
+    RELOCO_ASSERT(!arguments_.empty(), "initial_stack: no argument to drop");
+    stack_[1] = arguments_.size() - 1U;
+    stack_ = stack_.subspan(1);
+    arguments_ = arguments_.subspan(1);
+  }
+
+  /** @brief The address the program's stack starts at. */
+  [[nodiscard]] unsigned long stack_pointer() const noexcept { return std::bit_cast<unsigned long>(stack_.data()); }
+
+  /** @brief What initializers receive. */
+  [[nodiscard]] rtld::init_arguments init_arguments() const noexcept {
+    RELOCO_UNSAFE("init_arguments borrows argv and envp, which live as long as the process; both stay "
+                  "NULL-terminated on the stack") {
+      return rtld::init_arguments{
+          .argc = static_cast<int>(arguments_.size()), .argv = arguments_.data(), .envp = environment_.data()};
+    }
+  }
+
+private:
+  initial_stack(reloco::span<unsigned long> stack RELOCO_LIFETIMEBOUND,
+                reloco::span<char *> arguments RELOCO_LIFETIMEBOUND,
+                reloco::span<char *> environment RELOCO_LIFETIMEBOUND,
+                reloco::span<unsigned long> auxv RELOCO_LIFETIMEBOUND) noexcept
+      : stack_(stack), arguments_(arguments), environment_(environment), auxv_(auxv) {}
+
+  reloco::span<unsigned long> stack_;
+  reloco::span<char *> arguments_;
+  reloco::span<char *> environment_;
+  reloco::span<unsigned long> auxv_;
+};
+
+[[noreturn]] void die(const traits::context_type &context, reloco::string_view message, reloco::string_view detail) {
   traits::debug_write(reloco::value_ref(context), "microlinker: ");
   traits::debug_write(reloco::value_ref(context), message);
   traits::debug_write(reloco::value_ref(context), detail);
@@ -228,46 +318,51 @@ reloco::string_view environment(char **envp, reloco::string_view name) noexcept 
   traits::terminate(reloco::value_ref(context), 127);
 }
 
+/// A `T` made from `args` at `address`, which is never reused or freed.
+template <typename T, typename... Args>
+RELOCO_UNSAFE("callers pass writable memory for a T at address, aligned for it, that nothing else uses and that is "
+              "never freed")
+T &place_at(unsigned long address, Args &&...args) noexcept {
+  RELOCO_UNSAFE("this function's contract") {
+    return *new (std::bit_cast<void *>(address)) T(std::forward<Args>(args)...);
+  }
+}
+
 /// The loader `rtld_fini` finalizes; set just before the program starts.
+RELOCO_UNSAFE("points to the loader in the process state, which is never freed")
 constinit std::atomic<loader_type *> g_exit_loader{nullptr};
 
 /// Everything the loader keeps for the life of the process, in memory from the backend.
 struct process_state {
   traits::context_type context;
-  heap_type *heap = nullptr;
   reloco::allocator_ref heap_ref{}; ///< reloco's default allocator (`install_default_allocator`)
-  loader_type *loader = nullptr;
   reloco::array<rtld::builtin_symbol, 4> builtins{};
 };
+
+/// The address of function `fn`, as a builtin symbol's value.
+template <typename Fn> unsigned long address_of(Fn *fn) noexcept { return std::bit_cast<unsigned long>(fn); }
 
 } // namespace
 
 // `rtld_fini`: libc's `exit` calls it after its own `atexit` handlers, to run the loaded objects' finalizers.
 extern "C" __attribute__((visibility("hidden"))) void microlinker_ldso_fini() noexcept {
-  loader_type *const ld = g_exit_loader.load(std::memory_order_acquire);
-  if (ld != nullptr) {
-    ld->run_exit_finalizers();
+  RELOCO_UNSAFE("g_exit_loader is null or the loader in the process state, which is never freed") {
+    loader_type *const ld = g_exit_loader.load(std::memory_order_acquire);
+    if (ld != nullptr) {
+      ld->run_exit_finalizers();
+    }
   }
 }
 
 extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_start(unsigned long *sp, unsigned long *start_out) noexcept {
   const unsigned long base = microlinker::ldso::self_relocate();
 
-  // The initial stack.
-  auto argc = static_cast<long>(sp[0]);
-  char **argv = std::bit_cast<char **>(sp + 1);
-  char **envp = argv + argc + 1;
-  char **after_env = envp;
-  while (*after_env != nullptr) {
-    ++after_env;
-  }
-  unsigned long *const auxv = std::bit_cast<unsigned long *>(after_env + 1);
-  std::size_t auxv_words = 0;
-  while (auxv[auxv_words] != at_null) {
-    auxv_words += 2U;
-  }
-  auxv_words += 2U;
-  const reloco::span<unsigned long> vector(auxv, auxv_words);
+  initial_stack stack = [&] {
+    RELOCO_UNSAFE("_start passes the stack pointer the kernel entered the process with") {
+      return initial_stack::read(sp);
+    }
+  }();
+  const reloco::span<unsigned long> vector = stack.auxv();
 
   traits::context_type bootstrap{};
   auto created = traits::try_create_context(reloco::span<const unsigned long>(vector));
@@ -281,72 +376,80 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   if (!memory.has_value()) {
     die(*created, "out of memory", "");
   }
-  auto *const state = new (std::bit_cast<void *>(memory->base)) process_state{.context = *created};
-  auto &context = state->context;
   const unsigned long heap_at = (memory->base + sizeof(process_state) + 15U) & ~15UL;
-  state->heap = new (std::bit_cast<void *>(heap_at)) heap_type(reloco::value_ref(context));
-  state->heap_ref = state->heap->ref();
+  const unsigned long loader_at = (heap_at + sizeof(heap_type) + 15U) & ~15UL;
+  // The memory is a fresh read-write mapping, never freed, with room for the process state, the heap and the
+  // loader, each at an aligned offset of its own.
+  reloco::optional<process_state &> placed_state;
+  RELOCO_UNSAFE("the process state's room at the start of the memory") {
+    placed_state = place_at<process_state>(memory->base, process_state{.context = *created});
+  }
+  process_state &state = placed_state.take().value();
+  const traits::context_type &context = state.context;
+  reloco::optional<heap_type &> placed_heap;
+  RELOCO_UNSAFE("the heap's room, after the process state") {
+    placed_heap = place_at<heap_type>(heap_at, reloco::value_ref(context));
+  }
+  heap_type &heap = placed_heap.take().value();
+  state.heap_ref = heap.ref();
   RELOCO_UNSAFE("the heap and its handle live in the process state, which is never freed") {
-    rtld::install_default_allocator(state->heap_ref);
+    rtld::install_default_allocator(state.heap_ref);
   }
 
   // Run directly: the program is argv[1], and the program must see the arguments after it.
   bool direct = false;
-  for (std::size_t index = 0; index + 1U < auxv_words; index += 2U) {
-    if (auxv[index] == at_entry && auxv[index + 1U] == std::bit_cast<unsigned long>(&_start)) {
-      direct = true;
-    }
+  unsigned long phdr = 0;
+  unsigned long phnum = 0;
+  for (std::size_t index = 0; index + 1U < vector.size(); index += 2U) {
+    direct = direct || (vector[index] == at_entry && vector[index + 1U] == address_of(&_start));
+    phdr = vector[index] == at_phdr ? vector[index + 1U] : phdr;
+    phnum = vector[index] == at_phnum ? vector[index + 1U] : phnum;
   }
   reloco::string_view program_path;
   reloco::string_view loader_path = loader_name;
   if (!direct) {
-    unsigned long phdr = 0;
-    unsigned long phnum = 0;
-    for (std::size_t index = 0; index + 1U < auxv_words; index += 2U) {
-      phdr = auxv[index] == at_phdr ? auxv[index + 1U] : phdr;
-      phnum = auxv[index] == at_phnum ? auxv[index + 1U] : phnum;
+    reloco::string_view interpreter;
+    RELOCO_UNSAFE("AT_PHDR and AT_PHNUM describe the program the kernel mapped") {
+      interpreter = interpreter_path(phdr, phnum);
     }
-    const reloco::string_view interpreter = interpreter_path(phdr, phnum);
     loader_path = interpreter.empty() ? loader_name : interpreter;
   }
   if (direct) {
-    loader_path = c_string(argv[0]);
-    if (argc < 2) {
+    loader_path = stack.argument(0);
+    if (stack.argument_count() < 2U) {
       die(context, "usage: microlinker-ld.so PROGRAM [ARGUMENTS...]", "");
     }
-    program_path = c_string(argv[1]);
-    sp[1] = static_cast<unsigned long>(argc - 1); // over the loader's argv[0]: the program's stack starts there
-    sp += 1;
-    argc -= 1;
-    argv += 1;
+    program_path = stack.argument(1);
+    stack.drop_first_argument(); // over the loader's argv[0]: the program's stack starts there
   }
 
   const bool secure = traits::is_secure(reloco::value_ref<const traits::context_type>(context));
   std::size_t builtin_count = 0;
-  state->builtins[builtin_count++] =
-      rtld::builtin_symbol{"__tls_get_addr", std::bit_cast<unsigned long>(&microlinker_tls_get_addr)};
+  state.builtins[builtin_count++] = rtld::builtin_symbol{"__tls_get_addr", address_of(&microlinker_tls_get_addr)};
 #if defined(__i386__)
-  state->builtins[builtin_count++] =
-      rtld::builtin_symbol{"___tls_get_addr", std::bit_cast<unsigned long>(&microlinker_i386_tls_get_addr)};
+  state.builtins[builtin_count++] = rtld::builtin_symbol{"___tls_get_addr", address_of(&microlinker_i386_tls_get_addr)};
 #endif
 #if defined(__arm__)
-  state->builtins[builtin_count++] =
-      rtld::builtin_symbol{"__aeabi_read_tp", std::bit_cast<unsigned long>(&microlinker_aeabi_read_tp)};
+  state.builtins[builtin_count++] = rtld::builtin_symbol{"__aeabi_read_tp", address_of(&microlinker_aeabi_read_tp)};
 #endif
-  state->builtins[builtin_count++] =
-      rtld::builtin_symbol{"microlinker_rtld_interface", std::bit_cast<unsigned long>(&microlinker_rtld_interface)};
-  const rtld::loader_options options{
-      .library_path = secure ? reloco::string_view() : environment(envp, "LD_LIBRARY_PATH"),
+  state.builtins[builtin_count++] =
+      rtld::builtin_symbol{"microlinker_rtld_interface", address_of(&microlinker_rtld_interface)};
+  rtld::loader_options options{
+      .library_path = secure ? reloco::string_view() : stack.environment("LD_LIBRARY_PATH"),
       .system_path = MICROLINKER_LDSO_SYSTEM_PATH,
-      .arguments = rtld::init_arguments{.argc = static_cast<int>(argc), .argv = argv, .envp = envp},
-      .builtins = reloco::span<const rtld::builtin_symbol>(state->builtins).subspan(0, builtin_count),
-      .allow_lazy = environment(envp, "LD_BIND_NOW").empty(),
+      .builtins = reloco::span<const rtld::builtin_symbol>(state.builtins).subspan(0, builtin_count),
+      .allow_lazy = stack.environment("LD_BIND_NOW").empty(),
       .secure = secure,
   };
-  const unsigned long loader_at = (heap_at + sizeof(heap_type) + 15U) & ~15UL;
-  state->loader = new (std::bit_cast<void *>(loader_at)) loader_type(reloco::value_ref(context), state->heap->ref(),
-                                                                     options);
-  loader_type &ld = *state->loader;
+  RELOCO_UNSAFE("argv and envp are the initial stack's, which lives as long as the process (init_arguments' "
+                "contract)") {
+    options.arguments = stack.init_arguments();
+  }
+  reloco::optional<loader_type &> placed_loader;
+  RELOCO_UNSAFE("the loader's room, after the heap") {
+    placed_loader = place_at<loader_type>(loader_at, reloco::value_ref(context), heap.ref(), options);
+  }
+  loader_type &ld = placed_loader.take().value();
   rtld::debug_initialize(base);
   if (!ld.try_activate().has_value()) {
     die(context, "cannot activate the loader", "");
@@ -359,7 +462,7 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   const loader_type::program_start start{.lazy = true, // allow_lazy decides
                                          .main_tcb_size = main_tcb_size,
                                          .main_tcb_align = main_tcb_align,
-                                         .preload = environment(envp, "LD_PRELOAD")};
+                                         .preload = stack.environment("LD_PRELOAD")};
   reloco::result<rtld::object_id> program = reloco::unexpected(reloco::error::not_found);
   if (direct) {
     // binfmt_misc's `O` flag: the kernel opened the program (it may be execute-only, unreadable by path).
@@ -371,7 +474,7 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
          ++index) {
       auto image = traits::try_preloaded_image(reloco::value_ref<const traits::context_type>(context), index);
       if (image.has_value() && image->role == os::image_role::main_executable) {
-        program_path = image->path.empty() ? c_string(argv[0]) : image->path;
+        program_path = image->path.empty() ? stack.argument(0) : image->path;
         program = ld.try_adopt_program(*image, program_path, start);
       }
     }
@@ -384,23 +487,22 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   const unsigned long entry = object.image.runtime(object.image.entry);
   if (direct) {
     // What libc reads about the program describes the program, not the loader.
-    for (std::size_t index = 0; index + 1U < auxv_words; index += 2U) {
-      if (auxv[index] == at_phdr) {
-        auxv[index + 1U] = object.image.runtime(object.image.phdr);
-      } else if (auxv[index] == at_phnum) {
-        auxv[index + 1U] = object.image.phnum;
-      } else if (auxv[index] == at_entry) {
-        auxv[index + 1U] = entry;
+    for (std::size_t index = 0; index + 1U < vector.size(); index += 2U) {
+      if (vector[index] == at_phdr) {
+        vector[index + 1U] = object.image.runtime(object.image.phdr);
+      } else if (vector[index] == at_phnum) {
+        vector[index + 1U] = object.image.phnum;
+      } else if (vector[index] == at_entry) {
+        vector[index + 1U] = entry;
       }
     }
   }
   RELOCO_UNSAFE("the auxiliary vector and argv[0] are on the initial stack, which lives as long as the process; "
                 "no other thread exists yet") {
-    rtld::set_startup_state(reloco::span<const unsigned long>(vector), c_string(argv[0]));
+    rtld::set_startup_state(reloco::span<const unsigned long>(vector), stack.argument(0));
+    g_exit_loader.store(&ld, std::memory_order_release);
+    start_out[0] = stack.stack_pointer();              // the program's stack pointer
+    start_out[1] = address_of(&microlinker_ldso_fini); // its rtld_fini
   }
-  start_out[0] = std::bit_cast<unsigned long>(sp); // the program's stack pointer
-  start_out[1] = std::bit_cast<unsigned long>(&microlinker_ldso_fini); // its rtld_fini
-  g_exit_loader.store(&ld, std::memory_order_release);
   return entry;
 }
-
