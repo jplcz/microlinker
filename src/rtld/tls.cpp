@@ -43,17 +43,21 @@ namespace {
 
 /// The address of `offset` in `module`'s block for the thread `tp`: from the DTV when it is current and has the
 /// block, otherwise from the active loader's slow path.
+RELOCO_UNSAFE("tp is the calling thread's pointer, whose DTV the active loader installed")
 unsigned long tls_address(unsigned long tp, unsigned long module, unsigned long offset) noexcept {
-  using traits = microlinker::arch::arch_traits<microlinker::arch::host_arch>;
-  const unsigned long *const dtv =
-      *std::bit_cast<unsigned long *const *>(tp + static_cast<unsigned long>(traits::tls_dtv_slot));
-  if (dtv[0] == microlinker::rtld::tls_generation().load(std::memory_order_acquire) && module != 0U && module <= dtv[-1] &&
-      dtv[module] != 0U) {
-    return dtv[module] + offset;
+  RELOCO_UNSAFE("this function's contract: the thread pointer's DTV slot names this thread's DTV, whose word -1 "
+                "is its size and word 0 its generation") {
+    using traits = microlinker::arch::arch_traits<microlinker::arch::host_arch>;
+    const unsigned long *const dtv =
+        *std::bit_cast<unsigned long *const *>(tp + static_cast<unsigned long>(traits::tls_dtv_slot));
+    if (dtv[0] == microlinker::rtld::tls_generation().load(std::memory_order_acquire) && module != 0U &&
+        module <= dtv[-1] && dtv[module] != 0U) {
+      return dtv[module] + offset;
+    }
+    // A thread with TLS exists, so a loader is active: it allocated that TLS and stays active while threads run.
+    const auto active = microlinker::rtld::active_registration();
+    return std::bit_cast<unsigned long>(active->table().tls_slow(active->loader, tp, module, offset));
   }
-  // A thread with TLS exists, so a loader is active: it allocated that TLS and stays active while threads run.
-  const auto active = microlinker::rtld::active_registration();
-  return std::bit_cast<unsigned long>(active->table().tls_slow(active->loader, tp, module, offset));
 }
 
 } // namespace
@@ -61,17 +65,21 @@ unsigned long tls_address(unsigned long tp, unsigned long module, unsigned long 
 extern "C" void *microlinker_tls_get_addr(microlinker::rtld::tls_index *index) noexcept {
   using traits = microlinker::arch::arch_traits<microlinker::arch::host_arch>;
   constexpr auto dtv_offset = static_cast<unsigned long>(traits::tls_dtv_offset); // 0x800 at most
-  return std::bit_cast<void *>(
-      tls_address(microlinker::rtld::read_thread_pointer(), index->module, index->offset + dtv_offset));
+  RELOCO_UNSAFE("this function's contract: index is relocated, and the thread pointer is this thread's") {
+    return std::bit_cast<void *>(
+        tls_address(microlinker::rtld::read_thread_pointer(), index->module, index->offset + dtv_offset));
+  }
 }
 
 extern "C" unsigned long microlinker_tlsdesc_resolve(const unsigned long *descriptor) noexcept {
-  const unsigned long argument =
-      descriptor[microlinker::rtld::tlsdesc_argument_word<microlinker::arch::host_arch>];
-  const unsigned long tp = microlinker::rtld::read_thread_pointer();
-  return tls_address(tp, argument >> microlinker::rtld::tlsdesc_module_shift,
-                     argument & microlinker::rtld::tlsdesc_offset_mask) -
-         tp;
+  RELOCO_UNSAFE("this function's contract: descriptor is a relocated two-word TLS descriptor, and the thread "
+                "pointer is this thread's") {
+    const unsigned long argument = descriptor[microlinker::rtld::tlsdesc_argument_word<microlinker::arch::host_arch>];
+    const unsigned long tp = microlinker::rtld::read_thread_pointer();
+    return tls_address(tp, argument >> microlinker::rtld::tlsdesc_module_shift,
+                       argument & microlinker::rtld::tlsdesc_offset_mask) -
+           tp;
+  }
 }
 
 

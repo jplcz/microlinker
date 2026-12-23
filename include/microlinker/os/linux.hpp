@@ -97,7 +97,8 @@ template <> struct os_backend_traits<linux_backend_tag> {
   /** @brief A context from the auxiliary vector `auxv` (pairs up to `AT_NULL`), as a program's interpreter gets it
    *         on its initial stack. Unsafe: the context keeps the strings and headers its addresses name. */
   RELOCO_UNSAFE("callers pass this process's auxiliary vector, whose addresses name memory that lives as long as it")
-  [[nodiscard]] static reloco::result<context_type> try_create_context(reloco::span<const unsigned long> auxv) noexcept;
+  [[nodiscard]] RELOCO_UNBOUND_RESULT static reloco::result<context_type>
+  try_create_context(reloco::span<const unsigned long> auxv) noexcept;
 
   [[nodiscard]] static std::size_t page_size(reloco::value_ref<const context_type> ctx) noexcept;
   [[nodiscard]] static reloco::result<address_range> try_allocate(reloco::value_ref<const context_type> ctx,

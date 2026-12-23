@@ -83,7 +83,7 @@ protected:
   }
 
   /// Three read-write pages; page `index` holds the byte `fill + index`.
-  os::address_range pages(unsigned char fill) {
+  [[nodiscard]] os::address_range pages(unsigned char fill) const {
     auto range = backend::try_allocate(reloco::value_ref(std::as_const(context_)), 3 * page_, page_,
                                        os::memory_protection{.read = true, .write = true}, "relro test");
     EXPECT_TRUE(range.has_value());
@@ -107,51 +107,52 @@ protected:
 };
 
 TEST_F(SharedRelro, AttachesOnlyIdenticalPagesOfAPublishedCopy) {
-  reloco::value_ref ctx(std::as_const(context_));
-  const os::address_range first = pages(10);
-  auto missing = backend::try_attach_shared_relro(ctx, key_, first);
-  ASSERT_TRUE(missing.has_value());
-  EXPECT_FALSE(*missing);
-  ASSERT_TRUE(backend::try_publish_shared_relro(ctx, key_, first).has_value());
-  ASSERT_EQ(files(), 1U); // the temporary file is gone
-  struct stat status {};
-  ASSERT_EQ(::stat(std::filesystem::directory_iterator(directory_)->path().c_str(), &status), 0);
-  EXPECT_EQ(status.st_mode & 0777U, 0444U);
+  RELOCO_UNSAFE("test code: the ranges are the test's own fresh read-write pages, attached over, read and written only "
+                "within their three pages, and freed once") {
+    reloco::value_ref ctx(std::as_const(context_));
+    const os::address_range first = pages(10);
+    auto missing = backend::try_attach_shared_relro(ctx, key_, first);
+    ASSERT_TRUE(missing.has_value());
+    EXPECT_FALSE(*missing);
+    ASSERT_TRUE(backend::try_publish_shared_relro(ctx, key_, first).has_value());
+    ASSERT_EQ(files(), 1U); // the temporary file is gone
+    struct stat status{};
+    ASSERT_EQ(::stat(std::filesystem::directory_iterator(directory_)->path().c_str(), &status), 0);
+    EXPECT_EQ(status.st_mode & 0777U, 0444U);
 
-  // Pages 0 and 2 equal the published ones; page 1 does not.
-  const os::address_range second = pages(10);
-  RELOCO_UNSAFE("test code: second spans three writable pages") {
+    // Pages 0 and 2 equal the published ones; page 1 does not.
+    const os::address_range second = pages(10);
     std::bit_cast<unsigned char *>(second.base)[page_] = 99;
-  }
-  auto attached = backend::try_attach_shared_relro(ctx, key_, second);
-  ASSERT_TRUE(attached.has_value());
-  EXPECT_TRUE(*attached);
-  EXPECT_NE(maps_line_of(second.base).find(directory_), std::string::npos) << maps_line_of(second.base);
-  EXPECT_EQ(maps_line_of(second.base + page_).find(directory_), std::string::npos);
-  EXPECT_NE(maps_line_of(second.base + 2 * page_).find(directory_), std::string::npos);
-  RELOCO_UNSAFE("test code: second spans three readable pages") {
+    auto attached = backend::try_attach_shared_relro(ctx, key_, second);
+    ASSERT_TRUE(attached.has_value());
+    EXPECT_TRUE(*attached);
+    EXPECT_NE(maps_line_of(second.base).find(directory_), std::string::npos) << maps_line_of(second.base);
+    EXPECT_EQ(maps_line_of(second.base + page_).find(directory_), std::string::npos);
+    EXPECT_NE(maps_line_of(second.base + 2 * page_).find(directory_), std::string::npos);
     const auto *const bytes = std::bit_cast<const unsigned char *>(second.base);
     EXPECT_EQ(bytes[0], 10);
     EXPECT_EQ(bytes[page_], 99);
     EXPECT_EQ(bytes[2 * page_ + 5], 12);
+    backend::release(ctx, first);
+    backend::release(ctx, second);
   }
-  backend::release(ctx, first);
-  backend::release(ctx, second);
 }
 
 TEST_F(SharedRelro, IgnoresCopiesOthersCanWrite) {
-  reloco::value_ref ctx(std::as_const(context_));
-  const os::address_range first = pages(1);
-  ASSERT_TRUE(backend::try_publish_shared_relro(ctx, key_, first).has_value());
-  const std::filesystem::path file = std::filesystem::directory_iterator(directory_)->path();
-  ASSERT_EQ(::chmod(file.c_str(), 0666), 0);
-  const os::address_range second = pages(1);
-  auto attached = backend::try_attach_shared_relro(ctx, key_, second);
-  ASSERT_TRUE(attached.has_value());
-  EXPECT_TRUE(*attached); // a copy exists...
-  EXPECT_EQ(maps_line_of(second.base).find(directory_), std::string::npos); // ...but is not used
-  backend::release(ctx, first);
-  backend::release(ctx, second);
+  RELOCO_UNSAFE("test code: the ranges are the test's own fresh pages, attached over and freed once") {
+    reloco::value_ref ctx(std::as_const(context_));
+    const os::address_range first = pages(1);
+    ASSERT_TRUE(backend::try_publish_shared_relro(ctx, key_, first).has_value());
+    const std::filesystem::path file = std::filesystem::directory_iterator(directory_)->path();
+    ASSERT_EQ(::chmod(file.c_str(), 0666), 0);
+    const os::address_range second = pages(1);
+    auto attached = backend::try_attach_shared_relro(ctx, key_, second);
+    ASSERT_TRUE(attached.has_value());
+    EXPECT_TRUE(*attached);                                                   // a copy exists...
+    EXPECT_EQ(maps_line_of(second.base).find(directory_), std::string::npos); // ...but is not used
+    backend::release(ctx, first);
+    backend::release(ctx, second);
+  }
 }
 
 TEST_F(SharedRelro, TheLoaderPublishesAndReattachesRelocatedRelro) {

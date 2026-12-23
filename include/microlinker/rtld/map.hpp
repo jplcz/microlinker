@@ -66,7 +66,7 @@ inline constexpr std::size_t inline_load_segments = 5;
  * (`adopt`). Move-only; it has no backend to release itself with, so it is released by `release` (forgetting one
  * only leaks address space, as `mem::forget` does).
  */
-class RELOCO_OWNER image_pages {
+class image_pages {
 public:
   image_pages() noexcept = default;
   image_pages(const image_pages &) = delete;
@@ -773,7 +773,7 @@ template <typename Tag>
   requires os::os_backend<Tag>
 void unmap_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
                  mapped_image &image) noexcept {
-  std::move(image.pages).template release<Tag>(ctx); // with every segment placed in it
+  std::exchange(image.pages, image_pages{}).template release<Tag>(ctx); // with every segment placed in it
 }
 
 } // namespace microlinker::rtld

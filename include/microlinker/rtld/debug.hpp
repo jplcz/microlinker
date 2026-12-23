@@ -81,7 +81,10 @@ MICROLINKER_RTLD_ABI void _dl_debug_state() noexcept;
 
 namespace microlinker::rtld {
 
-/** @brief Initializes `_r_debug` for a loader whose own load bias is `loader_base`. */
+/** @brief Initializes `_r_debug` for a loader whose own load bias is `loader_base`. Unsafe, as Rust's `static mut`:
+ *         `_r_debug` is a process-wide global with no lock of its own. */
+RELOCO_UNSAFE("nothing else reads or writes _r_debug meanwhile: the process is starting, or the caller holds the "
+              "loader lock with no loader running")
 void debug_initialize(std::uintptr_t loader_base) noexcept;
 
 /**
@@ -89,10 +92,12 @@ void debug_initialize(std::uintptr_t loader_base) noexcept;
  *        `_r_debug` or a namespace's `base` (`debug_link_namespace`); the one-argument form means `_r_debug`.
  */
 void debug_begin(r_debug &list, r_debug_state state) noexcept;
+RELOCO_UNSAFE("nothing else writes _r_debug meanwhile: the caller holds the loader lock")
 void debug_begin(r_debug_state state) noexcept;
 
 /** @brief Announces that `list`'s image list is consistent again. */
 void debug_end(r_debug &list) noexcept;
+RELOCO_UNSAFE("nothing else writes _r_debug meanwhile: the caller holds the loader lock")
 void debug_end() noexcept;
 
 /**

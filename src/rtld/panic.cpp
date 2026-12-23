@@ -44,15 +44,20 @@ constexpr std::size_t max_report_string = 1024;
 
 // A bounded strlen written out by hand: the loader links no C library, and the compiler would turn
 // std::char_traits::length into a call to strlen.
-[[nodiscard]] reloco::string_view from_c_string(const char *text) noexcept {
+// Unsafe, as Rust's CStr::from_ptr: the result views memory the caller vouches for.
+RELOCO_UNSAFE("callers pass null or a NUL-terminated string (or one of at least max_report_string chars) that "
+              "outlives the result")
+[[nodiscard]] RELOCO_UNBOUND_RESULT reloco::string_view from_c_string(const char *text) noexcept {
   if (text == nullptr) {
     return {};
   }
   std::size_t length = 0;
-  while (length < max_report_string && text[length] != '\0') {
-    ++length;
+  RELOCO_UNSAFE("this function's contract: text is readable up to its terminator or max_report_string chars") {
+    while (length < max_report_string && text[length] != '\0') {
+      ++length;
+    }
+    return reloco::string_view(reloco::span<const char>(text, length));
   }
-  return reloco::string_view(reloco::span<const char>(text, length));
 }
 
 } // namespace
@@ -60,12 +65,13 @@ constexpr std::size_t max_report_string = 1024;
 extern "C" void microlinker_panic(const char *expression, const char *file, int line, const char *message) noexcept {
   const auto report = microlinker::g_report.load(std::memory_order_acquire);
   if (report != nullptr) {
-    const microlinker::panic_report details{
-        .expression = from_c_string(expression),
-        .file = from_c_string(file),
-        .line = line,
-        .message = from_c_string(message),
-    };
+    microlinker::panic_report details{.line = line};
+    RELOCO_UNSAFE("the assertion macros pass null or string literals (the expression, __FILE__, the message), which "
+                  "live as long as the program") {
+      details.expression = from_c_string(expression);
+      details.file = from_c_string(file);
+      details.message = from_c_string(message);
+    }
     report(microlinker::g_context.load(std::memory_order_relaxed), details);
   }
   // No backend yet, or its terminate() returned: there is nothing left to report through.

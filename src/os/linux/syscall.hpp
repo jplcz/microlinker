@@ -18,6 +18,7 @@
 #include <reloco/error.hpp>
 #include <reloco/error_errno.hpp>
 #include <reloco/expected.hpp>
+#include <reloco/lifetime.hpp>
 
 #include <asm/unistd.h>
 
@@ -26,12 +27,15 @@
 namespace microlinker::os::linux_sys {
 
 #if defined(__i386__) || defined(__arm__)
-extern "C" __attribute__((visibility("hidden"))) long microlinker_linux_syscall6(long a0, long a1, long a2, long a3,
-                                                                                long a4, long a5,
-                                                                                long number) noexcept;
+extern "C" RELOCO_UNSAFE("as linux_syscall: the kernel reads and writes what the arguments name")
+    __attribute__((visibility("hidden"))) long microlinker_linux_syscall6(long a0, long a1, long a2, long a3, long a4,
+                                                                          long a5, long number) noexcept;
 #endif
 
-/** @brief System call `number` with up to six arguments; the kernel's raw result. */
+/** @brief System call `number` with up to six arguments; the kernel's raw result. Unsafe, as Rust's
+ *         `libc::syscall`: the kernel reads and writes what the arguments name. */
+RELOCO_UNSAFE("callers pass a system call and arguments whose addresses name memory valid for it, and that "
+              "changes no mapping or state the program still relies on")
 inline long linux_syscall(long number, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, long a4 = 0,
                           long a5 = 0) noexcept {
 #if defined(__x86_64__)
@@ -39,10 +43,13 @@ inline long linux_syscall(long number, long a0 = 0, long a1 = 0, long a2 = 0, lo
   register const long r10 __asm__("r10") = a3;
   register const long r8 __asm__("r8") = a4;
   register const long r9 __asm__("r9") = a5;
-  __asm__ volatile("syscall"
-                   : "=a"(result)
-                   : "a"(number), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
-                   : "rcx", "r11", "memory");
+  RELOCO_UNSAFE("this function's contract: the kernel's system call convention, with the registers it "
+                "clobbers declared") {
+    __asm__ volatile("syscall"
+                     : "=a"(result)
+                     : "a"(number), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+  }
   return result;
 #elif defined(__aarch64__)
   register const long x8 __asm__("x8") = number;
@@ -52,7 +59,10 @@ inline long linux_syscall(long number, long a0 = 0, long a1 = 0, long a2 = 0, lo
   register const long x3 __asm__("x3") = a3;
   register const long x4 __asm__("x4") = a4;
   register const long x5 __asm__("x5") = a5;
-  __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+  RELOCO_UNSAFE("this function's contract: the kernel's system call convention, with the registers it "
+                "clobbers declared") {
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+  }
   return x0;
 #elif defined(__riscv)
   register const long a7_reg __asm__("a7") = number;
@@ -62,13 +72,18 @@ inline long linux_syscall(long number, long a0 = 0, long a1 = 0, long a2 = 0, lo
   register const long a3_reg __asm__("a3") = a3;
   register const long a4_reg __asm__("a4") = a4;
   register const long a5_reg __asm__("a5") = a5;
-  __asm__ volatile("ecall"
-                   : "+r"(a0_reg)
-                   : "r"(a7_reg), "r"(a1_reg), "r"(a2_reg), "r"(a3_reg), "r"(a4_reg), "r"(a5_reg)
-                   : "memory");
+  RELOCO_UNSAFE("this function's contract: the kernel's system call convention, with the registers it "
+                "clobbers declared") {
+    __asm__ volatile("ecall"
+                     : "+r"(a0_reg)
+                     : "r"(a7_reg), "r"(a1_reg), "r"(a2_reg), "r"(a3_reg), "r"(a4_reg), "r"(a5_reg)
+                     : "memory");
+  }
   return a0_reg;
 #elif defined(__i386__) || defined(__arm__)
-  return microlinker_linux_syscall6(a0, a1, a2, a3, a4, a5, number);
+  RELOCO_UNSAFE("this function's contract; the assembly entry follows the kernel's system call convention") {
+    return microlinker_linux_syscall6(a0, a1, a2, a3, a4, a5, number);
+  }
 #else
 #error "linux_syscall: unsupported architecture"
 #endif

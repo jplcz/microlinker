@@ -174,7 +174,9 @@ inline constexpr bool has_tlsdesc_dynamic = has_tlsdesc_static;
 
 extern "C" {
 
-/** @brief `__tls_get_addr`. A loader built as `ld.so` exports it under that name. */
+/** @brief `__tls_get_addr`. A loader built as `ld.so` exports it under that name. Unsafe, as Rust's
+ *         `unsafe extern "C" fn`: it trusts `index` and the calling thread's DTV. */
+RELOCO_UNSAFE("callers pass a tls_index the active loader relocated, from a thread whose TLS that loader set up")
 MICROLINKER_RTLD_ABI void *microlinker_tls_get_addr(microlinker::rtld::tls_index *index) noexcept;
 
 /**
@@ -193,6 +195,8 @@ void microlinker_tlsdesc_static() noexcept;
 void microlinker_tlsdesc_dynamic() noexcept;
 
 /** @brief The C++ half of `microlinker_tlsdesc_dynamic`: takes the descriptor's address. */
+RELOCO_UNSAFE("callers pass a TLS descriptor the active loader relocated, from a thread whose TLS that loader set "
+              "up")
 __attribute__((visibility("hidden"))) unsigned long microlinker_tlsdesc_resolve(const unsigned long *descriptor) noexcept;
 
 #if defined(__i386__)

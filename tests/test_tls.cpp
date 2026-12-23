@@ -59,19 +59,22 @@ struct job {
 // first installs its thread pointer, through the backend. No stack protector: the canary is read through the
 // thread pointer, which changes between this function's prologue and epilogue.
 __attribute__((no_stack_protector)) int run_job(void *argument) {
-  auto *const work = static_cast<job *>(argument);
-  work->thread_pointer_set =
-      backend::try_set_thread_pointer(reloco::value_ref(*work->context), work->thread_pointer).has_value();
-  if (!work->thread_pointer_set) {
-    return 1;
+  RELOCO_UNSAFE("argument is the job the test handed clone(), alive until this thread ends; its context and "
+                "thread pointer are the ones the test set up for this thread, which has no other") {
+    auto *const work = static_cast<job *>(argument);
+    work->thread_pointer_set =
+        backend::try_set_thread_pointer(reloco::value_ref(*work->context), work->thread_pointer).has_value();
+    if (!work->thread_pointer_set) {
+      return 1;
+    }
+    for (std::size_t index = 0; index < work->count; ++index) {
+      work->results[index] = work->calls[index]();
+    }
+    if (work->exit_through != nullptr) {
+      work->exit_through->thread_exit();
+    }
+    return 0;
   }
-  for (std::size_t index = 0; index < work->count; ++index) {
-    work->results[index] = work->calls[index]();
-  }
-  if (work->exit_through != nullptr) {
-    work->exit_through->thread_exit();
-  }
-  return 0;
 }
 
 /// Runs `work` on a new thread, which sets its thread pointer to `work.thread_pointer`, and waits for it.

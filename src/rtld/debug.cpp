@@ -24,19 +24,25 @@ static_assert(offsetof(r_debug_extended, base) == 0);
 extern r_debug _r_debug __attribute__((alias("_r_debug_extended")));
 
 // noinline + the empty asm keep a real, callable function at a stable address for the debugger's breakpoint.
-__attribute__((noinline, used)) void _dl_debug_state() noexcept { __asm__ volatile("" ::: "memory"); }
+__attribute__((noinline, used)) void _dl_debug_state() noexcept {
+  RELOCO_UNSAFE("an empty asm: it reads and writes nothing, its memory clobber only orders the list's stores") {
+    __asm__ volatile("" ::: "memory");
+  }
+}
 
 } // extern "C"
 
 namespace microlinker::rtld {
 
 void debug_initialize(std::uintptr_t loader_base) noexcept {
-  _r_debug.r_version = 1;
-  _r_debug.r_map = nullptr;
-  _r_debug.r_brk = std::bit_cast<std::uintptr_t>(&_dl_debug_state);
-  _r_debug.r_state = RT_CONSISTENT;
-  _r_debug.r_ldbase = loader_base;
-  _r_debug_extended.r_next = nullptr;
+  RELOCO_UNSAFE("this function's contract: nothing else touches _r_debug meanwhile") {
+    _r_debug.r_version = 1;
+    _r_debug.r_map = nullptr;
+    _r_debug.r_brk = std::bit_cast<std::uintptr_t>(&_dl_debug_state);
+    _r_debug.r_state = RT_CONSISTENT;
+    _r_debug.r_ldbase = loader_base;
+    _r_debug_extended.r_next = nullptr;
+  }
 }
 
 void debug_begin(r_debug &list, r_debug_state state) noexcept {
@@ -45,14 +51,18 @@ void debug_begin(r_debug &list, r_debug_state state) noexcept {
   _dl_debug_state();
 }
 
-void debug_begin(r_debug_state state) noexcept { debug_begin(_r_debug, state); }
+void debug_begin(r_debug_state state) noexcept {
+  RELOCO_UNSAFE("this function's contract: nothing else writes _r_debug meanwhile") { debug_begin(_r_debug, state); }
+}
 
 void debug_end(r_debug &list) noexcept {
   list.r_state = RT_CONSISTENT;
   _dl_debug_state();
 }
 
-void debug_end() noexcept { debug_end(_r_debug); }
+void debug_end() noexcept {
+  RELOCO_UNSAFE("this function's contract: nothing else writes _r_debug meanwhile") { debug_end(_r_debug); }
+}
 
 // The image list is the debugger ABI: an intrusive doubly linked list of raw pointers that debuggers walk.
 

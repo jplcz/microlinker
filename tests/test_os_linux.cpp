@@ -61,109 +61,116 @@ TEST(OsLinux, HandsOverTheExecFileOnce) {
 }
 
 TEST(OsLinux, AllocatesAlignedMemoryWithItsAccess) {
-  auto context = backend::try_create_context();
-  ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(std::as_const(*context));
-  const std::size_t page = backend::page_size(reloco::value_ref<const backend::context_type>(*context));
-  ASSERT_GE(page, 4096U);
+  RELOCO_UNSAFE("test code: the test frees only the read-write range it allocated, once, and accesses only its size "
+                "bytes") {
+    auto context = backend::try_create_context();
+    ASSERT_TRUE(context.has_value());
+    reloco::value_ref ctx(std::as_const(*context));
+    const std::size_t page = backend::page_size(ctx);
+    ASSERT_GE(page, 4096U);
 
-  constexpr std::size_t alignment = 0x10000;
-  auto range = backend::try_allocate(ctx, 3 * page + 1, alignment, memory_protection{.read = true, .write = true},
-                                     "microlinker test");
-  ASSERT_TRUE(range.has_value());
-  EXPECT_EQ(range->base % alignment, 0U);
-  EXPECT_EQ(range->size, 4 * page);
-  RELOCO_UNSAFE("test code: range was just allocated read-write, and the test accesses only its size bytes") {
+    constexpr std::size_t alignment = 0x10000;
+    auto range = backend::try_allocate(ctx, 3 * page + 1, alignment, memory_protection{.read = true, .write = true},
+                                       "microlinker test");
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(range->base % alignment, 0U);
+    EXPECT_EQ(range->size, 4 * page);
     auto *const bytes = std::bit_cast<std::byte *>(range->base);
     EXPECT_EQ(bytes[range->size - 1], std::byte{0}); // zeroed
     bytes[0] = std::byte{0x5a};
     bytes[range->size - 1] = std::byte{0xa5};
     EXPECT_EQ(bytes[0], std::byte{0x5a});
+    backend::release(ctx, *range);
   }
-  backend::release(ctx, *range);
 }
 
 TEST(OsLinux, PlacesMemoryInsideAReservation) {
-  auto context = backend::try_create_context();
-  ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(std::as_const(*context));
-  const std::size_t page = context->page_size;
-  auto reservation = backend::try_reserve(ctx, 3 * page, page);
-  ASSERT_TRUE(reservation.has_value());
-  EXPECT_NE(maps_line(reservation->base).find("---p"), std::string::npos); // nothing accessible
-  const address_range middle{.base = reservation->base + page, .size = page};
-  ASSERT_TRUE(
-      backend::try_allocate_at(ctx, middle, memory_protection{.read = true, .write = true}, "placed").has_value());
-  RELOCO_UNSAFE("test code: middle was just allocated read-write") {
+  RELOCO_UNSAFE("test code: the test places, writes and protects only a page inside the reservation it made, and "
+                "unreserves it once") {
+    auto context = backend::try_create_context();
+    ASSERT_TRUE(context.has_value());
+    reloco::value_ref ctx(std::as_const(*context));
+    const std::size_t page = context->page_size;
+    auto reservation = backend::try_reserve(ctx, 3 * page, page);
+    ASSERT_TRUE(reservation.has_value());
+    EXPECT_NE(maps_line(reservation->base).find("---p"), std::string::npos); // nothing accessible
+    const address_range middle{.base = reservation->base + page, .size = page};
+    ASSERT_TRUE(
+        backend::try_allocate_at(ctx, middle, memory_protection{.read = true, .write = true}, "placed").has_value());
     *std::bit_cast<std::byte *>(middle.base) = std::byte{0x11};
+    EXPECT_NE(maps_line(middle.base).find("rw-p"), std::string::npos);
+    ASSERT_TRUE(backend::try_protect(ctx, middle, memory_protection{.read = true}).has_value());
+    EXPECT_NE(maps_line(middle.base).find("r--p"), std::string::npos);
+    backend::unreserve(ctx, *reservation);
+    EXPECT_TRUE(maps_line(middle.base).empty()); // gone with the reservation
   }
-  EXPECT_NE(maps_line(middle.base).find("rw-p"), std::string::npos);
-  ASSERT_TRUE(backend::try_protect(ctx, middle, memory_protection{.read = true}).has_value());
-  EXPECT_NE(maps_line(middle.base).find("r--p"), std::string::npos);
-  backend::unreserve(ctx, *reservation);
-  EXPECT_TRUE(maps_line(middle.base).empty()); // gone with the reservation
 }
 
 TEST(OsLinux, NamesAllocations) {
-  auto context = backend::try_create_context();
-  ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(std::as_const(*context));
-  const std::size_t page = context->page_size;
-  auto range = backend::try_allocate(ctx, page, page, memory_protection{.read = true}, "microlinker [named] test");
-  ASSERT_TRUE(range.has_value());
-  const std::string found = maps_line(range->base);
-  backend::release(ctx, *range);
-  ASSERT_FALSE(found.empty());
-  if (found.find("[anon:") == std::string::npos) {
-    GTEST_SKIP() << "the kernel (or qemu-user) does not name anonymous mappings";
+  RELOCO_UNSAFE("test code: the test frees only the range it allocated, once") {
+    auto context = backend::try_create_context();
+    ASSERT_TRUE(context.has_value());
+    reloco::value_ref ctx(std::as_const(*context));
+    const std::size_t page = context->page_size;
+    auto range = backend::try_allocate(ctx, page, page, memory_protection{.read = true}, "microlinker [named] test");
+    ASSERT_TRUE(range.has_value());
+    const std::string found = maps_line(range->base);
+    backend::release(ctx, *range);
+    ASSERT_FALSE(found.empty());
+    if (found.find("[anon:") == std::string::npos) {
+      GTEST_SKIP() << "the kernel (or qemu-user) does not name anonymous mappings";
+    }
+    EXPECT_NE(found.find("[anon:microlinker _named_ test]"), std::string::npos) << found; // brackets refused
   }
-  EXPECT_NE(found.find("[anon:microlinker _named_ test]"), std::string::npos) << found; // brackets refused
 }
 
 TEST(OsLinux, RejectsBadArguments) {
-  auto context = backend::try_create_context();
-  ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(std::as_const(*context));
-  EXPECT_FALSE(backend::try_reserve(ctx, 0, 4096).has_value());
-  EXPECT_FALSE(backend::try_reserve(ctx, 4096, 3000).has_value());
-  EXPECT_FALSE(backend::try_allocate(ctx, 0, 4096, memory_protection{.read = true}, {}).has_value());
-  EXPECT_FALSE(
-      backend::try_allocate_at(ctx, address_range{.base = 1, .size = 4096}, memory_protection{.read = true}, {})
-          .has_value());
+  RELOCO_UNSAFE("test code: every range named is refused before anything is mapped") {
+    auto context = backend::try_create_context();
+    ASSERT_TRUE(context.has_value());
+    reloco::value_ref ctx(std::as_const(*context));
+    EXPECT_FALSE(backend::try_reserve(ctx, 0, 4096).has_value());
+    EXPECT_FALSE(backend::try_reserve(ctx, 4096, 3000).has_value());
+    EXPECT_FALSE(backend::try_allocate(ctx, 0, 4096, memory_protection{.read = true}, {}).has_value());
+    EXPECT_FALSE(
+        backend::try_allocate_at(ctx, address_range{.base = 1, .size = 4096}, memory_protection{.read = true}, {})
+            .has_value());
+  }
 }
 
 TEST(OsLinux, ReadsAndMapsOwnExecutable) {
-  auto context = backend::try_create_context();
-  ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(std::as_const(*context));
+  RELOCO_UNSAFE("test code: the test maps the file only over the reservation it made, reads 64 of its bytes, and "
+                "unreserves it once") {
+    auto context = backend::try_create_context();
+    ASSERT_TRUE(context.has_value());
+    reloco::value_ref ctx(std::as_const(*context));
 
-  auto file = backend::try_open(ctx, "/proc/self/exe");
-  ASSERT_TRUE(file.has_value());
-  auto size = backend::try_file_size(ctx, *file);
-  ASSERT_TRUE(size.has_value());
-  ASSERT_GE(*size, header_bytes);
+    auto file = backend::try_open(ctx, "/proc/self/exe");
+    ASSERT_TRUE(file.has_value());
+    auto size = backend::try_file_size(ctx, *file);
+    ASSERT_TRUE(size.has_value());
+    ASSERT_GE(*size, header_bytes);
 
-  reloco::array<std::byte, header_bytes> header{};
-  auto count = backend::try_read(ctx, *file, 0, reloco::span<std::byte>(header));
-  ASSERT_TRUE(count.has_value());
-  ASSERT_EQ(*count, header_bytes);
+    reloco::array<std::byte, header_bytes> header{};
+    auto count = backend::try_read(ctx, *file, 0, reloco::span<std::byte>(header));
+    ASSERT_TRUE(count.has_value());
+    ASSERT_EQ(*count, header_bytes);
 
-  auto parsed = microlinker::elf::elf_file::try_parse(reloco::span<const std::byte>(header), *size);
-  ASSERT_TRUE(parsed.has_value());
-  EXPECT_GT(parsed->program_header_count(), 0U);
+    auto parsed = microlinker::elf::elf_file::try_parse(reloco::span<const std::byte>(header), *size);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_GT(parsed->program_header_count(), 0U);
 
-  const std::size_t page = context->page_size;
-  auto range = backend::try_reserve(ctx, page, page);
-  ASSERT_TRUE(range.has_value());
-  ASSERT_TRUE(backend::try_map_file(ctx, *file, 0, *range, memory_protection{.read = true}, {}).has_value());
-  RELOCO_UNSAFE("test code: the file was just mapped readable over range, which holds more than the 64 bytes read") {
+    const std::size_t page = context->page_size;
+    auto range = backend::try_reserve(ctx, page, page);
+    ASSERT_TRUE(range.has_value());
+    ASSERT_TRUE(backend::try_map_file(ctx, *file, 0, *range, memory_protection{.read = true}, {}).has_value());
     const auto *const mapped = std::bit_cast<const std::byte *>(range->base);
     for (std::size_t i = 0; i < 64; ++i) {
       EXPECT_EQ(mapped[i], header[i]);
     }
+    backend::unreserve(ctx, *range);
+    backend::close(ctx, *file);
   }
-  backend::unreserve(ctx, *range);
-  backend::close(ctx, *file);
 }
 
 TEST(OsLinux, ReportsKernelMappedImages) {

@@ -355,7 +355,10 @@ extern "C" __attribute__((visibility("hidden"))) void microlinker_ldso_fini() no
 }
 
 extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_start(unsigned long *sp, unsigned long *start_out) noexcept {
-  const unsigned long base = microlinker::ldso::self_relocate();
+  unsigned long base = 0;
+  RELOCO_UNSAFE("the loader's entry, before anything reads a pointer from its data: it relocates itself once") {
+    base = microlinker::ldso::self_relocate();
+  }
 
   initial_stack stack = [&] {
     RELOCO_UNSAFE("_start passes the stack pointer the kernel entered the process with") {
@@ -454,7 +457,9 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
     placed_loader = place_at<loader_type>(loader_at, reloco::value_ref(context), heap.ref(), options);
   }
   loader_type &ld = placed_loader.take().value();
-  rtld::debug_initialize(base);
+  RELOCO_UNSAFE("the process is starting on its only thread: nothing else touches _r_debug") {
+    rtld::debug_initialize(base);
+  }
   if (!ld.try_activate().has_value()) {
     die(context, "cannot activate the loader", "");
   }
