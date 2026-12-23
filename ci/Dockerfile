@@ -31,7 +31,7 @@ ARG RELOCO_COMMIT=master
 RUN git init -q /opt/reloco \
     && git -C /opt/reloco fetch -q --depth 1 "${RELOCO_REPOSITORY}" "${RELOCO_COMMIT}" \
     && git -C /opt/reloco checkout -q FETCH_HEAD \
-    && cmake -S /opt/reloco/tools/tidy -B /opt/reloco/build-tidy -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && cmake -S /opt/reloco/reloco-tidy -B /opt/reloco/build-tidy -G Ninja -DCMAKE_BUILD_TYPE=Release \
              "-DCMAKE_CXX_COMPILER=clang++-${CLANG_VERSION}" \
     && cmake --build /opt/reloco/build-tidy \
     && echo "reloco-tidy from reloco $(git -C /opt/reloco rev-parse HEAD)" \

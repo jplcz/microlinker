@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
-# reloco-tidy "strict" profile (reloco tools/tidy/profiles/strict.clang-tidy): every rule applies to all code
-# outside the exempt paths. The plugin cannot be loaded from this file; pass --load=<libreloco-tidy.so> or use
+# reloco-tidy (reloco reloco-tidy/): every check of the plugin (borrow, send-sync, static-string, uninit, unsafe,
+# annotation, atomic-context). The plugin cannot be loaded from this file; pass --load=<libreloco-tidy.so> or use
 # the jplcz_microlinker_tidy target (cmake/MicrolinkerTidy.cmake).
 #
 # HeaderFilterRegex is limited to this repository's own headers: reloco, microfmt and structo are checked in
@@ -11,8 +11,3 @@
 Checks: '-*,reloco-*'
 WarningsAsErrors: '*'
 HeaderFilterRegex: '.*/microlinker/(include|src)/.*'
-CheckOptions:
-  - key: reloco-no-raw-pointer.ExemptPaths
-    value: '/tests/;/demos/;/test/;/examples/;/_deps/;/third_party/'
-  - key: reloco-ref-qualified-member.StrictNonConst
-    value: 'false'
