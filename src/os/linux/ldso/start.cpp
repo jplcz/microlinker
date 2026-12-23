@@ -365,7 +365,11 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   const reloco::span<unsigned long> vector = stack.auxv();
 
   traits::context_type bootstrap{};
-  auto created = traits::try_create_context(reloco::span<const unsigned long>(vector));
+  auto created = [&vector] {
+    RELOCO_UNSAFE("vector is the auxiliary vector the kernel put on this process's initial stack") {
+      return traits::try_create_context(reloco::span<const unsigned long>(vector));
+    }
+  }();
   if (!created.has_value()) {
     die(bootstrap, "cannot read the auxiliary vector", "");
   }

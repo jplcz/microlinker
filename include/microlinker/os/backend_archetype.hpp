@@ -60,12 +60,15 @@ template <> struct os_backend_traits<archetype_backend_tag> {
                                                                   std::size_t size, std::size_t alignment,
                                                                   memory_protection protection,
                                                                   reloco::string_view name) noexcept;
+  RELOCO_UNSAFE("callers pass memory try_allocate returned, which nothing uses afterwards")
   static void release(reloco::value_ref<const context_type> ctx, address_range range) noexcept;
   [[nodiscard]] static reloco::result<address_range> try_reserve(reloco::value_ref<const context_type> ctx,
                                                                  std::size_t size, std::size_t alignment) noexcept;
+  RELOCO_UNSAFE("callers pass whole pages of a reservation they own, which nothing reaches through a reference")
   [[nodiscard]] static reloco::result<void> try_allocate_at(reloco::value_ref<const context_type> ctx,
                                                             address_range range, memory_protection protection,
                                                             reloco::string_view name) noexcept;
+  RELOCO_UNSAFE("callers pass a reservation they own, which nothing uses afterwards")
   static void unreserve(reloco::value_ref<const context_type> ctx, address_range range) noexcept;
   [[nodiscard]] static reloco::result<file_type> try_open(reloco::value_ref<const context_type> ctx,
                                                           reloco::string_view path) noexcept;
@@ -74,6 +77,7 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   [[nodiscard]] static reloco::result<std::size_t> try_read(reloco::value_ref<const context_type> ctx, file_type file,
                                                             std::uint64_t offset, reloco::span<std::byte> out) noexcept;
   static void close(reloco::value_ref<const context_type> ctx, file_type file) noexcept;
+  RELOCO_UNSAFE("callers pass a thread control block set up for this thread, which outlives it")
   [[nodiscard]] static reloco::result<void> try_set_thread_pointer(reloco::value_ref<const context_type> ctx,
                                                                    unsigned long address) noexcept;
   static void debug_write(reloco::value_ref<const context_type> ctx, reloco::string_view text) noexcept;
@@ -84,8 +88,10 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   [[nodiscard]] static unsigned long current_thread(reloco::value_ref<const context_type> ctx) noexcept;
 
   // Optional.
+  RELOCO_UNSAFE("callers pass whole pages they own, which nothing reaches through a reference")
   [[nodiscard]] static reloco::result<void> try_protect(reloco::value_ref<const context_type> ctx, address_range range,
                                                         memory_protection protection) noexcept;
+  RELOCO_UNSAFE("callers pass whole pages of a reservation they own, which nothing reaches through a reference")
   [[nodiscard]] static reloco::result<void> try_map_file(reloco::value_ref<const context_type> ctx, file_type file,
                                                          std::uint64_t offset, address_range range,
                                                          memory_protection protection,
@@ -113,10 +119,14 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   static constexpr std::size_t namespace_limit = 16;
   [[nodiscard]] static reloco::result<file_identity> try_file_identity(reloco::value_ref<const context_type> ctx,
                                                                        file_type file) noexcept;
-  [[nodiscard]] static reloco::result<preloaded_image> try_preloaded_image(reloco::value_ref<const context_type> ctx,
-                                                                           std::size_t index) noexcept;
+  /// The image's path is borrowed from what the context refers to.
+  RELOCO_LT_RETURN(ctx)
+  [[nodiscard]] static reloco::result<preloaded_image>
+  try_preloaded_image(reloco::value_ref<const context_type> ctx RELOCO_LT_INNER(ctx), std::size_t index) noexcept;
+  RELOCO_UNSAFE("callers pass whole, mapped pages they own, which nothing else changes meanwhile")
   [[nodiscard]] static reloco::result<bool> try_attach_shared_relro(reloco::value_ref<const context_type> ctx,
                                                                     const relro_key &key, address_range range) noexcept;
+  RELOCO_UNSAFE("callers pass whole, mapped pages they own, which nothing changes meanwhile")
   [[nodiscard]] static reloco::result<void> try_publish_shared_relro(reloco::value_ref<const context_type> ctx,
                                                                      const relro_key &key,
                                                                      address_range range) noexcept;

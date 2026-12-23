@@ -134,8 +134,8 @@ TEST_F(ImageRegistration, EveryMappedImageIsRegisteredAsItIsMapped) {
     const rtld::loaded_object &object = state->object(*top);
     EXPECT_EQ(image.path, MICROLINKER_FIXTURE_TOP);
     EXPECT_EQ(image.soname, "libmicrolinker_top.so");
-    EXPECT_EQ(image.mapping.base, object.image.reservation.base);
-    EXPECT_EQ(image.mapping.size, object.image.reservation.size);
+    EXPECT_EQ(image.mapping.base, object.image.pages.range().base);
+    EXPECT_EQ(image.mapping.size, object.image.pages.range().size);
     EXPECT_EQ(image.load_bias, object.image.load_bias);
     EXPECT_EQ(image.dynamic, object.image.runtime(object.image.dynamic.vaddr));
     EXPECT_EQ(image.machine, microlinker::arch::arch_traits<microlinker::arch::host_arch>::machine);

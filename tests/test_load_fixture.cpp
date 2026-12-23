@@ -119,8 +119,8 @@ protected:
     return std::bit_cast<Fn>(static_cast<std::uintptr_t>(lib.image.runtime(match->sym.value)));
   }
 
-  void unload(const loaded &lib) {
-    rtld::unmap_image<tag>(reloco::value_ref(context_), lib.image);
+  void unload(loaded &lib) {
+    rtld::unmap_image<tag>(reloco::value_ref(std::as_const(context_)), lib.image);
   }
 
   backend::context_type context_{};
@@ -216,7 +216,7 @@ INSTANTIATE_TEST_SUITE_P(HashStyles, LoadFixture, ::testing::Values(MICROLINKER_
 TEST(LoadFixtureLayout, HashTablesAndRelrMatchTheLinkOptions) {
   auto context = backend::try_create_context();
   ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(*context);
+  reloco::value_ref ctx(std::as_const(*context));
   rtld::loader_heap<tag> heap(ctx);
 
   auto gnu = map(ctx, MICROLINKER_FIXTURE_GNU, heap.ref());

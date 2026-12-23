@@ -26,6 +26,11 @@
  * Addresses are integers (`address_range`), not pointers: the backend may manage memory the loader cannot touch
  * directly yet, and a homebrew kernel may load images into another address space.
  *
+ * The operations that act on a range the caller names (`release`, `try_allocate_at`, `unreserve`, `try_map_file`,
+ * `try_protect`, the shared-RELRO pair) and `try_set_thread_pointer` are unsafe functions (RELOCO_UNSAFE), as
+ * `munmap`, `mmap(MAP_FIXED)`, `mprotect` and `arch_prctl` are in Rust: the caller owns the range and nothing
+ * reaches it through a reference. The loader goes through owners that check this (`rtld::image_pages`, the heap).
+ *
  * Required operations (checked by the `os_backend` concept):
  *
  * | Operation | Purpose |

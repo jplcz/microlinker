@@ -23,11 +23,13 @@ struct refusing_allocator_tag {};
 template <> struct reloco::allocator_traits<microlinker::detail::refusing_allocator_tag> {
   using context_type = void;
 
+  RELOCO_UNSAFE("callers free the block exactly once, through this allocator")
   [[nodiscard]] static reloco::result<reloco::mem_block> allocate(std::size_t /*bytes*/,
                                                                   std::size_t /*alignment*/) noexcept {
     return reloco::unexpected(reloco::error::allocation_failed);
   }
 
+  RELOCO_UNSAFE("callers pass a block this allocator returned (it returns none)")
   static void deallocate(void * /*ptr*/, std::size_t /*size*/) noexcept {} // nothing was ever handed out
 
   [[nodiscard]] static reloco::result<reloco::mem_block> reallocate(void * /*ptr*/, std::size_t /*old_size*/,

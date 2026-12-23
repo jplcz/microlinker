@@ -79,7 +79,7 @@ instantiate_loader(reloco::value_ref<const os::os_backend_traits<os::archetype_b
   rtld::loader_lock<os::archetype_backend_tag> lock(ctx);
   const rtld::loader_lock_guard<os::archetype_backend_tag> guard(lock);
   rtld::loader_heap<os::archetype_backend_tag> heap(ctx);
-  const rtld::mapped_image image = RELOCO_TRY(rtld::try_map_image<os::archetype_backend_tag>(ctx, file, elf, heap.ref()));
+  rtld::mapped_image image = RELOCO_TRY(rtld::try_map_image<os::archetype_backend_tag>(ctx, file, elf, heap.ref()));
   RELOCO_UNSAFE("image was just mapped and stays mapped while view is used")
   const elf::image_view view = rtld::unsafe_image_view(image);
   const elf::dynamic_info dynamic = RELOCO_TRY(elf::dynamic_info::try_parse(view, image.dynamic.vaddr, image.dynamic.size));

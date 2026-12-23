@@ -25,6 +25,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <sys/stat.h>
 
@@ -83,7 +84,7 @@ protected:
 
   /// Three read-write pages; page `index` holds the byte `fill + index`.
   os::address_range pages(unsigned char fill) {
-    auto range = backend::try_allocate(reloco::value_ref(context_), 3 * page_, page_,
+    auto range = backend::try_allocate(reloco::value_ref(std::as_const(context_)), 3 * page_, page_,
                                        os::memory_protection{.read = true, .write = true}, "relro test");
     EXPECT_TRUE(range.has_value());
     RELOCO_UNSAFE("test code: range was just allocated read-write, and the test writes only its size bytes") {
@@ -106,7 +107,7 @@ protected:
 };
 
 TEST_F(SharedRelro, AttachesOnlyIdenticalPagesOfAPublishedCopy) {
-  reloco::value_ref ctx(context_);
+  reloco::value_ref ctx(std::as_const(context_));
   const os::address_range first = pages(10);
   auto missing = backend::try_attach_shared_relro(ctx, key_, first);
   ASSERT_TRUE(missing.has_value());
@@ -139,7 +140,7 @@ TEST_F(SharedRelro, AttachesOnlyIdenticalPagesOfAPublishedCopy) {
 }
 
 TEST_F(SharedRelro, IgnoresCopiesOthersCanWrite) {
-  reloco::value_ref ctx(context_);
+  reloco::value_ref ctx(std::as_const(context_));
   const os::address_range first = pages(1);
   ASSERT_TRUE(backend::try_publish_shared_relro(ctx, key_, first).has_value());
   const std::filesystem::path file = std::filesystem::directory_iterator(directory_)->path();
@@ -155,7 +156,7 @@ TEST_F(SharedRelro, IgnoresCopiesOthersCanWrite) {
 
 TEST_F(SharedRelro, TheLoaderPublishesAndReattachesRelocatedRelro) {
   rtld::debug_initialize(0);
-  auto heap = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
+  auto heap = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(std::as_const(context_)));
   const rtld::loader_options options{.publish_to_debugger = false, .relro = microlinker::relro_mode::share};
   unsigned long first_bias = 0;
   {

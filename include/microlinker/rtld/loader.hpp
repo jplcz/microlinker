@@ -572,7 +572,12 @@ private:
       if (start_.main_tcb_size != 0U) {
         // The main thread's TLS, before any initializer can touch TLS. Nothing can be undone now: fatal.
         auto tp = try_allocate_thread_tls_locked(start_.main_tcb_size, start_.main_tcb_align, 0);
-        if (!tp.has_value() || !traits::try_set_thread_pointer(ctx_, *tp).has_value()) {
+        const bool installed = tp.has_value() && [this, &tp] {
+          RELOCO_UNSAFE("tp is the main thread's TLS block just set up, which the loader keeps for the process") {
+            return traits::try_set_thread_pointer(ctx_, *tp).has_value();
+          }
+        }();
+        if (!installed) {
           traits::debug_write(ctx_, "microlinker: cannot set up the main thread's TLS\n");
           traits::terminate(ctx_, 127);
         }
@@ -666,7 +671,7 @@ public:
   try_find_address(unsigned long address) const & noexcept RELOCO_LIFETIMEBOUND {
     const object_id id = RELOCO_TRY(find_containing(address));
     const loaded_object &object = at(id);
-    address_info info{.object = id, .path = object.path_view(), .base = object.image.reservation.base};
+    address_info info{.object = id, .path = object.path_view(), .base = object.image.pages.range().base};
     const elf::image_view view = object.view();
     auto count = elf::try_symbol_count(view, object.dynamic);
     if (!count.has_value()) {
@@ -975,7 +980,7 @@ private:
   [[nodiscard]] reloco::result<object_id> find_containing(unsigned long address) const noexcept {
     for (std::size_t index = 0; index < objects_.size(); ++index) {
       if (objects_[index]) {
-        const os::address_range &range = objects_[index]->image.reservation;
+        const os::address_range range = objects_[index]->image.pages.range();
         if (address >= range.base && address - range.base < range.size) {
           return id_of(index);
         }
@@ -1069,7 +1074,7 @@ private:
    */
   [[nodiscard]] reloco::result<void> try_register_image(const loaded_object &object, object_id id) noexcept {
     if constexpr (os::can_register_images<Tag>) {
-      if (object.image.adopted) {
+      if (object.image.pages.adopted()) {
         return {};
       }
       RELOCO_RETURN_IF_ERROR(registered_.try_reserve(registered_.size() + 1U)); // so recording cannot fail
@@ -1078,7 +1083,7 @@ private:
       const os::image_info info{
           .path = object.path_view(),
           .soname = soname.has_value() ? *soname : reloco::string_view(),
-          .mapping = image.reservation,
+          .mapping = image.pages.range(),
           .load_bias = image.load_bias,
           .dynamic = image.dynamic.size != 0U ? image.runtime(image.dynamic.vaddr) : 0UL,
           .entry = image.entry != 0U ? image.runtime(image.entry) : 0UL,
@@ -1131,7 +1136,7 @@ private:
   /// Unmaps `id`, gives back its service handle and frees its slot (`trim_slots` afterwards).
   void drop_object(object_id id) noexcept {
     unregister_image(id); // while the image is still mapped, as the kernel last saw it
-    unmap_image<Tag>(ctx_, at(id).image);
+    unmap_image<Tag>(ctx_, at_mut(id).image);
     release_provided(id);
     objects_[id].reset();
   }
@@ -1456,6 +1461,7 @@ private:
     if (!found) {
       return reloco::unexpected(reloco::error::unsupported_operation); // the headers are not mapped
     }
+    RELOCO_UNSAFE("image is one of the backend's preloaded images: the kernel mapped it there and keeps it mapped")
     mapped_image mapped = RELOCO_TRY(
         try_adopt_image<Tag>(reloco::value_ref<const context_type>(ctx_), elf, header - first_vaddr, alloc_));
     const object_id id = RELOCO_TRY(try_store_mapped(std::move(mapped), name, added));
@@ -1739,9 +1745,9 @@ private:
                               .identity = reloco::span<const std::byte>(*identity),
                               .load_bias = object.image.load_bias,
                               .dependencies = digest};
-      auto attached = traits::try_attach_shared_relro(ctx_, key, pages);
+      auto attached = object.image.pages.template try_attach_shared_relro<Tag>(ctx_, key, pages);
       if (attached.has_value() && !*attached) {
-        static_cast<void>(traits::try_publish_shared_relro(ctx_, key, pages));
+        static_cast<void>(object.image.pages.template try_publish_shared_relro<Tag>(ctx_, key, pages));
       }
     } else {
       static_cast<void>(object_index);

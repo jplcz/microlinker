@@ -220,7 +220,10 @@ void sys_close(int fd) noexcept { static_cast<void>(linux_syscall(__NR_close, fd
 
 [[nodiscard]] reloco::result<std::size_t> sys_pread(int fd, reloco::span<std::byte> out,
                                                     std::uint64_t offset) noexcept {
-  const long buffer = std::bit_cast<long>(out.unsafe_data());
+  long buffer = 0;
+  RELOCO_UNSAFE("the kernel writes at most count bytes, the size of out, at its address") {
+    buffer = std::bit_cast<long>(out.unsafe_data());
+  }
   const auto count = static_cast<long>(out.size());
   const long result = retrying([fd, buffer, count, offset]() noexcept {
 #if defined(__LP64__)
@@ -260,8 +263,9 @@ void sys_close(int fd) noexcept { static_cast<void>(linux_syscall(__NR_close, fd
 }
 
 [[nodiscard]] reloco::result<std::size_t> sys_write_stderr(reloco::string_view text) noexcept {
-  const long result = sys_write(2, text.unsafe_data(), text.size());
-  return checked(result);
+  RELOCO_UNSAFE("the kernel reads at most text.size() bytes at the address of text") {
+    return checked(sys_write(2, text.unsafe_data(), text.size()));
+  }
 }
 
 [[nodiscard]] reloco::result<void> sys_set_thread_pointer(unsigned long address) noexcept {
@@ -312,16 +316,19 @@ constexpr std::size_t max_execfn_length = PATH_MAX;
 
 // AT_EXECFN points at a NUL-terminated string the kernel placed on the initial stack, alive for the whole
 // process; measured once here (bounded) and kept as a string view in the context.
-[[nodiscard]] reloco::string_view execfn_path(unsigned long address) noexcept {
+RELOCO_UNSAFE("callers pass 0 or the AT_EXECFN of this process, a NUL-terminated string that lives as long as it")
+[[nodiscard]] RELOCO_UNBOUND_RESULT reloco::string_view execfn_path(unsigned long address) noexcept {
   if (address == 0U) {
     return {};
   }
-  const char *const text = std::bit_cast<const char *>(static_cast<unsigned long>(address));
-  std::size_t length = 0;
-  while (length < max_execfn_length && text[length] != '\0') {
-    ++length;
+  RELOCO_UNSAFE("address is a NUL-terminated string (this function's contract): the loop stops at its NUL") {
+    const char *const text = std::bit_cast<const char *>(address);
+    std::size_t length = 0;
+    while (length < max_execfn_length && text[length] != '\0') {
+      ++length;
+    }
+    return reloco::string_view(reloco::span<const char>(text, length));
   }
-  return reloco::string_view(reloco::span<const char>(text, length));
 }
 
 void sys_futex(const wait_word &word, int operation, std::uint32_t value) noexcept {
@@ -407,7 +414,9 @@ reloco::result<traits::context_type> traits::try_create_context() noexcept {
     }
     auxv[index] = std::bit_cast<unsigned long>(word);
   }
-  return try_create_context(reloco::span<const unsigned long>(auxv));
+  RELOCO_UNSAFE("the auxiliary vector of this process, as the kernel reports it") {
+    return try_create_context(reloco::span<const unsigned long>(auxv));
+  }
 }
 
 reloco::result<traits::context_type> traits::try_create_context(reloco::span<const unsigned long> auxv) noexcept {
@@ -431,13 +440,17 @@ reloco::result<traits::context_type> traits::try_create_context(reloco::span<con
   }
 
   const unsigned long phdr = getauxval(AT_PHDR);
+  reloco::string_view execfn;
+  RELOCO_UNSAFE("auxv is this process's auxiliary vector (this function's contract), so AT_EXECFN is its own") {
+    execfn = execfn_path(getauxval(AT_EXECFN));
+  }
   if (phdr != 0U) {
     context.preloaded[context.preloaded_count] = preloaded_image{
         .role = image_role::main_executable,
         .phdr = phdr,
         .phnum = RELOCO_TRY(reloco::try_from<std::size_t>(getauxval(AT_PHNUM))),
         .entry = getauxval(AT_ENTRY),
-        .path = execfn_path(getauxval(AT_EXECFN)),
+        .path = execfn,
     };
     ++context.preloaded_count;
   }
@@ -535,7 +548,8 @@ private:
   }
   void hex(std::uint64_t value, unsigned digits) noexcept {
     for (unsigned digit = digits; digit > 0U; --digit) {
-      put("0123456789abcdef"[(value >> ((digit - 1U) * 4U)) & 0xfU]);
+      constexpr reloco::string_view hex_digits = "0123456789abcdef";
+      put(hex_digits[(value >> ((digit - 1U) * 4U)) & 0xfU]);
     }
   }
 
@@ -546,19 +560,22 @@ private:
 
 
 /// Maps the identical pages of shared RELRO file `fd` (`range.size` bytes) over `range`.
+RELOCO_UNSAFE("callers pass a readable mapped range, whole pages, that nothing writes meanwhile")
 void attach_identical_pages(int fd, address_range range, std::size_t page) noexcept {
   const long copy = sys_mmap(0, range.size, PROT_READ, MAP_SHARED, fd, 0);
   if (failed(copy)) {
     return;
   }
-  const auto *const shared = std::bit_cast<const unsigned char *>(copy);
-  const auto *const own = std::bit_cast<const unsigned char *>(range.base);
+  reloco::span<const unsigned char> shared;
+  reloco::span<const unsigned char> own;
+  RELOCO_UNSAFE("copy is the file just mapped readable and range the caller's readable range, range.size bytes each") {
+    shared = reloco::span<const unsigned char>(std::bit_cast<const unsigned char *>(copy), range.size);
+    own = reloco::span<const unsigned char>(std::bit_cast<const unsigned char *>(range.base), range.size);
+  }
   for (std::size_t offset = 0; offset < range.size; offset += page) {
-    bool same = true;
-    for (std::size_t index = offset; index < offset + page && same; ++index) {
-      same = shared[index] == own[index];
-    }
-    if (same) {
+    const auto theirs = shared.try_subspan(offset, page);
+    const auto ours = own.try_subspan(offset, page);
+    if (theirs.has_value() && ours.has_value() && theirs->equals(*ours)) {
       // Read-only and private: the page cache's page, which the file's owner (this user) alone could change.
       static_cast<void>(sys_mmap(range.base + offset, page, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset));
     }
@@ -580,11 +597,12 @@ void sys_publish(const reloco::array<char, PATH_MAX> &temporary, const reloco::a
 }
 
 /// Writes `range` to the new file `fd`.
+RELOCO_UNSAFE("callers pass a readable mapped range")
 [[nodiscard]] bool write_all(int fd, address_range range) noexcept {
-  const auto *const bytes = std::bit_cast<const unsigned char *>(range.base);
   std::size_t done = 0;
   while (done < range.size) {
-    const long written = sys_write(fd, bytes + done, range.size - done);
+    // The kernel reads the bytes past `done`, within the caller's range.
+    const long written = sys_write(fd, std::bit_cast<const void *>(range.base + done), range.size - done);
     if (written <= 0) {
       return false;
     }

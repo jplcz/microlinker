@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <fstream>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -39,28 +40,30 @@ std::string maps_line(unsigned long base) {
 
 // AT_EXECFD (binfmt_misc's open-binary flag): handed over once; fd 0 counts.
 TEST(OsLinux, HandsOverTheExecFileOnce) {
-  constexpr unsigned long at_pagesz = 6;
-  constexpr unsigned long at_execfd = 2;
-  const reloco::array<unsigned long, 6> with{at_pagesz, 4096, at_execfd, 0, 0, 0};
-  auto context = backend::try_create_context(reloco::span<const unsigned long>(with));
-  ASSERT_TRUE(context.has_value());
-  auto file = backend::try_take_exec_file(reloco::value_ref(*context));
-  ASSERT_TRUE(file.has_value());
-  EXPECT_EQ(file->fd, 0);
-  auto again = backend::try_take_exec_file(reloco::value_ref(*context));
-  ASSERT_FALSE(again.has_value());
-  EXPECT_EQ(again.error(), reloco::error::not_found);
+  RELOCO_UNSAFE("the vectors hold no addresses: the context keeps nothing they name") {
+    constexpr unsigned long at_pagesz = 6;
+    constexpr unsigned long at_execfd = 2;
+    const reloco::array<unsigned long, 6> with{at_pagesz, 4096, at_execfd, 0, 0, 0};
+    auto context = backend::try_create_context(reloco::span<const unsigned long>(with));
+    ASSERT_TRUE(context.has_value());
+    auto file = backend::try_take_exec_file(reloco::value_ref(*context));
+    ASSERT_TRUE(file.has_value());
+    EXPECT_EQ(file->fd, 0);
+    auto again = backend::try_take_exec_file(reloco::value_ref(*context));
+    ASSERT_FALSE(again.has_value());
+    EXPECT_EQ(again.error(), reloco::error::not_found);
 
-  const reloco::array<unsigned long, 4> without{at_pagesz, 4096, 0, 0};
-  auto plain = backend::try_create_context(reloco::span<const unsigned long>(without));
-  ASSERT_TRUE(plain.has_value());
-  EXPECT_FALSE(backend::try_take_exec_file(reloco::value_ref(*plain)).has_value());
+    const reloco::array<unsigned long, 4> without{at_pagesz, 4096, 0, 0};
+    auto plain = backend::try_create_context(reloco::span<const unsigned long>(without));
+    ASSERT_TRUE(plain.has_value());
+    EXPECT_FALSE(backend::try_take_exec_file(reloco::value_ref(*plain)).has_value());
+  }
 }
 
 TEST(OsLinux, AllocatesAlignedMemoryWithItsAccess) {
   auto context = backend::try_create_context();
   ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(*context);
+  reloco::value_ref ctx(std::as_const(*context));
   const std::size_t page = backend::page_size(reloco::value_ref<const backend::context_type>(*context));
   ASSERT_GE(page, 4096U);
 
@@ -83,7 +86,7 @@ TEST(OsLinux, AllocatesAlignedMemoryWithItsAccess) {
 TEST(OsLinux, PlacesMemoryInsideAReservation) {
   auto context = backend::try_create_context();
   ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(*context);
+  reloco::value_ref ctx(std::as_const(*context));
   const std::size_t page = context->page_size;
   auto reservation = backend::try_reserve(ctx, 3 * page, page);
   ASSERT_TRUE(reservation.has_value());
@@ -104,7 +107,7 @@ TEST(OsLinux, PlacesMemoryInsideAReservation) {
 TEST(OsLinux, NamesAllocations) {
   auto context = backend::try_create_context();
   ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(*context);
+  reloco::value_ref ctx(std::as_const(*context));
   const std::size_t page = context->page_size;
   auto range = backend::try_allocate(ctx, page, page, memory_protection{.read = true}, "microlinker [named] test");
   ASSERT_TRUE(range.has_value());
@@ -120,7 +123,7 @@ TEST(OsLinux, NamesAllocations) {
 TEST(OsLinux, RejectsBadArguments) {
   auto context = backend::try_create_context();
   ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(*context);
+  reloco::value_ref ctx(std::as_const(*context));
   EXPECT_FALSE(backend::try_reserve(ctx, 0, 4096).has_value());
   EXPECT_FALSE(backend::try_reserve(ctx, 4096, 3000).has_value());
   EXPECT_FALSE(backend::try_allocate(ctx, 0, 4096, memory_protection{.read = true}, {}).has_value());
@@ -132,7 +135,7 @@ TEST(OsLinux, RejectsBadArguments) {
 TEST(OsLinux, ReadsAndMapsOwnExecutable) {
   auto context = backend::try_create_context();
   ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(*context);
+  reloco::value_ref ctx(std::as_const(*context));
 
   auto file = backend::try_open(ctx, "/proc/self/exe");
   ASSERT_TRUE(file.has_value());
@@ -189,7 +192,7 @@ TEST(OsLinux, ReportsKernelMappedImages) {
 TEST(OsLinux, OpenReportsMissingFile) {
   auto context = backend::try_create_context();
   ASSERT_TRUE(context.has_value());
-  reloco::value_ref ctx(*context);
+  reloco::value_ref ctx(std::as_const(*context));
   auto file = backend::try_open(ctx, "/nonexistent/microlinker-test");
   ASSERT_FALSE(file.has_value());
 }

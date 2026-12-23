@@ -72,6 +72,7 @@ public:
   }
 
   /** @brief Readable and writable pages covering at least `bytes`, aligned to at least `alignment`. */
+  RELOCO_UNSAFE("callers free the block exactly once, through this allocator")
   [[nodiscard]] reloco::result<os::address_range> try_allocate(std::size_t bytes,
                                                                std::size_t alignment) const noexcept {
     if (bytes == 0U) {
@@ -84,6 +85,7 @@ public:
   }
 
   /** @brief Whether a block of `old_size` bytes already has room for `new_size` (both round to the same pages). */
+  RELOCO_UNSAFE("callers pass a live block this allocator returned")
   [[nodiscard]] reloco::result<std::size_t> try_expand_in_place(std::size_t old_size, std::size_t new_size) const noexcept {
     const std::size_t have = RELOCO_TRY(try_round(old_size));
     if (new_size > have) {
@@ -93,6 +95,8 @@ public:
   }
 
   /** @brief Moves a block to new pages of at least `new_size` bytes, copying what fits, and frees the old ones. */
+  RELOCO_UNSAFE("callers pass a live block of old_size bytes this allocator returned, and use only the returned one "
+                "afterwards")
   [[nodiscard]] reloco::result<os::address_range>
   try_reallocate(unsigned long base, std::size_t old_size, std::size_t new_size, std::size_t alignment) const noexcept {
     const os::address_range fresh = RELOCO_TRY(try_allocate(new_size, alignment));
@@ -107,6 +111,7 @@ public:
   }
 
   /** @brief Gives back the pages of a block of `bytes` at `base` (as allocated: the size rounds the same way). */
+  RELOCO_UNSAFE("callers pass a block of bytes this allocator returned, and do not use it afterwards")
   void deallocate(unsigned long base, std::size_t bytes) const noexcept {
     const auto size = try_round(bytes);
     if (size.has_value()) {
@@ -170,6 +175,7 @@ struct RELOCO_UNSAFE("ctx_ only reaches a Sync backend context, through calls th
 template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_allocator_tag<Tag>> {
   using context_type = microlinker::rtld::page_allocator_context<Tag>;
 
+  RELOCO_UNSAFE("callers free the block exactly once, through this allocator")
   [[nodiscard]] static result<mem_block> allocate(value_ref<const context_type> ctx, std::size_t bytes,
                                                   std::size_t alignment) noexcept {
     const microlinker::os::address_range range = RELOCO_TRY(ctx->try_allocate(bytes, alignment));
@@ -178,16 +184,20 @@ template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_
     }
   }
 
+  RELOCO_UNSAFE("callers pass a block this allocator returned, with its size, and do not use it afterwards")
   static void deallocate(value_ref<const context_type> ctx, void *ptr, std::size_t bytes) noexcept {
     ctx->deallocate(std::bit_cast<unsigned long>(ptr), bytes);
   }
 
+  RELOCO_UNSAFE("callers pass a live block this allocator returned")
   [[nodiscard]] static result<std::size_t> expand_in_place(value_ref<const context_type> ctx, void *ptr,
                                                            std::size_t old_size, std::size_t new_size) noexcept {
     static_cast<void>(ptr); // the answer depends only on the page rounding
     return ctx->try_expand_in_place(old_size, new_size);
   }
 
+  RELOCO_UNSAFE("callers pass a live block this allocator returned, with its size, and use only the result "
+                "afterwards")
   [[nodiscard]] static result<mem_block> reallocate(value_ref<const context_type> ctx, void *ptr, std::size_t old_size,
                                                     std::size_t new_size, std::size_t alignment) noexcept {
     const microlinker::os::address_range range =
