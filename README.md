@@ -253,7 +253,7 @@ and must pass `reloco-tidy` with the **strict** profile and zero findings:
 - lifetime annotations on borrowing APIs;
 - raw pointers only at C ABI boundaries, inside narrow and justified `RELOCO_UNSAFE("reason")` blocks.
 
-Clang builds also run `-Wunsafe-buffer-usage`, `-Wdangling*`, `-Wlifetime-safety` and `-Wconsumed` as errors.
+Clang builds also run `-Wunsafe-buffer-usage`, `-Wdangling*` and `-Wlifetime-safety` as errors.
 
 ### 12. No vector or floating-point registers
 

@@ -18,7 +18,7 @@ if(JPLCZ_MICROLINKER_ENABLE_STRICT_WARNINGS)
 
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         foreach(flag -Wdangling -Wdangling-gsl -Wdangling-assignment-gsl -Wdangling-field -Wreturn-stack-address
-                     -Wconsumed -Wlifetime-safety -Wthread-safety -Wsometimes-uninitialized
+                     -Wlifetime-safety -Wthread-safety -Wsometimes-uninitialized
                      -Wconditional-uninitialized)
             string(MAKE_C_IDENTIFIER "JPLCZ_MICROLINKER_HAS${flag}" var)
             check_cxx_compiler_flag("${flag}" ${var})

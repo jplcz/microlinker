@@ -141,7 +141,7 @@ public:
     }
   }
 
-  void commit() noexcept { committed_ = true; }
+  void commit() && noexcept { committed_ = true; }
 
 private:
   reloco::value_ref<typename traits::context_type> ctx_;
@@ -459,7 +459,7 @@ try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_typ
     }
   }
 
-  guard.commit();
+  std::move(guard).commit();
   return reloco::result<mapped_image>(std::move(image));
 }
 
