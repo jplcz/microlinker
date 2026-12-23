@@ -32,7 +32,9 @@
 #include <microlinker/config.hpp>
 #include <microlinker/rtld/object_info.hpp>
 
+#include <reloco/detail/assert.hpp>
 #include <reloco/lifetime.hpp>
+#include <reloco/optional.hpp>
 #include <reloco/span.hpp>
 #include <reloco/string_view.hpp>
 
@@ -57,50 +59,52 @@ inline constexpr std::size_t dtv_header_words = 6;
  */
 struct loader_hooks {
   /// `__tls_get_addr`'s slow path: the address of `offset` in `module`'s block for thread `tp`.
-  void *(*tls_slow)(void *loader, unsigned long tp, unsigned long module, unsigned long offset) noexcept = nullptr;
+  void *(*tls_slow)(const void *loader, unsigned long tp, unsigned long module,
+                    unsigned long offset) noexcept = nullptr;
   /// `rtld_abi.h` `allocate_tls`: a new thread pointer, 0 on failure.
-  unsigned long (*allocate_tls)(void *loader, unsigned long copy_from, std::size_t tcb_size,
+  unsigned long (*allocate_tls)(const void *loader, unsigned long copy_from, std::size_t tcb_size,
                                 std::size_t tcb_align) noexcept = nullptr;
   /// `rtld_abi.h` `free_tls`.
-  void (*free_tls)(void *loader, unsigned long tp) noexcept = nullptr;
+  void (*free_tls)(const void *loader, unsigned long tp) noexcept = nullptr;
   /// `rtld_abi.h` `thread_exit`, for the calling thread `tp`.
-  void (*thread_exit)(void *loader, unsigned long tp) noexcept = nullptr;
+  void (*thread_exit)(const void *loader, unsigned long tp) noexcept = nullptr;
   /// `rtld_abi.h` `fork_prepare` / `fork_parent` / `fork_child`.
-  void (*fork_prepare)(void *loader) noexcept = nullptr;
-  void (*fork_parent)(void *loader) noexcept = nullptr;
-  void (*fork_child)(void *loader) noexcept = nullptr;
+  void (*fork_prepare)(const void *loader) noexcept = nullptr;
+  void (*fork_parent)(const void *loader) noexcept = nullptr;
+  void (*fork_child)(const void *loader) noexcept = nullptr;
   /// `rtld_abi.h` `open` / `open_from` (`mode` is `MICROLINKER_OPEN_*`; `caller` an address in the calling
   /// object, 0 if unknown): the handle, or 0 with the reason in `error`.
-  unsigned long (*open)(void *loader, long lmid, reloco::string_view name, unsigned mode, unsigned long caller,
+  unsigned long (*open)(const void *loader, long lmid, reloco::string_view name, unsigned mode, unsigned long caller,
                         reloco::span<char> error) noexcept = nullptr;
   /// `rtld_abi.h` `close`: 0, or -1 with the reason in `error`.
-  int (*close)(void *loader, unsigned long handle, reloco::span<char> error) noexcept = nullptr;
+  int (*close)(const void *loader, unsigned long handle, reloco::span<char> error) noexcept = nullptr;
   /// `rtld_abi.h` `symbol`: the address, or 0 with the reason in `error`. `handle` 0 is the default scope, ~0 next.
-  unsigned long (*symbol)(void *loader, unsigned long handle, reloco::string_view name, reloco::string_view version,
-                          unsigned long caller, reloco::span<char> error) noexcept = nullptr;
+  unsigned long (*symbol)(const void *loader, unsigned long handle, reloco::string_view name,
+                          reloco::string_view version, unsigned long caller,
+                          reloco::span<char> error) noexcept = nullptr;
   /// `rtld_abi.h` `address`: whether a loaded object holds `address`, described in `info`.
-  bool (*address)(void *loader, unsigned long address, address_info &info) noexcept = nullptr;
+  bool (*address)(const void *loader, unsigned long address, address_info &info) noexcept = nullptr;
   /// `rtld_abi.h` `iterate_phdr`: `visit(info, data)` per object until it returns non-zero.
-  int (*iterate_phdr)(void *loader, int (*visit)(const phdr_info &info, void *data) noexcept, void *data) noexcept =
-      nullptr;
+  int (*iterate_phdr)(const void *loader, int (*visit)(const phdr_info &info, void *data) noexcept,
+                      void *data) noexcept = nullptr;
   /// The namespace of the object holding `address`, -1 if none (`is_initial_namespace`).
-  long (*address_namespace)(void *loader, unsigned long address) noexcept = nullptr;
+  long (*address_namespace)(const void *loader, unsigned long address) noexcept = nullptr;
   /// Lazy binding (`plt.hpp`): binds PLT slot `index` of the object `cookie` names and returns its target.
-  unsigned long (*plt_fixup)(void *loader, unsigned long cookie, unsigned long index) noexcept = nullptr;
+  unsigned long (*plt_fixup)(const void *loader, unsigned long cookie, unsigned long index) noexcept = nullptr;
   /// `rtld_abi.h` `handle_namespace`: the namespace of handle `handle`, -1 if it is not one.
-  long (*handle_namespace)(void *loader, unsigned long handle) noexcept = nullptr;
+  long (*handle_namespace)(const void *loader, unsigned long handle) noexcept = nullptr;
   /// `rtld_abi.h` `handle_phdr`: `visit(info, data)` for handle `handle`; -1 if it is not one.
-  int (*handle_phdr)(void *loader, unsigned long handle, int (*visit)(const phdr_info &info, void *data) noexcept,
+  int (*handle_phdr)(const void *loader, unsigned long handle, int (*visit)(const phdr_info &info, void *data) noexcept,
                      void *data) noexcept = nullptr;
   /// `rtld_abi.h` `origin`: writes the directory to `out` (truncated, NUL-terminated); its length, -1 if no handle.
-  long (*origin)(void *loader, unsigned long handle, reloco::span<char> out) noexcept = nullptr;
+  long (*origin)(const void *loader, unsigned long handle, reloco::span<char> out) noexcept = nullptr;
   /// `dlerror` for the `ld.so`'s own `dl*` exports (dlfcn.cpp): records `message` as the calling thread's
   /// pending error (truncated to `MICROLINKER_RTLD_ERROR_SIZE - 1` bytes).
-  void (*set_thread_error)(void *loader, reloco::string_view message) noexcept = nullptr;
+  void (*set_thread_error)(const void *loader, reloco::string_view message) noexcept = nullptr;
   /// Takes the calling thread's pending error: the message (valid until the thread's next error), or nullptr.
-  const char *(*take_thread_error)(void *loader) noexcept = nullptr;
+  const char *(*take_thread_error)(const void *loader) noexcept = nullptr;
   /// `rtld_abi.h` `search_path`: `visit(directory, source, data)` per directory; -1 if `handle` is not one.
-  int (*search_path)(void *loader, unsigned long handle,
+  int (*search_path)(const void *loader, unsigned long handle,
                      int (*visit)(reloco::string_view directory, unsigned source, void *data) noexcept,
                      void *data) noexcept = nullptr;
 };
@@ -109,7 +113,17 @@ struct loader_hooks {
  *         reader never pairs one loader's hooks with another loader. */
 struct RELOCO_POINTER active_loader {
   const loader_hooks *hooks = nullptr;
-  void *loader = nullptr;
+  const void *loader = nullptr;
+
+  /** @brief The hook table. Writing the fields is unsafe code (they are raw pointers), whose contract is that
+   *         `hooks` names the static hook table of the loader `loader` names. */
+  [[nodiscard]] const loader_hooks &table() const & noexcept RELOCO_LIFETIMEBOUND {
+    RELOCO_ASSERT(hooks != nullptr, "active_loader: an empty registration has no hooks");
+    RELOCO_UNSAFE("hooks is non-null (asserted) and, by the fields' contract, the loader's static hook table") {
+      return *hooks;
+    }
+  }
+  const loader_hooks &table() const && = delete;
 };
 
 /** @brief The process's TLS generation, bumped whenever a TLS module is added. A DTV is current when its
@@ -120,9 +134,14 @@ struct RELOCO_POINTER active_loader {
  *         (`loader::try_activate`) and releases it the same way when destroyed. */
 [[nodiscard]] std::atomic<const active_loader *> &active_loader_slot() noexcept;
 
+/** @brief The active loader's registration, if a loader is active. A loader withdraws it before it goes (its
+ *         destructor), so it stays valid during any call into the loader, which the loader cannot outlast. */
+[[nodiscard]] reloco::optional<const active_loader &> active_registration() noexcept;
+
 /** @brief The calling thread's thread pointer. */
 [[nodiscard]] inline unsigned long read_thread_pointer() noexcept {
   unsigned long tp = 0;
+  RELOCO_UNSAFE("reads the thread pointer register (or the TCB word it names) into tp, and touches nothing else") {
 #if defined(__x86_64__)
   __asm__("movq %%fs:0, %0" : "=r"(tp)); // the TCB's self pointer
 #elif defined(__i386__)
@@ -136,6 +155,7 @@ struct RELOCO_POINTER active_loader {
 #else
 #error "read_thread_pointer: unsupported architecture"
 #endif
+  }
   return tp;
 }
 

@@ -139,6 +139,7 @@ public:
    * Fails with `error::out_of_bounds` when they do not: the segment lies past a parsed prefix, or `segment` did
    * not come from this file.
    */
+  RELOCO_LT_RETURN(image)
   [[nodiscard]] reloco::result<reloco::span<const std::byte>>
   try_segment_bytes(const program_header &segment) const noexcept;
 
@@ -146,7 +147,7 @@ private:
   elf_file(reloco::span<const std::byte> image RELOCO_LIFETIMEBOUND, const file_header &header) noexcept
       : image_(image), header_(header) {}
 
-  reloco::span<const std::byte> image_{};
+  reloco::span<const std::byte> image_ RELOCO_LT(image){};
   file_header header_{};
 };
 

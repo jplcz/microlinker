@@ -24,6 +24,16 @@ std::atomic<const active_loader *> &active_loader_slot() noexcept {
   return slot;
 }
 
+reloco::optional<const active_loader &> active_registration() noexcept {
+  const active_loader *const registration = active_loader_slot().load(std::memory_order_acquire);
+  if (registration == nullptr) {
+    return reloco::nullopt;
+  }
+  RELOCO_UNSAFE("a non-null slot names the registration of the active loader, which withdraws it before it goes") {
+    return *registration;
+  }
+}
+
 } // namespace microlinker::rtld
 
 // __tls_get_addr works on raw machine addresses: the thread pointer, the DTV it points to and the blocks the DTV
@@ -42,9 +52,8 @@ unsigned long tls_address(unsigned long tp, unsigned long module, unsigned long 
     return dtv[module] + offset;
   }
   // A thread with TLS exists, so a loader is active: it allocated that TLS and stays active while threads run.
-  const microlinker::rtld::active_loader *const active =
-      microlinker::rtld::active_loader_slot().load(std::memory_order_acquire);
-  return std::bit_cast<unsigned long>(active->hooks->tls_slow(active->loader, tp, module, offset));
+  const auto active = microlinker::rtld::active_registration();
+  return std::bit_cast<unsigned long>(active->table().tls_slow(active->loader, tp, module, offset));
 }
 
 } // namespace

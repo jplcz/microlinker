@@ -98,7 +98,8 @@ struct dynamic_info {
   }
 
   /** @brief The `index`-th `DT_NEEDED` name, in dynamic-section order. */
-  [[nodiscard]] reloco::result<reloco::string_view> try_needed(const image_view &image,
+  RELOCO_LT_RETURN(image)
+  [[nodiscard]] reloco::result<reloco::string_view> try_needed(const image_view &image RELOCO_LT_INNER(image),
                                                                std::size_t index) const noexcept;
 
   /** @brief One filtee: a name from `DT_FILTER` or `DT_AUXILIARY`. */
@@ -108,17 +109,24 @@ struct dynamic_info {
   };
 
   /** @brief The `index`-th filtee, in dynamic-section order. */
-  [[nodiscard]] reloco::result<filtee> try_filtee(const image_view &image,
+  RELOCO_LT_RETURN(image)
+  [[nodiscard]] reloco::result<filtee> try_filtee(const image_view &image RELOCO_LT_INNER(image),
                                                   std::size_t index) const noexcept;
 
   /** @brief `DT_SONAME`, or `error::not_found`. */
-  [[nodiscard]] reloco::result<reloco::string_view> try_soname(const image_view &image) const noexcept;
+  RELOCO_LT_RETURN(image)
+  [[nodiscard]] reloco::result<reloco::string_view>
+  try_soname(const image_view &image RELOCO_LT_INNER(image)) const noexcept;
 
   /** @brief `DT_RPATH`, or `error::not_found`. */
-  [[nodiscard]] reloco::result<reloco::string_view> try_rpath(const image_view &image) const noexcept;
+  RELOCO_LT_RETURN(image)
+  [[nodiscard]] reloco::result<reloco::string_view>
+  try_rpath(const image_view &image RELOCO_LT_INNER(image)) const noexcept;
 
   /** @brief `DT_RUNPATH`, or `error::not_found`. */
-  [[nodiscard]] reloco::result<reloco::string_view> try_runpath(const image_view &image) const noexcept;
+  RELOCO_LT_RETURN(image)
+  [[nodiscard]] reloco::result<reloco::string_view>
+  try_runpath(const image_view &image RELOCO_LT_INNER(image)) const noexcept;
 };
 
 } // namespace microlinker::elf

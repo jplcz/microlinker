@@ -45,7 +45,10 @@ struct segment_access {
   std::uint8_t flags = 0; ///< The segment's `PF_*` bits; writable without `PF_W` = opened for text relocations.
 };
 
-/** @brief A borrowed view of a mapped image's memory. */
+/**
+ * @brief A borrowed view of a mapped image's memory. What it reads (`try_bytes`, `try_string`) borrows the memory,
+ *        not the view: Rust's `&'m [u8]`, so a copy of the view may go while the bytes stay borrowed.
+ */
 class RELOCO_POINTER image_view {
 public:
   image_view(reloco::span<std::byte> memory RELOCO_LIFETIMEBOUND, unsigned long vaddr_base, elf_class file_class,
@@ -70,6 +73,7 @@ public:
    * @return The bytes, or `error::out_of_bounds` if any lies outside the image (or outside every segment), or
    *         `error::permission_denied` if `writable` is requested outside a writable segment.
    */
+  RELOCO_LT_RETURN(memory)
   [[nodiscard]] reloco::result<reloco::span<std::byte>> try_bytes(unsigned long vaddr, unsigned long size,
                                                                   bool writable = false) const noexcept;
 
@@ -89,6 +93,7 @@ public:
    * @return The string without its terminator, or `error::out_of_bounds` if it is not terminated inside the
    *         table.
    */
+  RELOCO_LT_RETURN(memory)
   [[nodiscard]] reloco::result<reloco::string_view> try_string(unsigned long table, unsigned long table_size,
                                                                unsigned long offset) const noexcept;
 
@@ -96,7 +101,7 @@ private:
   [[nodiscard]] reloco::result<void> try_check_segment(unsigned long vaddr, unsigned long size,
                                                        bool writable) const noexcept;
 
-  reloco::span<std::byte> memory_{};
+  reloco::span<std::byte> memory_ RELOCO_LT(memory){};
   reloco::span<const segment_access> segments_{};
   unsigned long vaddr_base_ = 0;
   elf_class class_ = elf_class::elf64;

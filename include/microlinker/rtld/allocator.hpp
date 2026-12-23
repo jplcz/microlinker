@@ -24,6 +24,7 @@
 
 #include <microlinker/config.hpp>
 #include <microlinker/os/backend.hpp>
+#include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/memory.hpp>
 
 #include <reloco/allocator.hpp>
@@ -33,12 +34,14 @@
 #include <reloco/int_ops.hpp>
 #include <reloco/lifetime.hpp>
 #include <reloco/pool_allocator.hpp>
+#include <reloco/send_sync.hpp>
 #include <reloco/span.hpp>
 #include <reloco/value_ref.hpp>
 
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace microlinker::rtld {
 
@@ -64,7 +67,7 @@ public:
   }
 
   [[nodiscard]] std::size_t page_size() const noexcept {
-    return traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx_));
+    return traits::page_size(reloco::value_ref<const typename traits::context_type>(ctx_));
   }
 
   /** @brief Readable and writable pages covering at least `bytes`, aligned to at least `alignment`. */
@@ -122,8 +125,10 @@ template <typename Tag>
   requires os::os_backend<Tag>
 class RELOCO_OWNER loader_heap {
 public:
-  explicit loader_heap(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx RELOCO_LIFETIMEBOUND) noexcept
-      : pages_(ctx), buckets_(min_alignment, reloco::allocator_ref(page_allocator_tag<Tag>{}, pages_), pages_.page_size()) {}
+  explicit loader_heap(
+      reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx RELOCO_LIFETIMEBOUND) noexcept
+      : pages_(ctx), buckets_(min_alignment, reloco::allocator_ref(page_allocator_tag<Tag>{}, pages_),
+                              pages_.page_size(), std::in_place, ctx) {}
   loader_heap(const loader_heap &) = delete;
   loader_heap(loader_heap &&) = delete;
   loader_heap &operator=(const loader_heap &) = delete;
@@ -144,11 +149,20 @@ private:
   static constexpr std::size_t min_alignment = 16;
 
   page_allocator_context<Tag> pages_;
-  reloco::bucket_allocator<reloco::null_mutex, 16, 32, 64, 128, 256, 512> buckets_;
+  /// Each bucket under a loader lock of its own: the heap is reloco's default allocator, reachable from any thread
+  /// (Rust's `GlobalAlloc` is Sync). The lock masks signals, so a handler that allocates (`__tls_get_addr`'s slow
+  /// path) never interrupts a bucket half-way through a change.
+  reloco::bucket_allocator<loader_lock<Tag>, 16, 32, 64, 128, 256, 512> buckets_;
 };
 
 } // namespace microlinker::rtld
 
+/// The page allocator only calls the backend through `ctx_`, a reference to a context `os_backend` requires to be
+/// Sync.
+template <typename Tag>
+  requires microlinker::os::os_backend<Tag>
+struct RELOCO_UNSAFE("ctx_ only reaches a Sync backend context, through calls that change nothing in the allocator")
+    reloco::is_sync<microlinker::rtld::page_allocator_context<Tag>> : std::true_type {};
 
 /// reloco's allocator contract passes raw block pointers; they are converted to backend addresses right here.
 template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_allocator_tag<Tag>> {
@@ -157,7 +171,9 @@ template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_
   [[nodiscard]] static result<mem_block> allocate(value_ref<context_type> ctx, std::size_t bytes,
                                                   std::size_t alignment) noexcept {
     const microlinker::os::address_range range = RELOCO_TRY(ctx->try_allocate(bytes, alignment));
-    return mem_block{.ptr = std::bit_cast<void *>(range.base), .size = range.size};
+    RELOCO_UNSAFE("reloco's allocator contract passes blocks as raw pointers: this one is the range just allocated") {
+      return mem_block{.ptr = std::bit_cast<void *>(range.base), .size = range.size};
+    }
   }
 
   static void deallocate(value_ref<context_type> ctx, void *ptr, std::size_t bytes) noexcept {
@@ -174,7 +190,9 @@ template <typename Tag> struct reloco::allocator_traits<microlinker::rtld::page_
                                                     std::size_t new_size, std::size_t alignment) noexcept {
     const microlinker::os::address_range range =
         RELOCO_TRY(ctx->try_reallocate(std::bit_cast<unsigned long>(ptr), old_size, new_size, alignment));
-    return mem_block{.ptr = std::bit_cast<void *>(range.base), .size = range.size};
+    RELOCO_UNSAFE("reloco's allocator contract passes blocks as raw pointers: this one is the range just allocated") {
+      return mem_block{.ptr = std::bit_cast<void *>(range.base), .size = range.size};
+    }
   }
 };
 

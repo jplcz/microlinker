@@ -23,10 +23,13 @@
 namespace microlinker::rtld {
 
 /**
- * @brief Makes `*alloc` reloco's default allocator. `alloc` and the allocator it refers to must live as long as
- *        the process (the `ld.so` keeps both in its process state). Installing again replaces it; reading the
- *        default is AS-safe.
+ * @brief Makes `*alloc` reloco's default allocator. Installing again replaces it; reading the default is AS-safe.
+ *
+ * Unsafe: a process-wide pointer keeps `alloc`, which nothing ties to its lifetime (Rust would ask for a
+ * `&'static`). `alloc` and the allocator it refers to must live as long as the process (the `ld.so` keeps both in
+ * its process state).
  */
-void install_default_allocator(const reloco::allocator_ref &alloc RELOCO_LT(static)) noexcept;
+RELOCO_UNSAFE("callers pass a handle that, with its allocator, lives as long as the process")
+void install_default_allocator(const reloco::allocator_ref &alloc) noexcept;
 
 } // namespace microlinker::rtld

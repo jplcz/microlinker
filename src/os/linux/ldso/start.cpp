@@ -286,7 +286,9 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
   const unsigned long heap_at = (memory->base + sizeof(process_state) + 15U) & ~15UL;
   state->heap = new (std::bit_cast<void *>(heap_at)) heap_type(reloco::value_ref(context));
   state->heap_ref = state->heap->ref();
-  rtld::install_default_allocator(state->heap_ref); // both live as long as the process
+  RELOCO_UNSAFE("the heap and its handle live in the process state, which is never freed") {
+    rtld::install_default_allocator(state->heap_ref);
+  }
 
   // Run directly: the program is argv[1], and the program must see the arguments after it.
   bool direct = false;
@@ -392,7 +394,10 @@ extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_
       }
     }
   }
-  rtld::set_startup_state(reloco::span<const unsigned long>(vector), c_string(argv[0]));
+  RELOCO_UNSAFE("the auxiliary vector and argv[0] are on the initial stack, which lives as long as the process; "
+                "no other thread exists yet") {
+    rtld::set_startup_state(reloco::span<const unsigned long>(vector), c_string(argv[0]));
+  }
   start_out[0] = std::bit_cast<unsigned long>(sp); // the program's stack pointer
   start_out[1] = std::bit_cast<unsigned long>(&microlinker_ldso_fini); // its rtld_fini
   g_exit_loader.store(&ld, std::memory_order_release);

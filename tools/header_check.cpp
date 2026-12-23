@@ -68,7 +68,7 @@ void instantiate(reloco::value_ref<os::os_backend_traits<os::archetype_backend_t
   logger.info("plain");
   logger.warn("{:#x}", 0x10U);
   logger.error("{}", true);
-  install_panic_backend<os::archetype_backend_tag>(ctx);
+  RELOCO_UNSAFE("only instantiated, never run") { install_panic_backend<os::archetype_backend_tag>(ctx); }
 }
 
 /// Instantiates the mapper and the relocator against the archetype backend.

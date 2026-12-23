@@ -59,7 +59,7 @@ inline constexpr std::size_t inline_load_segments = 5;
 
 /** @brief A mapped image: where it is and what the loader needs from its program headers. */
 struct mapped_image {
-  explicit mapped_image(reloco::allocator_ref alloc) noexcept : segments(alloc) {}
+  explicit mapped_image(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept : segments(alloc) {}
 
   os::address_range reservation{};
   unsigned long vaddr_base = 0; ///< Link-time address of `reservation.base`.
@@ -238,7 +238,8 @@ template <typename Tag>
   requires os::os_backend<Tag>
 [[nodiscard]] reloco::result<mapped_image>
 try_adopt_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
-                const elf::elf_file &elf, unsigned long load_bias, reloco::allocator_ref alloc) noexcept {
+                const elf::elf_file &elf, unsigned long load_bias,
+                reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept {
   using traits = os::os_backend_traits<Tag>;
   const elf::file_header header = elf.header();
   if ((header.type != elf::et_dyn && header.type != elf::et_exec) || !arch::matches<arch::host_arch>(elf) ||
@@ -321,14 +322,14 @@ template <typename Tag>
 [[nodiscard]] reloco::result<mapped_image>
 try_map_image(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx,
               typename os::os_backend_traits<Tag>::file_type file, const elf::elf_file &elf,
-              reloco::allocator_ref alloc, reloco::string_view name = {}) noexcept {
+              reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, reloco::string_view name = {}) noexcept {
   using traits = os::os_backend_traits<Tag>;
   const elf::file_header header = elf.header();
   if (header.type != elf::et_dyn || !arch::matches<arch::host_arch>(elf) || elf.order() != reloco::native_byte_order) {
     return reloco::unexpected(reloco::error::unsupported_operation);
   }
 
-  const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
+  const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(ctx));
   const detail::layout layout = RELOCO_TRY(detail::try_layout(elf, page));
   const std::size_t total = RELOCO_TRY(reloco::try_from<std::size_t>(layout.high - layout.low));
   const std::size_t alignment = RELOCO_TRY(reloco::try_from<std::size_t>(layout.alignment));
@@ -489,7 +490,7 @@ template <typename Tag>
   if (image.relro.size == 0U) {
     return {};
   }
-  const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
+  const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(ctx));
   const unsigned long relro_end = RELOCO_TRY(reloco::checked_add(image.relro.vaddr, image.relro.size));
   const unsigned long start = detail::page_down(image.relro.vaddr, page);
   const unsigned long end = detail::page_down(relro_end, page);
@@ -568,7 +569,8 @@ template <typename Tag>
 try_set_text_writable_now(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx, mapped_image &image,
                       bool writable) noexcept {
   using traits = os::os_backend_traits<Tag>;
-  const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(*ctx));
+  const unsigned long page = traits::page_size(reloco::value_ref<const typename traits::context_type>(ctx));
+  const unsigned long load_bias = image.load_bias; // read before the segments are borrowed to change them
   for (elf::segment_access &segment : image.segments) {
     if ((segment.flags & elf::pf_w) != 0U || segment.writable == writable) {
       continue;
@@ -579,7 +581,7 @@ try_set_text_writable_now(reloco::value_ref<typename os::os_backend_traits<Tag>:
     protection.write = writable;
     RELOCO_RETURN_IF_ERROR(traits::try_protect(
         ctx,
-        os::address_range{.base = image.runtime(start), .size = RELOCO_TRY(reloco::try_from<std::size_t>(end - start))},
+        os::address_range{.base = start + load_bias, .size = RELOCO_TRY(reloco::try_from<std::size_t>(end - start))},
         protection));
     segment.writable = writable;
   }

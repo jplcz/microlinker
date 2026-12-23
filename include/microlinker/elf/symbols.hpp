@@ -74,7 +74,8 @@ struct symbol_match {
                                                      unsigned long index) noexcept;
 
 /** @brief The name of `sym`. */
-[[nodiscard]] reloco::result<reloco::string_view> try_symbol_name(const image_view &image,
+RELOCO_LT_RETURN(image)
+[[nodiscard]] reloco::result<reloco::string_view> try_symbol_name(const image_view &image RELOCO_LT_INNER(image),
                                                                   const dynamic_info &dynamic,
                                                                   const symbol &sym) noexcept;
 

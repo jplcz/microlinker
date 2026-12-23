@@ -22,8 +22,21 @@
 // refuses every request before that: see microlinker/rtld/default_allocator.hpp.
 #define RELOCO_DEFAULT_ALLOCATOR_CUSTOM 1
 
+#include <reloco/lifetime.hpp>
+
 extern "C" [[noreturn]] void microlinker_panic(const char *expression, const char *file, int line,
                                                const char *message) noexcept;
 
+namespace microlinker::detail {
+/// The assertion macros' failure path: what they pass are string literals (the condition, `__FILE__`, a message)
+/// or a caller's NUL-terminated message, as with reloco's hosted assert handler.
+[[noreturn]] inline void reloco_assert_failed(const char *expression, const char *file, int line,
+                                              const char *message) noexcept {
+  RELOCO_UNSAFE("the assertion macros pass NUL-terminated strings: literals, or the message a caller gave them") {
+    ::microlinker_panic(expression, file, line, message);
+  }
+}
+} // namespace microlinker::detail
+
 #define RELOCO_KERNEL_PANIC(expression, file, line, message)                                                           \
-  ::microlinker_panic((expression), (file), (line), (message))
+  ::microlinker::detail::reloco_assert_failed((expression), (file), (line), (message))

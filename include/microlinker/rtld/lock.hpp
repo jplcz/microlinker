@@ -32,6 +32,7 @@
 
 #include <reloco/detail/assert.hpp>
 #include <reloco/lifetime.hpp>
+#include <reloco/send_sync.hpp>
 #include <reloco/value_ref.hpp>
 
 #include <atomic>
@@ -157,7 +158,7 @@ private:
   static constexpr std::uint32_t contended = 2;
 
   [[nodiscard]] unsigned long current_thread() const noexcept {
-    return traits::current_thread(reloco::value_ref<const context_type>(*ctx_));
+    return traits::current_thread(reloco::value_ref<const context_type>(ctx_));
   }
 
   [[nodiscard]] saved_type block_signals() const noexcept {
@@ -192,6 +193,17 @@ private:
   RELOCO_UNSAFE("owner-only: written by the acquiring thread before it publishes itself in owner_, read by the owner")
   mutable saved_type saved_{};
 };
+
+} // namespace microlinker::rtld
+
+/// A lock is shared by design: `ctx_` is a reference to the backend context, which `os_backend` requires to be Sync,
+/// and the rest is atomics and owner-only bookkeeping.
+template <typename Tag>
+  requires microlinker::os::os_backend<Tag>
+struct RELOCO_UNSAFE("ctx_ only reaches a Sync backend context; the owner-only fields are touched by the lock's "
+                     "holder alone") reloco::is_sync<microlinker::rtld::loader_lock<Tag>> : std::true_type {};
+
+namespace microlinker::rtld {
 
 /** @brief Holds a `loader_lock` for a scope. */
 template <typename Tag> class RELOCO_POINTER RELOCO_SCOPED_CAPABILITY loader_lock_guard {

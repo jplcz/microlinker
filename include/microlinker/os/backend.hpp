@@ -83,6 +83,8 @@
 #include <reloco/detail/assert.hpp>
 #include <reloco/error.hpp>
 #include <reloco/lifetime.hpp>
+#include <reloco/optional.hpp>
+#include <reloco/send_sync.hpp>
 #include <reloco/span.hpp>
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
@@ -219,12 +221,13 @@ concept os_backend =
       typename os_backend_traits<Tag>::context_type;
       typename os_backend_traits<Tag>::file_type;
     } &&
+    // Every thread reaches the context: through the loader's hooks, its lock and its heap (Rust: `Context: Sync`).
+    reloco::is_sync_v<typename os_backend_traits<Tag>::context_type> &&
     requires(reloco::value_ref<typename os_backend_traits<Tag>::context_type> ctx,
              reloco::value_ref<const typename os_backend_traits<Tag>::context_type> cctx,
              typename os_backend_traits<Tag>::file_type file, std::size_t size, std::uint64_t offset,
-             address_range range, memory_protection protection, reloco::string_view path,
-             reloco::span<std::byte> out, unsigned long address, int status, const wait_word &word,
-             std::uint32_t expected) {
+             address_range range, memory_protection protection, reloco::string_view path, reloco::span<std::byte> out,
+             unsigned long address, int status, const wait_word &word, std::uint32_t expected) {
       { os_backend_traits<Tag>::page_size(cctx) } noexcept -> std::same_as<std::size_t>;
       {
         os_backend_traits<Tag>::try_allocate(ctx, size, size, protection, path)
@@ -239,7 +242,8 @@ concept os_backend =
         os_backend_traits<Tag>::try_open(ctx, path)
       } noexcept -> std::same_as<reloco::result<typename os_backend_traits<Tag>::file_type>>;
       { os_backend_traits<Tag>::try_file_size(ctx, file) } noexcept -> std::same_as<reloco::result<std::uint64_t>>;
-      { os_backend_traits<Tag>::try_read(ctx, file, offset, out) } noexcept -> std::same_as<reloco::result<std::size_t>>;
+      { os_backend_traits<Tag>::try_read(ctx, file, offset, out)
+      } noexcept -> std::same_as<reloco::result<std::size_t>>;
       { os_backend_traits<Tag>::close(ctx, file) } noexcept -> std::same_as<void>;
       { os_backend_traits<Tag>::try_set_thread_pointer(ctx, address) } noexcept -> std::same_as<reloco::result<void>>;
       { os_backend_traits<Tag>::debug_write(ctx, path) } noexcept -> std::same_as<void>;
@@ -316,11 +320,11 @@ public:
 
     iterator() noexcept = default;
     iterator(const loaded_libraries &range RELOCO_LIFETIMEBOUND, std::size_t index) noexcept
-        : range_(&range), index_(index) {}
+        : range_(range), index_(index) {}
 
     [[nodiscard]] value_type operator*() const noexcept {
-      RELOCO_ASSERT(range_ != nullptr, "loaded_libraries: dereferencing an unset iterator");
-      return (*range_)[index_];
+      RELOCO_ASSERT(range_.has_value(), "loaded_libraries: dereferencing an unset iterator");
+      return range_.value()[index_];
     }
     iterator &operator++() noexcept {
       ++index_;
@@ -334,7 +338,7 @@ public:
     [[nodiscard]] bool operator==(const iterator &other) const noexcept { return index_ == other.index_; }
 
   private:
-    const loaded_libraries *range_ = nullptr;
+    reloco::optional<const loaded_libraries &> range_{};
     std::size_t index_ = 0;
   };
 

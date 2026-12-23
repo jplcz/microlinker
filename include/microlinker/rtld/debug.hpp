@@ -98,22 +98,34 @@ void debug_end() noexcept;
 /**
  * @brief Appends `map` to the end of `list`'s image list. Call between `debug_begin(RT_ADD)` and `debug_end()`.
  *
- * `map` must stay at the same address until `debug_remove` takes it out again: debuggers follow the raw pointers.
+ * Unsafe: the list keeps raw pointers to `map` (the debugger ABI fixes its shape, so it cannot be a pinned link that
+ * unlinks itself). `map` must stay at the same address until `debug_remove` takes it out again, and `list` must not
+ * be in it.
  */
-void debug_append(r_debug &list, link_map &map RELOCO_LT(static)) noexcept;
-void debug_append(link_map &map RELOCO_LT(static)) noexcept;
+RELOCO_UNSAFE("the caller keeps map in place, and in list, until debug_remove")
+void debug_append(r_debug &list, link_map &map RELOCO_LIFETIME_CAPTURE_BY(list)) noexcept;
+RELOCO_UNSAFE("the caller keeps map in place, and in _r_debug, until debug_remove")
+void debug_append(link_map &map) noexcept;
 
-/** @brief Unlinks `map` from `list`'s image list. Call between `debug_begin(RT_DELETE)` and `debug_end()`. */
+/**
+ * @brief Unlinks `map` from `list`'s image list. Call between `debug_begin(RT_DELETE)` and `debug_end()`. Unsafe:
+ *        it follows the list's raw pointers, which `map` must be among.
+ */
+RELOCO_UNSAFE("the caller passes a map debug_append linked into list")
 void debug_remove(r_debug &list, link_map &map) noexcept;
+RELOCO_UNSAFE("the caller passes a map debug_append linked into _r_debug")
 void debug_remove(link_map &map) noexcept;
 
 /**
  * @brief Chains a new namespace's `ns` after the last one, starting it empty and consistent, and switches the
- *        protocol to version 2 (glibc's `r_debug_extended`). `ns` must stay put until `debug_unlink_namespace`.
+ *        protocol to version 2 (glibc's `r_debug_extended`). Unsafe, as `debug_append`: `ns` must stay put until
+ *        `debug_unlink_namespace`.
  */
-void debug_link_namespace(r_debug_extended &ns RELOCO_LT(static)) noexcept;
+RELOCO_UNSAFE("the caller keeps ns in place, and chained, until debug_unlink_namespace")
+void debug_link_namespace(r_debug_extended &ns) noexcept;
 
-/** @brief Takes an empty namespace out of the chain again. */
+/** @brief Takes an empty namespace out of the chain again. Unsafe: `ns` must be one `debug_link_namespace` chained. */
+RELOCO_UNSAFE("the caller passes a namespace debug_link_namespace chained")
 void debug_unlink_namespace(r_debug_extended &ns) noexcept;
 
 } // namespace microlinker::rtld

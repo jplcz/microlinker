@@ -76,18 +76,21 @@ template <typename Entry> using version_visitor = reloco::function_ref<reloco::r
     version_visitor<version_requirement> visit) noexcept;
 
 /** @brief The `DT_VERDEF` entry with index `index`, or `error::not_found`. */
-[[nodiscard]] reloco::result<version_definition> try_find_version_definition(const image_view &image,
-                                                                             const dynamic_info &dynamic,
-                                                                             std::uint16_t index) noexcept;
+RELOCO_LT_RETURN(image)
+[[nodiscard]] reloco::result<version_definition>
+try_find_version_definition(const image_view &image RELOCO_LT_INNER(image), const dynamic_info &dynamic,
+                            std::uint16_t index) noexcept;
 
 /** @brief The `DT_VERDEF` entry named `name` (with SysV hash `hash`), or `error::not_found`. */
-[[nodiscard]] reloco::result<version_definition> try_find_version_definition(const image_view &image,
-                                                                             const dynamic_info &dynamic,
-                                                                             reloco::string_view name,
-                                                                             std::uint32_t hash) noexcept;
+RELOCO_LT_RETURN(image)
+[[nodiscard]] reloco::result<version_definition>
+try_find_version_definition(const image_view &image RELOCO_LT_INNER(image), const dynamic_info &dynamic,
+                            reloco::string_view name, std::uint32_t hash) noexcept;
 
 /** @brief The `DT_VERNEED` auxiliary entry whose `DT_VERSYM` index is `index`, or `error::not_found`. */
-[[nodiscard]] reloco::result<version_requirement> try_find_version_requirement(
-    const image_view &image, const dynamic_info &dynamic, std::uint16_t index) noexcept;
+RELOCO_LT_RETURN(image)
+[[nodiscard]] reloco::result<version_requirement>
+try_find_version_requirement(const image_view &image RELOCO_LT_INNER(image), const dynamic_info &dynamic,
+                             std::uint16_t index) noexcept;
 
 } // namespace microlinker::elf

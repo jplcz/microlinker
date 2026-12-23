@@ -70,7 +70,11 @@ template <typename Tag> struct backend_panic {
     traits::terminate(ctx, 127);
   }
 
-  static panic_hook hook(reloco::value_ref<context_type> ctx) noexcept { return panic_hook{&report, ctx.get()}; }
+  static panic_hook hook(reloco::value_ref<context_type> ctx RELOCO_LIFETIMEBOUND) noexcept {
+    RELOCO_UNSAFE("report reads the context back as a context_type, which is what ctx points at") {
+      return panic_hook{&report, ctx.get()};
+    }
+  }
 };
 
 } // namespace detail
@@ -78,12 +82,13 @@ template <typename Tag> struct backend_panic {
 /**
  * @brief Sends fatal errors through backend `Tag`.
  *
- * The context is kept by a process-wide hook, so it must have static storage duration (`RELOCO_LT(static)`).
+ * Unsafe: the context is kept by a process-wide hook, which nothing ties to its lifetime (Rust would ask for a
+ * `&'static`). It must have static storage duration, or outlive every later panic.
  */
 template <typename Tag>
   requires os::os_backend<Tag>
-void install_panic_backend(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx
-                               RELOCO_LT(static)) noexcept {
+RELOCO_UNSAFE("callers pass a context that outlives every later panic: one with static storage duration")
+void install_panic_backend(reloco::value_ref<typename os::os_backend_traits<Tag>::context_type> ctx) noexcept {
   detail::set_panic_hook(detail::backend_panic<Tag>::hook(ctx));
 }
 
