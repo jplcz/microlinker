@@ -469,7 +469,8 @@ deterministic mutations of each (60 in cross builds, under the emulator), so the
 `.github/workflows/ci.yml` runs on every push to `master` and every pull request:
 - the `gcc` and `clang` suites;
 - the four `cross-*` suites under qemu-user;
-- reloco-tidy (strict), with the plugin prebuilt in the image from reloco's `master` as of the image's last build;
+- reloco-tidy (strict), in reloco's own image (`ghcr.io/jplcz/reloco/tidy`). reloco pushes it from `master`
+  whenever the plugin changes, once it passes its spec suite;
 - five minutes of libFuzzer over the image's shared libraries. A crashing input is kept as a workflow artifact.
 
 reloco, microfmt and structo come from their GitHub `master`.
@@ -480,13 +481,12 @@ The jobs run in prebuilt Ubuntu 26.04 images, so they install nothing:
 |---|---|---|
 | `ci:base` | GCC 15, Clang 24 from apt.llvm.org (lld, the libFuzzer and sanitizer runtimes), CMake, Ninja | `gcc`, `clang`, fuzz |
 | `ci:cross` | `base` plus the Debian-style cross roots and qemu-user | `cross-*` |
-| `ci:tidy` | `base` plus the LLVM and Clang development packages, and the reloco-tidy plugin, prebuilt | tidy |
 
 `ci/Dockerfile` defines them, with `ci/setup-ubuntu.sh` installing the packages. `.github/workflows/ci-image.yml`
 builds them and pushes them to GHCR as `ghcr.io/<owner>/<repo>/ci:<image>`:
 - when `ci/` changes on `master`;
-- weekly, which also pins one Clang nightly for the week (the ISO week and reloco's commit are build arguments,
-  so the layer cache never serves stale packages or an old plugin);
+- weekly, which also pins one Clang nightly for the week (the ISO week is a build argument, so the layer cache
+  never serves stale packages);
 - on demand.
 
 Run it by hand once before the first CI run. To reproduce a job locally:

@@ -2,11 +2,11 @@
 #
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Builds the CI images (ci/Dockerfile) and pushes them to GHCR as ghcr.io/<owner>/<repo>/ci:{base,cross,tidy}.
+# Builds the CI images (ci/Dockerfile) and pushes them to GHCR as ghcr.io/<owner>/<repo>/ci:{base,cross}.
 # Runs when ci/ changes on master, weekly (Clang 24 comes from apt.llvm.org's nightlies: this pins one for a week),
-# and on demand (to pick up new reloco-tidy checks sooner). Run it once by hand before the first CI
-# run: ci.yml pulls these images. The ISO week and reloco's current commit are build arguments, so the layer
-# cache never serves last week's packages or an old reloco.
+# and on demand. Run it once by hand before the first CI run: ci.yml pulls these images. The ISO week is a build
+# argument, so the layer cache never serves last week's packages. The reloco-tidy job uses reloco's own image
+# (ghcr.io/jplcz/reloco/tidy), which reloco rebuilds whenever the plugin changes.
 
 name: CI image
 
@@ -30,14 +30,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [base, cross, tidy]
+        target: [base, cross]
     steps:
       - uses: actions/checkout@v7
       - name: Inputs that invalidate cached layers
         id: inputs
         run: |
           echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
-          echo "reloco=$(git ls-remote https://github.com/jplcz/reloco.git refs/heads/master | cut -f1)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -49,9 +48,24 @@ jobs:
           context: ci
           target: ${{ matrix.target }}
           push: true
+          # A plain manifest: attestations would be untagged children of the tag, which the prune job deletes.
+          provenance: false
+          sbom: false
           tags: ghcr.io/${{ github.repository }}/ci:${{ matrix.target }}
-          build-args: |
-            PACKAGES_EPOCH=${{ steps.inputs.outputs.week }}
-            RELOCO_COMMIT=${{ steps.inputs.outputs.reloco }}
+          build-args: PACKAGES_EPOCH=${{ steps.inputs.outputs.week }}
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+
+  prune:
+    name: delete untagged images
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete the images no tag names any more
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: microlinker/ci
+          package-type: container
+          delete-only-untagged-versions: "true"
+          min-versions-to-keep: 0

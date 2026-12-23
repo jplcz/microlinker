@@ -4,7 +4,8 @@
 #
 # Every configuration the README lists, in the prebuilt Ubuntu 26.04 CI images (ci/Dockerfile, pushed by
 # ci-image.yml: GCC 15, Clang 24 from apt.llvm.org, Debian-style cross roots and qemu-user): the native suites,
-# the four cross suites under emulation, reloco-tidy (strict), and a short libFuzzer run.
+# the four cross suites under emulation, reloco-tidy (strict), and a short libFuzzer run. reloco-tidy runs in
+# reloco's own image (ghcr.io/jplcz/reloco/tidy), which reloco pushes once the plugin passes its specs.
 
 name: CI
 
@@ -55,7 +56,7 @@ jobs:
     name: reloco-tidy
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/${{ github.repository }}/ci:tidy
+      image: ghcr.io/jplcz/reloco/tidy:latest
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -63,7 +64,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run reloco-tidy
-        # The image's prebuilt plugin (RELOCO_TIDY_PLUGIN); reloco itself comes from master as in every job.
+        # The image's plugin (RELOCO_TIDY_PLUGIN), from reloco master; reloco itself comes from master as in every
+        # job, so the two match.
         run: |
           cmake --preset tidy
           cmake --build build-tidy --target jplcz_microlinker_tidy
