@@ -28,7 +28,9 @@ namespace microlinker::rtld {
  */
 RELOCO_UNSAFE("range must be mapped in this address space while the span is used, and accessible as it is used")
 [[nodiscard]] inline reloco::span<std::byte> unsafe_bytes(os::address_range range) noexcept {
-  return reloco::span<std::byte>(std::bit_cast<std::byte *>(range.base), range.size);
+  RELOCO_UNSAFE("range must be mapped in this address space while the span is used, and accessible as it is used") {
+    return reloco::span<std::byte>(std::bit_cast<std::byte *>(range.base), range.size);
+  }
 }
 
 } // namespace microlinker::rtld

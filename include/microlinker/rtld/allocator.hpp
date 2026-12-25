@@ -99,23 +99,28 @@ public:
                 "afterwards")
   [[nodiscard]] reloco::result<os::address_range>
   try_reallocate(unsigned long base, std::size_t old_size, std::size_t new_size, std::size_t alignment) const noexcept {
-    const os::address_range fresh = RELOCO_TRY(try_allocate(new_size, alignment));
-    const std::size_t count = old_size < new_size ? old_size : new_size;
-    RELOCO_UNSAFE("Both blocks are pages this allocator handed out and that are still mapped read-write.") {
-      const reloco::span<const std::byte> from = unsafe_bytes(os::address_range{.base = base, .size = count});
-      const reloco::span<std::byte> to = unsafe_bytes(os::address_range{.base = fresh.base, .size = count});
-      to.copy_from(from);
+    RELOCO_UNSAFE("callers pass a live block of old_size bytes this allocator returned, and use only the returned one "
+                  "afterwards") {
+      const os::address_range fresh = RELOCO_TRY(try_allocate(new_size, alignment));
+      const std::size_t count = old_size < new_size ? old_size : new_size;
+      RELOCO_UNSAFE("Both blocks are pages this allocator handed out and that are still mapped read-write.") {
+        const reloco::span<const std::byte> from = unsafe_bytes(os::address_range{.base = base, .size = count});
+        const reloco::span<std::byte> to = unsafe_bytes(os::address_range{.base = fresh.base, .size = count});
+        to.copy_from(from);
+      }
+      deallocate(base, old_size);
+      return fresh;
     }
-    deallocate(base, old_size);
-    return fresh;
   }
 
   /** @brief Gives back the pages of a block of `bytes` at `base` (as allocated: the size rounds the same way). */
   RELOCO_UNSAFE("callers pass a block of bytes this allocator returned, and do not use it afterwards")
   void deallocate(unsigned long base, std::size_t bytes) const noexcept {
-    const auto size = try_round(bytes);
-    if (size.has_value()) {
-      traits::release(ctx_, os::address_range{.base = base, .size = *size});
+    RELOCO_UNSAFE("callers pass a block of bytes this allocator returned, and do not use it afterwards") {
+      const auto size = try_round(bytes);
+      if (size.has_value()) {
+        traits::release(ctx_, os::address_range{.base = base, .size = *size});
+      }
     }
   }
 

@@ -345,7 +345,7 @@ template <typename Fn> unsigned long address_of(Fn *fn) noexcept { return std::b
 } // namespace
 
 // `rtld_fini`: libc's `exit` calls it after its own `atexit` handlers, to run the loaded objects' finalizers.
-extern "C" __attribute__((visibility("hidden"))) void microlinker_ldso_fini() noexcept {
+extern "C" RELOCO_UNSAFE_ATTR("the rtld_fini callback the loader hands libc, defined once and hidden in the loader") __attribute__((visibility("hidden"))) void microlinker_ldso_fini() noexcept {
   RELOCO_UNSAFE("g_exit_loader is null or the loader in the process state, which is never freed") {
     loader_type *const ld = g_exit_loader.load(std::memory_order_acquire);
     if (ld != nullptr) {
@@ -354,7 +354,7 @@ extern "C" __attribute__((visibility("hidden"))) void microlinker_ldso_fini() no
   }
 }
 
-extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_start(unsigned long *sp, unsigned long *start_out) noexcept {
+extern "C" RELOCO_UNSAFE_ATTR("the entry the loader's assembly start calls, defined once and hidden in the loader") __attribute__((visibility("hidden"))) unsigned long microlinker_ldso_start(unsigned long *sp, unsigned long *start_out) noexcept {
   unsigned long base = 0;
   RELOCO_UNSAFE("the loader's entry, before anything reads a pointer from its data: it relocates itself once") {
     base = microlinker::ldso::self_relocate();

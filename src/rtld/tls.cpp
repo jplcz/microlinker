@@ -62,7 +62,7 @@ unsigned long tls_address(unsigned long tp, unsigned long module, unsigned long 
 
 } // namespace
 
-extern "C" void *microlinker_tls_get_addr(microlinker::rtld::tls_index *index) noexcept {
+extern "C" RELOCO_UNSAFE_ATTR("the __tls_get_addr implementation the trampoline calls, defined once, here") void *microlinker_tls_get_addr(microlinker::rtld::tls_index *index) noexcept {
   using traits = microlinker::arch::arch_traits<microlinker::arch::host_arch>;
   constexpr auto dtv_offset = static_cast<unsigned long>(traits::tls_dtv_offset); // 0x800 at most
   RELOCO_UNSAFE("this function's contract: index is relocated, and the thread pointer is this thread's") {
@@ -71,7 +71,7 @@ extern "C" void *microlinker_tls_get_addr(microlinker::rtld::tls_index *index) n
   }
 }
 
-extern "C" unsigned long microlinker_tlsdesc_resolve(const unsigned long *descriptor) noexcept {
+extern "C" RELOCO_UNSAFE_ATTR("the TLS descriptor resolver the trampoline calls, defined once, here") unsigned long microlinker_tlsdesc_resolve(const unsigned long *descriptor) noexcept {
   RELOCO_UNSAFE("this function's contract: descriptor is a relocated two-word TLS descriptor, and the thread "
                 "pointer is this thread's") {
     const unsigned long argument = descriptor[microlinker::rtld::tlsdesc_argument_word<microlinker::arch::host_arch>];

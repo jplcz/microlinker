@@ -62,7 +62,7 @@ RELOCO_UNSAFE("callers pass null or a NUL-terminated string (or one of at least 
 
 } // namespace
 
-extern "C" void microlinker_panic(const char *expression, const char *file, int line, const char *message) noexcept {
+extern "C" RELOCO_UNSAFE_ATTR("the loader's panic hook, which reloco's assert calls by this name, defined once, here") void microlinker_panic(const char *expression, const char *file, int line, const char *message) noexcept {
   const auto report = microlinker::g_report.load(std::memory_order_acquire);
   if (report != nullptr) {
     microlinker::panic_report details{.line = line};

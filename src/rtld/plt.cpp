@@ -11,7 +11,7 @@
 
 #include <atomic>
 
-extern "C" __attribute__((visibility("hidden"))) unsigned long microlinker_plt_fixup(unsigned long cookie,
+extern "C" RELOCO_UNSAFE_ATTR("the lazy-binding fixup the PLT trampoline calls, defined once and hidden in the loader") __attribute__((visibility("hidden"))) unsigned long microlinker_plt_fixup(unsigned long cookie,
                                                                                     unsigned long index) noexcept {
   RELOCO_UNSAFE("The registration the active loader published; it stays alive while active, and a lazy slot exists only in an object the active loader loaded.") {
     const microlinker::rtld::active_loader *const loader =

@@ -225,7 +225,7 @@ void fuzz_one(reloco::span<const std::byte> input) {
 
 } // namespace
 
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
+extern "C" RELOCO_UNSAFE_ATTR("libFuzzer's entry point, which this fuzz target defines once") int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
   reloco::span<const std::uint8_t> input;
   RELOCO_UNSAFE("libFuzzer passes size readable bytes at data, alive for the call") {
     input = reloco::span<const std::uint8_t>(data, size);

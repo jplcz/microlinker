@@ -616,25 +616,28 @@ private:
 /// Maps the identical pages of shared RELRO file `fd` (`range.size` bytes) over `range`.
 RELOCO_UNSAFE("callers pass a readable mapped range, whole pages, that nothing writes meanwhile")
 void attach_identical_pages(int fd, address_range range, std::size_t page) noexcept {
-  const long copy = sys_mmap(0, range.size, PROT_READ, MAP_SHARED, fd, 0);
-  if (failed(copy)) {
-    return;
-  }
-  reloco::span<const unsigned char> shared;
-  reloco::span<const unsigned char> own;
-  RELOCO_UNSAFE("copy is the file just mapped readable and range the caller's readable range, range.size bytes each") {
-    shared = reloco::span<const unsigned char>(std::bit_cast<const unsigned char *>(copy), range.size);
-    own = reloco::span<const unsigned char>(std::bit_cast<const unsigned char *>(range.base), range.size);
-  }
-  for (std::size_t offset = 0; offset < range.size; offset += page) {
-    const auto theirs = shared.try_subspan(offset, page);
-    const auto ours = own.try_subspan(offset, page);
-    if (theirs.has_value() && ours.has_value() && theirs->equals(*ours)) {
-      // Read-only and private: the page cache's page, which the file's owner (this user) alone could change.
-      static_cast<void>(sys_mmap(range.base + offset, page, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset));
+  RELOCO_UNSAFE("callers pass a readable mapped range, whole pages, that nothing writes meanwhile") {
+    const long copy = sys_mmap(0, range.size, PROT_READ, MAP_SHARED, fd, 0);
+    if (failed(copy)) {
+      return;
     }
+    reloco::span<const unsigned char> shared;
+    reloco::span<const unsigned char> own;
+    RELOCO_UNSAFE(
+        "copy is the file just mapped readable and range the caller's readable range, range.size bytes each") {
+      shared = reloco::span<const unsigned char>(std::bit_cast<const unsigned char *>(copy), range.size);
+      own = reloco::span<const unsigned char>(std::bit_cast<const unsigned char *>(range.base), range.size);
+    }
+    for (std::size_t offset = 0; offset < range.size; offset += page) {
+      const auto theirs = shared.try_subspan(offset, page);
+      const auto ours = own.try_subspan(offset, page);
+      if (theirs.has_value() && ours.has_value() && theirs->equals(*ours)) {
+        // Read-only and private: the page cache's page, which the file's owner (this user) alone could change.
+        static_cast<void>(sys_mmap(range.base + offset, page, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset));
+      }
+    }
+    sys_munmap(static_cast<unsigned long>(copy), range.size);
   }
-  sys_munmap(static_cast<unsigned long>(copy), range.size);
 }
 
 [[nodiscard]] long sys_open_path(const reloco::array<char, PATH_MAX> &path, long flags, long mode) noexcept {
@@ -657,36 +660,38 @@ void sys_publish(const reloco::array<char, PATH_MAX> &temporary, const reloco::a
 /// Writes `range` to the new file `fd`.
 RELOCO_UNSAFE("callers pass a readable mapped range")
 [[nodiscard]] bool write_all(int fd, address_range range) noexcept {
-  std::size_t done = 0;
-  while (done < range.size) {
-    // The kernel reads the bytes past `done`, within the caller's range.
-    const long written = sys_write(fd, std::bit_cast<const void *>(range.base + done), range.size - done);
-    if (written <= 0) {
-      return false;
+  RELOCO_UNSAFE("callers pass a readable mapped range") {
+    std::size_t done = 0;
+    while (done < range.size) {
+      // The kernel reads the bytes past `done`, within the caller's range.
+      const long written = sys_write(fd, std::bit_cast<const void *>(range.base + done), range.size - done);
+      if (written <= 0) {
+        return false;
+      }
+      done += static_cast<std::size_t>(written);
     }
-    done += static_cast<std::size_t>(written);
+    return true;
   }
-  return true;
 }
-
 
 } // namespace
 
 reloco::result<bool> traits::try_attach_shared_relro(reloco::value_ref<const context_type> ctx, const relro_key &key,
                                                      address_range range) noexcept {
-  const std::size_t page = ctx->page_size;
-  if ((range.base & (page - 1U)) != 0U || (range.size & (page - 1U)) != 0U || range.size == 0U) {
-    return reloco::unexpected(reloco::error::invalid_argument);
-  }
-  const relro_path path(*ctx, key, range.size, false);
-  if (!path.ok()) {
-    return reloco::unexpected(reloco::error::unsupported_operation);
-  }
-  const long opened = sys_open_path(path.path(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
-  if (opened == -ENOENT) {
-    return false;
-  }
-  const int fd = RELOCO_TRY(reloco::try_from<int>(RELOCO_TRY(checked(opened))));
+  RELOCO_UNSAFE("callers pass whole, mapped pages they own, which nothing else changes meanwhile") {
+    const std::size_t page = ctx->page_size;
+    if ((range.base & (page - 1U)) != 0U || (range.size & (page - 1U)) != 0U || range.size == 0U) {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    const relro_path path(*ctx, key, range.size, false);
+    if (!path.ok()) {
+      return reloco::unexpected(reloco::error::unsupported_operation);
+    }
+    const long opened = sys_open_path(path.path(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
+    if (opened == -ENOENT) {
+      return false;
+    }
+    const int fd = RELOCO_TRY(reloco::try_from<int>(RELOCO_TRY(checked(opened))));
 #if defined(__NR_geteuid32)
   const auto user = std::bit_cast<unsigned long>(linux_syscall(__NR_geteuid32));
 #else
@@ -701,22 +706,25 @@ reloco::result<bool> traits::try_attach_shared_relro(reloco::value_ref<const con
   }
   sys_close(fd);
   return true; // a copy exists, whether or not it was usable: it is not published again
+  }
 }
 
 reloco::result<void> traits::try_publish_shared_relro(reloco::value_ref<const context_type> ctx, const relro_key &key,
                                                       address_range range) noexcept {
-  const relro_path path(*ctx, key, range.size, false);
-  const relro_path temporary(*ctx, key, range.size, true);
-  if (!path.ok() || !temporary.ok()) {
-    return reloco::unexpected(reloco::error::unsupported_operation);
+  RELOCO_UNSAFE("callers pass whole, mapped pages they own, which nothing changes meanwhile") {
+    const relro_path path(*ctx, key, range.size, false);
+    const relro_path temporary(*ctx, key, range.size, true);
+    if (!path.ok() || !temporary.ok()) {
+      return reloco::unexpected(reloco::error::unsupported_operation);
+    }
+    const int fd = RELOCO_TRY(reloco::try_from<int>(RELOCO_TRY(
+        checked(sys_open_path(temporary.path(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444)))));
+    const bool written = write_all(fd, range);
+    sys_close(fd);
+    // Published whole or not at all: link fails if another process published first, which is as good.
+    sys_publish(temporary.path(), path.path(), written);
+    return written ? reloco::result<void>() : reloco::unexpected(reloco::error::io_error);
   }
-  const int fd = RELOCO_TRY(reloco::try_from<int>(RELOCO_TRY(
-      checked(sys_open_path(temporary.path(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444)))));
-  const bool written = write_all(fd, range);
-  sys_close(fd);
-  // Published whole or not at all: link fails if another process published first, which is as good.
-  sys_publish(temporary.path(), path.path(), written);
-  return written ? reloco::result<void>() : reloco::unexpected(reloco::error::io_error);
 }
 
 std::size_t traits::preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept {
@@ -793,8 +801,10 @@ reloco::result<address_range> traits::try_allocate(reloco::value_ref<const conte
 }
 
 void traits::release(reloco::value_ref<const context_type> ctx, address_range range) noexcept {
-  static_cast<void>(ctx); // Unmapping needs no backend state.
-  sys_munmap(range.base, range.size);
+  RELOCO_UNSAFE("callers pass memory try_allocate returned, which nothing uses afterwards") {
+    static_cast<void>(ctx); // Unmapping needs no backend state.
+    sys_munmap(range.base, range.size);
+  }
 }
 
 reloco::result<address_range> traits::try_reserve(reloco::value_ref<const context_type> ctx, std::size_t size,
@@ -804,24 +814,30 @@ reloco::result<address_range> traits::try_reserve(reloco::value_ref<const contex
 
 reloco::result<void> traits::try_allocate_at(reloco::value_ref<const context_type> ctx, address_range range,
                                              memory_protection protection, reloco::string_view name) noexcept {
-  const std::size_t mask = ctx->page_size - 1U;
-  if (range.size == 0U || (range.base & mask) != 0U || (range.size & mask) != 0U) {
-    return reloco::unexpected(reloco::error::invalid_argument);
+  RELOCO_UNSAFE("callers pass whole pages of a reservation they own, which nothing reaches through a reference") {
+    const std::size_t mask = ctx->page_size - 1U;
+    if (range.size == 0U || (range.base & mask) != 0U || (range.size & mask) != 0U) {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    RELOCO_RETURN_IF_ERROR(sys_mmap_anonymous_fixed(range, to_prot(protection)));
+    name_anonymous(range, name);
+    return {};
   }
-  RELOCO_RETURN_IF_ERROR(sys_mmap_anonymous_fixed(range, to_prot(protection)));
-  name_anonymous(range, name);
-  return {};
 }
 
 void traits::unreserve(reloco::value_ref<const context_type> ctx, address_range range) noexcept {
-  static_cast<void>(ctx); // One munmap drops the reservation and everything mapped in it.
-  sys_munmap(range.base, range.size);
+  RELOCO_UNSAFE("callers pass a reservation they own, which nothing uses afterwards") {
+    static_cast<void>(ctx); // One munmap drops the reservation and everything mapped in it.
+    sys_munmap(range.base, range.size);
+  }
 }
 
 reloco::result<void> traits::try_protect(reloco::value_ref<const context_type> ctx, address_range range,
                                          memory_protection protection) noexcept {
-  static_cast<void>(ctx); // The protection change needs no backend state.
-  return sys_mprotect(range, to_prot(protection));
+  RELOCO_UNSAFE("callers pass whole pages they own, which nothing reaches through a reference") {
+    static_cast<void>(ctx); // The protection change needs no backend state.
+    return sys_mprotect(range, to_prot(protection));
+  }
 }
 
 reloco::result<traits::file_type> traits::try_open(reloco::value_ref<const context_type> ctx,
@@ -866,19 +882,23 @@ void traits::close(reloco::value_ref<const context_type> ctx, file_type file) no
 reloco::result<void> traits::try_map_file(reloco::value_ref<const context_type> ctx, file_type file,
                                           std::uint64_t offset, address_range range, memory_protection protection,
                                           reloco::string_view name) noexcept {
-  static_cast<void>(name); // Linux lists file mappings by their file; only anonymous memory takes a name.
-  const std::size_t page = ctx->page_size;
-  const std::size_t mask = page - 1U;
-  if ((offset & mask) != 0U || (range.base & mask) != 0U) {
-    return reloco::unexpected(reloco::error::invalid_argument);
+  RELOCO_UNSAFE("callers pass whole pages of a reservation they own, which nothing reaches through a reference") {
+    static_cast<void>(name); // Linux lists file mappings by their file; only anonymous memory takes a name.
+    const std::size_t page = ctx->page_size;
+    const std::size_t mask = page - 1U;
+    if ((offset & mask) != 0U || (range.base & mask) != 0U) {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    return sys_mmap_file(file.fd, offset, range, to_prot(protection));
   }
-  return sys_mmap_file(file.fd, offset, range, to_prot(protection));
 }
 
 reloco::result<void> traits::try_set_thread_pointer(reloco::value_ref<const context_type> ctx,
                                                     unsigned long address) noexcept {
-  static_cast<void>(ctx); // Installing the thread pointer needs no backend state.
-  return sys_set_thread_pointer(address);
+  RELOCO_UNSAFE("callers pass a thread control block set up for this thread, which outlives it") {
+    static_cast<void>(ctx); // Installing the thread pointer needs no backend state.
+    return sys_set_thread_pointer(address);
+  }
 }
 
 void traits::debug_write(reloco::value_ref<const context_type> ctx, reloco::string_view text) noexcept {

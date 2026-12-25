@@ -236,12 +236,13 @@ struct mapped_image {
  * into a pointer).
  */
 RELOCO_UNSAFE("image must still be mapped in this address space while the view is used")
-[[nodiscard]] inline elf::image_view
-unsafe_image_view(const mapped_image &image RELOCO_LIFETIMEBOUND) noexcept {
-  const reloco::span<std::byte> memory = unsafe_bytes(image.pages.range());
-  const reloco::span<const elf::segment_access> segments(image.segments);
-  return elf::image_view(memory, image.vaddr_base, arch::host_traits::file_class, reloco::native_byte_order,
-                         segments);
+[[nodiscard]] inline elf::image_view unsafe_image_view(const mapped_image &image RELOCO_LIFETIMEBOUND) noexcept {
+  RELOCO_UNSAFE("image must still be mapped in this address space while the view is used") {
+    const reloco::span<std::byte> memory = unsafe_bytes(image.pages.range());
+    const reloco::span<const elf::segment_access> segments(image.segments);
+    return elf::image_view(memory, image.vaddr_base, arch::host_traits::file_class, reloco::native_byte_order,
+                           segments);
+  }
 }
 
 namespace detail {

@@ -222,19 +222,19 @@ extern "C" {
 
 // The exported functions are the C ABI: their callers vouch for the arguments, as dlopen's own contract says.
 
-MICROLINKER_RTLD_ABI void *dlopen(const char *file, int mode) {
+MICROLINKER_RTLD_ABI RELOCO_UNSAFE_ATTR("glibc's dlfcn ABI: the loader defines it once, in place of libc's") void *dlopen(const char *file, int mode) {
   RELOCO_UNSAFE("dlopen's contract: file is null or a C string") {
     return open_for(MICROLINKER_NAMESPACE_CALLER, file, mode, __builtin_return_address(0));
   }
 }
 
-MICROLINKER_RTLD_ABI void *dlmopen(long lmid, const char *file, int mode) {
+MICROLINKER_RTLD_ABI RELOCO_UNSAFE_ATTR("glibc's dlfcn ABI: the loader defines it once, in place of libc's") void *dlmopen(long lmid, const char *file, int mode) {
   RELOCO_UNSAFE("dlmopen's contract: file is null or a C string") {
     return open_for(lmid, file, mode, __builtin_return_address(0));
   }
 }
 
-MICROLINKER_RTLD_ABI int dlclose(void *handle) {
+MICROLINKER_RTLD_ABI RELOCO_UNSAFE_ATTR("glibc's dlfcn ABI: the loader defines it once, in place of libc's") int dlclose(void *handle) {
   error_text error{};
   int result = 0;
   RELOCO_UNSAFE("error is error.size() chars") { result = ops().close(handle, error.data(), error.size()); }
@@ -244,19 +244,19 @@ MICROLINKER_RTLD_ABI int dlclose(void *handle) {
   return result;
 }
 
-MICROLINKER_RTLD_ABI void *dlsym(void *handle, const char *name) {
+MICROLINKER_RTLD_ABI RELOCO_UNSAFE_ATTR("glibc's dlfcn ABI: the loader defines it once, in place of libc's") void *dlsym(void *handle, const char *name) {
   RELOCO_UNSAFE("dlsym's contract: name is a C string") {
     return symbol_for(handle, name, nullptr, __builtin_return_address(0));
   }
 }
 
-MICROLINKER_RTLD_ABI void *dlvsym(void *handle, const char *name, const char *version) {
+MICROLINKER_RTLD_ABI RELOCO_UNSAFE_ATTR("glibc's dlfcn ABI: the loader defines it once, in place of libc's") void *dlvsym(void *handle, const char *name, const char *version) {
   RELOCO_UNSAFE("dlvsym's contract: name and version are C strings") {
     return symbol_for(handle, name, version, __builtin_return_address(0));
   }
 }
 
-MICROLINKER_RTLD_ABI char *dlerror() {
+MICROLINKER_RTLD_ABI RELOCO_UNSAFE_ATTR("glibc's dlfcn ABI: the loader defines it once, in place of libc's") char *dlerror() {
   const auto loader = microlinker::rtld::active_registration();
   if (!loader.has_value()) {
     return nullptr;
@@ -267,16 +267,16 @@ MICROLINKER_RTLD_ABI char *dlerror() {
   }
 }
 
-MICROLINKER_RTLD_ABI int dladdr(const void *address, microlinker_symbol_info *info) {
+MICROLINKER_RTLD_ABI RELOCO_UNSAFE_ATTR("glibc's dlfcn ABI: the loader defines it once, in place of libc's") int dladdr(const void *address, microlinker_symbol_info *info) {
   RELOCO_UNSAFE("dladdr's contract: info is null or the caller's struct") { return ops().address(address, info); }
 }
 
-MICROLINKER_RTLD_ABI int dl_iterate_phdr(int (*callback)(microlinker_phdr_info *info, std::size_t size, void *data),
+MICROLINKER_RTLD_ABI RELOCO_UNSAFE_ATTR("glibc's dlfcn ABI: the loader defines it once, in place of libc's") int dl_iterate_phdr(int (*callback)(microlinker_phdr_info *info, std::size_t size, void *data),
                                          void *data) {
   RELOCO_UNSAFE("dl_iterate_phdr's contract: callback accepts data") { return ops().iterate_phdr(callback, data); }
 }
 
-MICROLINKER_RTLD_ABI int dlinfo(void *handle, int request, void *arg) {
+MICROLINKER_RTLD_ABI RELOCO_UNSAFE_ATTR("glibc's dlfcn ABI: the loader defines it once, in place of libc's") int dlinfo(void *handle, int request, void *arg) {
   switch (request) {
   case rtld_di_lmid: {
     const long lmid = ops().handle_namespace(handle);

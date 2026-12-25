@@ -395,7 +395,7 @@ void set_startup_state(reloco::span<const unsigned long> auxv, reloco::string_vi
 
 } // namespace microlinker::rtld
 
-extern "C" MICROLINKER_RTLD_ABI const microlinker_rtld_ops *microlinker_rtld_interface(std::uint32_t version) {
+extern "C" RELOCO_UNSAFE_ATTR("the loader's versioned interface, exported under this name only here") MICROLINKER_RTLD_ABI const microlinker_rtld_ops *microlinker_rtld_interface(std::uint32_t version) {
   return version == MICROLINKER_RTLD_ABI_VERSION ? &interface_table : nullptr;
 }
 
