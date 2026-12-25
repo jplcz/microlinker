@@ -54,7 +54,9 @@ void debug_begin(r_debug &list, r_debug_state state) noexcept {
 }
 
 void debug_begin(r_debug_state state) noexcept {
-  RELOCO_UNSAFE("this function's contract: nothing else writes _r_debug meanwhile") { debug_begin(_r_debug, state); }
+  // Through its address, not a reference to the mutable global (Rust 2024's `&mut *&raw mut _R_DEBUG`).
+  r_debug *const list = &_r_debug;
+  RELOCO_UNSAFE("this function's contract: nothing else writes _r_debug meanwhile") { debug_begin(*list, state); }
 }
 
 void debug_end(r_debug &list) noexcept {
@@ -63,7 +65,8 @@ void debug_end(r_debug &list) noexcept {
 }
 
 void debug_end() noexcept {
-  RELOCO_UNSAFE("this function's contract: nothing else writes _r_debug meanwhile") { debug_end(_r_debug); }
+  r_debug *const list = &_r_debug;
+  RELOCO_UNSAFE("this function's contract: nothing else writes _r_debug meanwhile") { debug_end(*list); }
 }
 
 // The image list is the debugger ABI: an intrusive doubly linked list of raw pointers that debuggers walk.
@@ -90,7 +93,8 @@ void debug_append(r_debug &list, link_map &map) noexcept {
 // detached by name, Rust's lifetime transmute.
 void debug_append(link_map &map) noexcept {
   RELOCO_UNSAFE("this function's contract: the caller keeps map in place, and in _r_debug, until debug_remove") {
-    debug_append(_r_debug, *reloco::unsafe_unbound(reloco::optional<link_map &>(map)));
+    r_debug *const list = &_r_debug;
+    debug_append(*list, *reloco::unsafe_unbound(reloco::optional<link_map &>(map)));
   }
 }
 
@@ -112,7 +116,8 @@ void debug_remove(r_debug &list, link_map &map) noexcept {
 // What `map` links to stays in _r_debug's list as it did before (its neighbours): detached as debug_append's is.
 void debug_remove(link_map &map) noexcept {
   RELOCO_UNSAFE("this function's contract: map is linked into _r_debug, whose images stay until removed") {
-    debug_remove(_r_debug, *reloco::unsafe_unbound(reloco::optional<link_map &>(map)));
+    r_debug *const list = &_r_debug;
+    debug_remove(*list, *reloco::unsafe_unbound(reloco::optional<link_map &>(map)));
   }
 }
 

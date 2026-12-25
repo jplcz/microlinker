@@ -328,7 +328,8 @@ constinit unsigned long startup_name = 0;
 reloco::span<const unsigned long> startup_auxv_words_view() noexcept {
   RELOCO_UNSAFE("set_startup_state recorded the kernel's auxiliary vector of startup_auxv_words words, which lives "
                 "as long as the process; read-only after startup") {
-    return {std::bit_cast<const unsigned long *>(startup_auxv), startup_auxv_words};
+    const unsigned long address = startup_auxv; // a copy: bit_cast takes its argument by reference
+    return {std::bit_cast<const unsigned long *>(address), startup_auxv_words};
   }
 }
 
@@ -352,7 +353,8 @@ std::uintptr_t get_auxval(std::uintptr_t type, int *found) noexcept {
 const char *program_name() noexcept {
   RELOCO_UNSAFE("set_startup_state recorded the address of the program's NUL-terminated name, which lives as long "
                 "as the process; read-only after startup") {
-    return startup_name != 0U ? std::bit_cast<const char *>(startup_name) : "";
+    const unsigned long address = startup_name; // a copy: bit_cast takes its argument by reference
+    return address != 0U ? std::bit_cast<const char *>(address) : "";
   }
 }
 
