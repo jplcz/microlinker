@@ -464,14 +464,13 @@ else()
 endif()
 
 # The ELF fuzz target (fuzz/fuzz_elf.cpp) replayed over the fixtures and deterministic mutations of them: a
-# regression test in every configuration. Fuzzing proper is the `fuzz` preset (JPLCZ_MICROLINKER_BUILD_FUZZERS).
+# regression test in every configuration with the Linux backend (which the fixtures need, and which it reports through). Fuzzing proper is the `fuzz` preset (JPLCZ_MICROLINKER_BUILD_FUZZERS).
 if(TARGET jplcz_microlinker_fixture_gnu)
     add_executable(jplcz_microlinker_fuzz_elf_replay
         "${PROJECT_SOURCE_DIR}/fuzz/fuzz_elf.cpp" "${PROJECT_SOURCE_DIR}/fuzz/fuzz_replay.cpp")
     set_target_properties(jplcz_microlinker_fuzz_elf_replay PROPERTIES CXX_EXTENSIONS OFF)
-    target_link_libraries(jplcz_microlinker_fuzz_elf_replay PRIVATE jplcz_microlinker jplcz_microlinker_warnings)
-    set_source_files_properties("${PROJECT_SOURCE_DIR}/fuzz/fuzz_elf.cpp" "${PROJECT_SOURCE_DIR}/fuzz/fuzz_replay.cpp"
-        PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # libFuzzer's raw input
+    target_link_libraries(jplcz_microlinker_fuzz_elf_replay
+        PRIVATE jplcz_microlinker jplcz_microlinker_os_linux jplcz_microlinker_warnings)
     set(_fuzz_seeds)
     foreach(_seed gnu sysv top tls_lib next_top filter_std textrel init_hook)
         list(APPEND _fuzz_seeds "$<TARGET_FILE:jplcz_microlinker_fixture_${_seed}>")

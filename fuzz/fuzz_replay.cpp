@@ -8,14 +8,24 @@
 //
 // Usage: fuzz_replay [--mutations N] FILE...
 
+#include <microlinker/log.hpp>
+#include <microlinker/os/linux.hpp>
+
+#include <reloco/array.hpp>
+#include <reloco/command_line.hpp>
+#include <reloco/optional.hpp>
+#include <reloco/span.hpp>
+
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
+
+// The library is built freestanding (RELOCO_KERNEL): reloco's stdio and descriptor files are not there, so this
+// driver reads its inputs with std::ifstream and reports through the loader's own logger (the Linux backend).
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size);
 
@@ -29,61 +39,86 @@ std::uint64_t next(std::uint64_t &state) {
   return state;
 }
 
-void run(const std::vector<std::uint8_t> &input) { LLVMFuzzerTestOneInput(input.data(), input.size()); }
+void run(reloco::span<const std::uint8_t> input) {
+  RELOCO_UNSAFE("the fuzz target reads size bytes at data, which the span holds, for the call") {
+    LLVMFuzzerTestOneInput(input.data(), input.size());
+  }
+}
+
+/// The whole file at @p path; empty when it cannot be read.
+reloco::optional<std::vector<std::uint8_t>> read_file(std::string_view path) {
+  std::ifstream stream(std::string(path), std::ios::binary);
+  if (!stream) {
+    return reloco::nullopt;
+  }
+  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+}
+
+/// One mutation of @p input, applied to @p mutated (a copy of it).
+void mutate(reloco::span<const std::uint8_t> input, std::vector<std::uint8_t> &mutated, std::uint64_t &state) {
+  const reloco::span<std::uint8_t> bytes(mutated);
+  switch (next(state) % 4U) {
+  case 0: // truncated
+    mutated.resize(next(state) % input.size());
+    break;
+  case 1: // the file and program headers: the first 4 KiB
+    for (unsigned count = 1U + next(state) % 4U; count > 0U; --count) {
+      const std::size_t limit = input.size() < 4096U ? input.size() : 4096U;
+      bytes[next(state) % limit] = static_cast<std::uint8_t>(next(state));
+    }
+    break;
+  case 2: // anywhere
+    for (unsigned count = 1U + next(state) % 16U; count > 0U; --count) {
+      bytes[next(state) % input.size()] = static_cast<std::uint8_t>(next(state));
+    }
+    break;
+  default: { // one word set to an interesting value: 0, all ones, a large offset
+    constexpr reloco::array<std::uint8_t, 4> values{0x00, 0xff, 0x7f, 0x80};
+    const std::uint8_t value = values[next(state) % values.size()];
+    const std::size_t at = next(state) % input.size();
+    const std::size_t end = at + 8U < bytes.size() ? at + 8U : bytes.size();
+    bytes.subspan(at, end - at).fill(value);
+    break;
+  }
+  }
+}
 
 } // namespace
 
 int main(int argc, char **argv) {
-  std::vector<std::string> args(argv + 1, argv + argc);
-  unsigned long mutations = 200;
+  using backend = microlinker::os::os_backend_traits<microlinker::os::linux_backend_tag>;
+  const auto context = backend::try_create_context();
+  if (!context) {
+    return 2;
+  }
+  const microlinker::log::logger<microlinker::os::linux_backend_tag> log{reloco::value_ref(*context)};
+  reloco::command_line args;
+  RELOCO_UNSAFE("main's own argc and argv") { args = reloco::command_line(argc, argv); }
+  const unsigned long mutations = args.integer_of<unsigned long>("--mutations").value_or(200UL);
   std::size_t files = 0;
-  for (std::size_t index = 0; index < args.size(); ++index) {
-    if (args[index] == "--mutations" && index + 1U < args.size()) {
-      mutations = std::strtoul(args[++index].c_str(), nullptr, 10);
-      continue;
+  for (std::size_t n = 0;; ++n) {
+    const auto path = args.positional(n, {"--mutations"});
+    if (!path) {
+      break;
     }
-    std::ifstream stream(args[index], std::ios::binary);
-    if (!stream) {
-      std::fprintf(stderr, "fuzz_replay: cannot read %s\n", args[index].c_str());
+    const auto input = read_file(path->to_std());
+    if (!input) {
+      log.error("fuzz_replay: cannot read {}", *path);
       return 2;
     }
-    const std::vector<std::uint8_t> input((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
     ++files;
-    run(input);
-    if (input.empty()) {
+    const reloco::span<const std::uint8_t> original(*input);
+    run(original);
+    if (original.empty()) {
       continue;
     }
-    std::uint64_t state = 0x9e3779b97f4a7c15ULL ^ input.size();
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL ^ original.size();
     for (unsigned long round = 0; round < mutations; ++round) {
-      std::vector<std::uint8_t> mutated = input;
-      switch (next(state) % 4U) {
-      case 0: // truncated
-        mutated.resize(next(state) % input.size());
-        break;
-      case 1: // the file and program headers: the first 4 KiB
-        for (unsigned count = 1U + next(state) % 4U; count > 0U; --count) {
-          const std::size_t limit = input.size() < 4096U ? input.size() : 4096U;
-          mutated[next(state) % limit] = static_cast<std::uint8_t>(next(state));
-        }
-        break;
-      case 2: // anywhere
-        for (unsigned count = 1U + next(state) % 16U; count > 0U; --count) {
-          mutated[next(state) % input.size()] = static_cast<std::uint8_t>(next(state));
-        }
-        break;
-      default: { // one word set to an interesting value: 0, all ones, a large offset
-        constexpr std::uint8_t values[] = {0x00, 0xff, 0x7f, 0x80};
-        const std::uint8_t value = values[next(state) % 4U];
-        const std::size_t at = next(state) % input.size();
-        for (std::size_t byte = at; byte < at + 8U && byte < mutated.size(); ++byte) {
-          mutated[byte] = value;
-        }
-        break;
-      }
-      }
-      run(mutated);
+      std::vector<std::uint8_t> mutated = *input;
+      mutate(original, mutated, state);
+      run(reloco::span<const std::uint8_t>(mutated));
     }
   }
-  std::printf("fuzz_replay: %zu files, %lu mutations each\n", files, mutations);
+  log.info("fuzz_replay: {} files, {} mutations each", files, mutations);
   return files == 0U ? 2 : 0;
 }

@@ -3269,19 +3269,33 @@ private:
         if (!objects_[index] || !objects_[index]->reachable) {
           continue;
         }
-        const loaded_object &object = *objects_[index];
-        for (const reloco::span<const object_id> edges :
-             {reloco::span<const object_id>(object.needed), reloco::span<const object_id>(object.filtees),
-              reloco::span<const object_id>(object.reldeps)}) {
-          for (const object_id id : edges) {
-            if (!at(id).reachable) {
-              at_mut(id).reachable = true;
-              changed = true;
-            }
+        // Its edges, re-read for each one: marking writes the table they are in.
+        const auto self = static_cast<object_id>(index);
+        for (std::size_t edge = 0; edge < edge_count(at(self)); ++edge) {
+          const object_id id = edge_at(at(self), edge);
+          if (!at(id).reachable) {
+            at_mut(id).reachable = true;
+            changed = true;
           }
         }
       }
     }
+  }
+
+  /// How many objects the object keeps loaded: its needed objects, filtees and runtime dependencies.
+  [[nodiscard]] static std::size_t edge_count(const loaded_object &object) noexcept {
+    return object.needed.size() + object.filtees.size() + object.reldeps.size();
+  }
+  /// The object's edge `edge` (below edge_count), in needed, filtee, runtime dependency order.
+  [[nodiscard]] static object_id edge_at(const loaded_object &object, std::size_t edge) noexcept {
+    if (edge < object.needed.size()) {
+      return object.needed[edge];
+    }
+    edge -= object.needed.size();
+    if (edge < object.filtees.size()) {
+      return object.filtees[edge];
+    }
+    return object.reldeps[edge - object.filtees.size()];
   }
 
   /// Whether an id survives the unload under way: its object is not `closing`.

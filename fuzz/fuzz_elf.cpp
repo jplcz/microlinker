@@ -21,13 +21,16 @@
 #include <microlinker/elf/versions.hpp>
 #include <microlinker/rtld/relocate.hpp>
 
+#include <reloco/array.hpp>
 #include <reloco/span.hpp>
 #include <reloco/string_view.hpp>
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <vector>
+
+// Buffers are std::vector: the library is built freestanding (RELOCO_KERNEL), where reloco's default allocator
+// has no heap behind it. Every access goes through a reloco::span of one.
 
 namespace {
 
@@ -64,6 +67,7 @@ bool try_lay_out(const elf::elf_file &file, laid_out &out) {
   }
   out.base = low;
   out.memory.assign(high - low, std::byte{0});
+  const reloco::span<std::byte> memory(out.memory);
   for (std::size_t index = 0; index < file.program_header_count(); ++index) {
     const elf::program_header phdr = file.program_header_at(index);
     if (phdr.type != elf::pt_load || phdr.memsz == 0U) {
@@ -72,9 +76,7 @@ bool try_lay_out(const elf::elf_file &file, laid_out &out) {
     auto bytes = file.try_segment_bytes(phdr);
     if (bytes.has_value()) {
       const std::size_t length = bytes->size() < phdr.memsz ? bytes->size() : phdr.memsz;
-      for (std::size_t at = 0; at < length; ++at) {
-        out.memory[phdr.vaddr - low + at] = (*bytes)[at];
-      }
+      memory.subspan(phdr.vaddr - low, length).copy_from(bytes->first(length));
     }
     out.segments.push_back(elf::segment_access{.vaddr = phdr.vaddr,
                                                .size = phdr.memsz,
@@ -134,17 +136,21 @@ void relocate(const elf::image_view &view, const elf::dynamic_info &dynamic) {
     return;
   }
   const unsigned long word = view.word_size();
-  const elf::table_range tables[] = {dynamic.rel, dynamic.rela, dynamic.jmprel};
-  const bool rela[] = {false, true, dynamic.jmprel_is_rela};
-  for (std::size_t table = 0; table < 3U; ++table) {
-    const unsigned long entry = word * (rela[table] ? 3UL : 2UL);
-    const unsigned long entries = tables[table].size / entry;
+  struct table {
+    elf::table_range range;
+    bool rela;
+  };
+  const reloco::array<table, 3> tables{
+      {{dynamic.rel, false}, {dynamic.rela, true}, {dynamic.jmprel, dynamic.jmprel_is_rela}}};
+  for (const table &t : tables) {
+    const unsigned long entry = word * (t.rela ? 3UL : 2UL);
+    const unsigned long entries = t.range.size / entry;
     for (unsigned long index = 0; index < entries; ++index) {
       if (index >= max_entries) {
         return; // too many to scan: skip relocating
       }
-      auto at = rtld::detail::try_record_address(tables[table], index, entry);
-      auto r = at.has_value() ? rtld::detail::try_read_relocation(view, *at, rela[table])
+      auto at = rtld::detail::try_record_address(t.range, index, entry);
+      auto r = at.has_value() ? rtld::detail::try_read_relocation(view, *at, t.rela)
                               : reloco::result<rtld::detail::relocation>(reloco::unexpected(at.error()));
       if (r.has_value() && r->type == types.irelative) {
         return;
@@ -168,17 +174,14 @@ void relocate(const elf::image_view &view, const elf::dynamic_info &dynamic) {
   static_cast<void>(rtld::try_relocate<host>(view, dynamic, 0x400000UL, resolve, context));
 }
 
-} // namespace
-
-extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
+/// One input, as cargo-fuzz's `fuzz_target!(|data: &[u8]| ...)` sees it.
+void fuzz_one(reloco::span<const std::byte> input) {
   // A private copy: the relocation pass writes, and the parser must not depend on the input staying put.
-  std::vector<std::byte> bytes(size);
-  for (std::size_t index = 0; index < size; ++index) {
-    bytes[index] = static_cast<std::byte>(data[index]);
-  }
-  auto file = elf::elf_file::try_parse(reloco::span<const std::byte>(bytes.data(), bytes.size()));
+  std::vector<std::byte> bytes(input.size());
+  reloco::span<std::byte>(bytes).copy_from(input);
+  auto file = elf::elf_file::try_parse(reloco::span<const std::byte>(bytes));
   if (!file.has_value()) {
-    return 0;
+    return;
   }
   for (std::size_t index = 0; index < file->program_header_count(); ++index) {
     auto phdr = file->try_program_header(index);
@@ -191,11 +194,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   }
   laid_out image;
   if (!try_lay_out(*file, image)) {
-    return 0;
+    return;
   }
-  const elf::image_view view(reloco::span<std::byte>(image.memory.data(), image.memory.size()), image.base,
-                             file->file_class(), file->order(),
-                             reloco::span<const elf::segment_access>(image.segments.data(), image.segments.size()));
+  const elf::image_view view(reloco::span<std::byte>(image.memory), image.base, file->file_class(), file->order(),
+                             reloco::span<const elf::segment_access>(image.segments));
   for (std::size_t index = 0; index < file->program_header_count(); ++index) {
     const elf::program_header phdr = file->program_header_at(index);
     if (phdr.type != elf::pt_dynamic) {
@@ -219,5 +221,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
     walk_versions(view, *dynamic);
     relocate(view, *dynamic);
   }
+}
+
+} // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
+  reloco::span<const std::uint8_t> input;
+  RELOCO_UNSAFE("libFuzzer passes size readable bytes at data, alive for the call") {
+    input = reloco::span<const std::uint8_t>(data, size);
+  }
+  fuzz_one(input.as_bytes());
   return 0;
 }

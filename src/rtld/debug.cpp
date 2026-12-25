@@ -5,6 +5,8 @@
 #include <microlinker/rtld/debug.hpp>
 
 #include <reloco/detail/assert.hpp>
+#include <reloco/mem.hpp>
+#include <reloco/optional.hpp>
 
 #include <bit>
 #include <cstddef>
@@ -81,7 +83,14 @@ void debug_append(r_debug &list, link_map &map) noexcept {
   map.l_prev = tail;
 }
 
-void debug_append(link_map &map) noexcept { debug_append(_r_debug, map); }
+// _r_debug lives as long as the program, and keeps `map` for less: from here until debug_remove, as this function's
+// contract says. No borrow can express that span (the debugger ABI fixes the list's shape), so the lifetime is
+// detached by name, Rust's lifetime transmute.
+void debug_append(link_map &map) noexcept {
+  RELOCO_UNSAFE("this function's contract: the caller keeps map in place, and in _r_debug, until debug_remove") {
+    debug_append(_r_debug, *reloco::unsafe_unbound(reloco::optional<link_map &>(map)));
+  }
+}
 
 void debug_remove(r_debug &list, link_map &map) noexcept {
   if (map.l_prev != nullptr) {
@@ -96,7 +105,12 @@ void debug_remove(r_debug &list, link_map &map) noexcept {
   map.l_prev = nullptr;
 }
 
-void debug_remove(link_map &map) noexcept { debug_remove(_r_debug, map); }
+// What `map` links to stays in _r_debug's list as it did before (its neighbours): detached as debug_append's is.
+void debug_remove(link_map &map) noexcept {
+  RELOCO_UNSAFE("this function's contract: map is linked into _r_debug, whose images stay until removed") {
+    debug_remove(_r_debug, *reloco::unsafe_unbound(reloco::optional<link_map &>(map)));
+  }
+}
 
 void debug_link_namespace(r_debug_extended &ns) noexcept {
   ns.base = r_debug{.r_version = 2,
