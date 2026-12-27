@@ -16,16 +16,20 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+#include "scoped_threads.hpp"
+
 #include <gtest/gtest.h>
 
-#include <array>
 #include <atomic>
 #include <bit>
 #include <memory>
 #include <string>
-#include <thread>
 
 namespace {
+
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
 
 namespace rtld = microlinker::rtld;
 using tag = microlinker::os::linux_backend_tag;
@@ -34,8 +38,6 @@ using loader = rtld::loader<tag>;
 using int_function = int (*)();
 using long_function = long (*)();
 using watch_function = void (*)(int *);
-
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
 
 class Lazy : public ::testing::Test {
 protected:
@@ -46,14 +48,18 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
     make_loader({});
   }
 
   void make_loader(rtld::loader_options options) {
     ld_.reset();
-    ld_ = std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(), options);
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      ld_ = microlinker::test::pinned_loader<tag>(context_, *heap_, options);
+    }
   }
 
   rtld::object_id open(reloco::string_view path, rtld::open_mode mode) {
@@ -65,12 +71,14 @@ protected:
   template <typename Fn> Fn function(rtld::object_id id, reloco::string_view name) {
     auto address = ld_->try_lookup_in(id, name);
     EXPECT_TRUE(address.has_value());
-    return address.has_value() ? std::bit_cast<Fn>(*address) : nullptr;
+    RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+      return address.has_value() ? std::bit_cast<Fn>(*address) : nullptr;
+    }
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
-  std::unique_ptr<loader> ld_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<loader> ld_;
 };
 
 TEST_F(Lazy, SlotsAreBoundOnTheFirstCallWithTheArgumentsIntact) {
@@ -123,21 +131,20 @@ TEST_F(Lazy, ThreadsBindConcurrently) {
   const long_function sum = function<long_function>(user, "lazy_user_sum");
   std::atomic<bool> go{false};
   std::atomic<int> wrong{0};
-  std::array<std::thread, 8> threads;
-  for (std::size_t index = 0; index < threads.size(); ++index) {
-    threads[index] = std::thread([&, index] {
-      while (!go.load()) {
-      }
-      const bool right = index % 2U == 0U ? call() == 8 : sum() == 204;
-      wrong.fetch_add(right ? 0 : 1);
-    });
-  }
-  go.store(true);
-  // Meanwhile, change the lookup structures the binders read.
-  const rtld::object_id other = open(MICROLINKER_FIXTURE_SCOPE_B, {.global = true});
-  for (std::thread &thread : threads) {
-    thread.join();
-  }
+  rtld::object_id other = rtld::no_object;
+  with_threads([&](scoped_threads &threads) {
+    for (std::size_t index = 0; index < 8U; ++index) {
+      threads.spawn([&go, &wrong, call, sum, index]() noexcept {
+        while (!go.load()) {
+        }
+        const bool right = index % 2U == 0U ? call() == 8 : sum() == 204;
+        wrong.fetch_add(right ? 0 : 1);
+      });
+    }
+    go.store(true);
+    // Meanwhile, change the lookup structures the binders read.
+    other = open(MICROLINKER_FIXTURE_SCOPE_B, {.global = true});
+  });
   EXPECT_EQ(wrong.load(), 0);
   ASSERT_TRUE(ld_->try_close(other).has_value());
 }

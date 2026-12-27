@@ -4,8 +4,10 @@
 
 // Filters (test_filters.cpp): the filtee, which implements what the filters name.
 
+#include "fixture.hpp"
+
 extern "C" {
 
-int filter_answer() { return 2; }
+FIXTURE_SYMBOL int filter_answer() { return 2; }
 
 } // extern "C"

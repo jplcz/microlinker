@@ -6,6 +6,8 @@
 
 #include <reloco/string_view.hpp>
 
+#include "text.hpp"
+
 #include <gtest/gtest.h>
 
 #include <string>
@@ -20,7 +22,7 @@ std::vector<std::string> entries(reloco::string_view list) {
   reloco::string_view entry{};
   bool more = !list.empty();
   while (rtld::next_path_entry(list, entry, more)) {
-    result.emplace_back(entry.begin(), entry.end());
+    result.push_back(microlinker::test::str(entry));
   }
   return result;
 }
@@ -28,7 +30,7 @@ std::vector<std::string> entries(reloco::string_view list) {
 std::string build(reloco::string_view entry, reloco::string_view origin, reloco::string_view name) {
   rtld::path_buffer out{};
   auto built = rtld::try_build_candidate(entry, origin, name, out);
-  return built.has_value() ? std::string(out.view().begin(), out.view().end()) : std::string("<error>");
+  return built.has_value() ? microlinker::test::str(out.view()) : std::string("<error>");
 }
 
 TEST(Search, SplitsPathsIntoDirectoryAndFileName) {

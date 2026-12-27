@@ -5,6 +5,8 @@
 // Text relocations (test_relocations.cpp): a pointer stored in .text, so the dynamic relocation that fills it
 // writes into a segment without PF_W and the object carries DT_TEXTREL (linked with -z notext).
 
+#include "fixture.hpp"
+
 #if __SIZEOF_POINTER__ == 8
 #define TEXTREL_WORD ".quad"
 #else
@@ -22,10 +24,12 @@ __asm__(".text\n"
 
 extern "C" {
 
-__attribute__((visibility("hidden"))) int textrel_value = 1234;
+FIXTURE_SYMBOL __attribute__((visibility("hidden"))) int textrel_value = 1234;
 __attribute__((visibility("hidden"))) extern int *const textrel_slot;
 
-int textrel_read() { return *textrel_slot; }
-const int *const *textrel_slot_address() { return &textrel_slot; }
+FIXTURE_SYMBOL int textrel_read() {
+  RELOCO_UNSAFE("the loader put textrel_value's address there") { return *textrel_slot; }
+}
+FIXTURE_SYMBOL const int *const *textrel_slot_address() { return &textrel_slot; }
 
 } // extern "C"

@@ -279,6 +279,16 @@ private:
   T value_;
 };
 
+} // namespace microlinker::rtld
+
+/// Rust's `ReentrantLock<T>`: its guard, held by one thread at a time, is the only way to the T.
+template <typename Tag, typename T>
+  requires microlinker::os::os_backend<Tag>
+struct RELOCO_UNSAFE("a T that may move to another thread may be reached by the lock's holders in turn")
+    reloco::is_sync<microlinker::rtld::loader_mutex<Tag, T>> : reloco::is_send<T> {};
+
+namespace microlinker::rtld {
+
 /**
  * @brief Lets readers that must not take the loader lock (lazy binding) walk the lookup structures, while writers,
  *        which hold the loader lock, change them.
@@ -355,6 +365,17 @@ private:
   RELOCO_UNSAFE("loader-lock holder only: begin_write and end_write are called by the thread that holds the loader lock")
   mutable std::uint32_t depth_ = 0;
 };
+
+} // namespace microlinker::rtld
+
+/// A lock too: `ctx_` is a reference to the backend context, which `os_backend` requires to be Sync, and the rest is
+/// atomics and the writers' nesting depth.
+template <typename Tag>
+  requires microlinker::os::os_backend<Tag>
+struct RELOCO_UNSAFE("ctx_ only reaches a Sync backend context; depth_ is touched by the loader lock's holder alone")
+    reloco::is_sync<microlinker::rtld::lookup_gate<Tag>> : std::true_type {};
+
+namespace microlinker::rtld {
 
 /** @brief A writer's window of a `lookup_gate` for a scope. Caller holds the loader lock. */
 template <typename Tag> class RELOCO_POINTER lookup_write_guard {

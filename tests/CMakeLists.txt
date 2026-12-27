@@ -14,6 +14,10 @@ set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 include(GoogleTest)
 
+# The fixtures link nothing, but read reloco's annotation macros (fixtures/fixture.hpp), which leave no trace in them.
+set(_reloco_includes "$<TARGET_PROPERTY:jplcz_reloco::reloco,INTERFACE_INCLUDE_DIRECTORIES>")
+include_directories("${_reloco_includes}")
+
 add_executable(jplcz_microlinker_tests
     test_arch.cpp
     test_elf_file.cpp
@@ -306,9 +310,10 @@ if(TARGET jplcz_microlinker_os_linux)
                 add_custom_command(OUTPUT "${_tls_desc_so}"
                     COMMAND "${JPLCZ_MICROLINKER_ARM_GNU_CXX}" -shared -fPIC -O1 -mtls-dialect=gnu2 -nostdlib
                         -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin
+                        "-I$<JOIN:${_reloco_includes},;-I>"
                         "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tls_dyn.cpp" -o "${_tls_desc_so}"
                         "-Wl,-soname,libmicrolinker_tls_dyn_desc.so"
-                    DEPENDS fixtures/tls_dyn.cpp VERBATIM)
+                    DEPENDS fixtures/tls_dyn.cpp fixtures/fixture.hpp COMMAND_EXPAND_LISTS VERBATIM)
                 add_custom_target(jplcz_microlinker_fixture_tls_dyn_desc DEPENDS "${_tls_desc_so}")
                 add_dependencies(jplcz_microlinker_tests jplcz_microlinker_fixture_tls_dyn_desc)
                 target_compile_definitions(jplcz_microlinker_tests PRIVATE

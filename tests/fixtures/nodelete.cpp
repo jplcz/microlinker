@@ -4,8 +4,10 @@
 
 // Linked with -z nodelete (DF_1_NODELETE): never unloaded once loaded.
 
+#include "fixture.hpp"
+
 extern "C" {
 
-int nodelete_fn() { return 5; }
+FIXTURE_SYMBOL int nodelete_fn() { return 5; }
 
 } // extern "C"

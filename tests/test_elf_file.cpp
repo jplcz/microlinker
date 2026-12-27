@@ -35,7 +35,7 @@ constexpr elf::program_header load_segment(std::uint32_t flags, unsigned long of
                              .align = align};
 }
 
-reloco::result<elf::elf_file> parse(const image_buffer &buffer) noexcept {
+reloco::result<elf::elf_file> parse(const image_buffer &buffer RELOCO_LIFETIMEBOUND) noexcept {
   return elf::elf_file::try_parse(reloco::span<const std::byte>(buffer));
 }
 

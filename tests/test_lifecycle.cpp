@@ -13,16 +13,23 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+
 #include <gtest/gtest.h>
 
-#include <cstdint>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
-#include <sstream>
 #include <memory>
+#include <sstream>
 #include <string>
 
 namespace {
+
+using microlinker::test::permissions_at;
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
 
 namespace rtld = microlinker::rtld;
 using microlinker::relro_mode;
@@ -30,30 +37,41 @@ using tag = microlinker::os::linux_backend_tag;
 using backend = microlinker::os::os_backend_traits<tag>;
 using loader = rtld::loader<tag>;
 
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
-
-/// Permissions ("r--p", "rw-p", ...) of the mapping holding `address`, from /proc/self/maps.
-std::string permissions_at(std::uintptr_t address) {
-  std::ifstream maps("/proc/self/maps");
-  std::string line;
-  while (std::getline(maps, line)) {
-    std::istringstream fields(line);
-    std::string range;
-    std::string perms;
-    fields >> range >> perms;
-    const std::size_t dash = range.find('-');
-    if (dash == std::string::npos) {
-      continue;
-    }
-    const unsigned long long low = std::stoull(range.substr(0, dash), nullptr, 16);
-    const unsigned long long high = std::stoull(range.substr(dash + 1), nullptr, 16);
-    const unsigned long long at = address;
-    if (at >= low && at < high) {
-      return perms;
+/// The arguments the initializers get, whose argv[1] is a log they write to (see fixtures/init_base.cpp).
+class RELOCO_OWNER init_arguments {
+public:
+  init_arguments() {
+    RELOCO_UNSAFE("program_ and log_ stay beside argv_: the object does not move") {
+      argv_.at(0) = program_.data();
+      argv_.at(1) = log_.data();
     }
   }
-  return "<unmapped>";
-}
+  init_arguments(const init_arguments &) = delete;
+  init_arguments &operator=(const init_arguments &) = delete;
+
+  [[nodiscard]] rtld::loader_options options() noexcept RELOCO_LIFETIMEBOUND {
+    RELOCO_UNSAFE("argv_ holds two arguments and the null pointer after them") {
+      return rtld::loader_options{.arguments = {.argc = 2, .argv = argv_.data(), .envp = nullptr}};
+    }
+  }
+
+  /// What was written so far. The log ends in NUL: the initializers leave its last byte alone.
+  [[nodiscard]] std::string log() const {
+    std::string text;
+    for (const char letter : log_) {
+      if (letter == '\0') {
+        break;
+      }
+      text.push_back(letter);
+    }
+    return text;
+  }
+
+private:
+  std::array<char, 8> program_{'t', 'e', 's', 't'};
+  std::array<char, 32> log_{};
+  std::array<char *, 3> argv_{};
+};
 
 class Lifecycle : public ::testing::Test {
 protected:
@@ -61,20 +79,17 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
   }
 
-  std::unique_ptr<loader> make(rtld::loader_options options) {
+  reloco::unique_ptr<loader> make(rtld::loader_options options) const {
     options.publish_to_debugger = false;
-    return std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(), options);
-  }
-
-  /// Options whose initializers get `log_` as argv[1] (see fixtures/init_base.cpp).
-  rtld::loader_options logging() {
-    argv_[0] = program_;
-    argv_[1] = log_;
-    return rtld::loader_options{.arguments = {.argc = 2, .argv = argv_, .envp = nullptr}};
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      return microlinker::test::pinned_loader<tag>(context_, *heap_, options);
+    }
   }
 
   /// Start of the RELRO page of `id`, or 0 if the object has no whole RELRO page.
@@ -88,10 +103,7 @@ protected:
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
-  char program_[8] = "test";
-  char log_[32] = {};
-  char *argv_[3] = {nullptr, nullptr, nullptr};
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
 };
 
 TEST_F(Lifecycle, RelroIsReadOnlyOnceRelocated) {
@@ -134,23 +146,25 @@ TEST_F(Lifecycle, ExecutableStackIsRefused) {
 }
 
 TEST_F(Lifecycle, InitializersRunDependenciesFirstAndFinalizersInReverse) {
-  auto ld = make(logging());
+  init_arguments arguments;
+  auto ld = make(arguments.options());
   ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_TOP).has_value()) << str(ld->state()->last_error());
-  EXPECT_STREQ(log_, "bmtu"); // base, mid, then top's two constructors in DT_INIT_ARRAY order
+  EXPECT_EQ(arguments.log(), "bmtu"); // base, mid, then top's two constructors in DT_INIT_ARRAY order
   ld.reset();
-  EXPECT_STREQ(log_, "bmtuUTMB"); // top's destructors (DT_FINI_ARRAY reversed), mid, base
+  EXPECT_EQ(arguments.log(), "bmtuUTMB"); // top's destructors (DT_FINI_ARRAY reversed), mid, base
 }
 
 TEST_F(Lifecycle, ObjectsAlreadyInitializedAreNotInitializedAgain) {
-  auto ld = make(logging());
+  init_arguments arguments;
+  auto ld = make(arguments.options());
   ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_BASE).has_value()) << str(ld->state()->last_error());
-  EXPECT_STREQ(log_, "b");
+  EXPECT_EQ(arguments.log(), "b");
   ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_TOP).has_value()) << str(ld->state()->last_error());
-  EXPECT_STREQ(log_, "bmtu");
+  EXPECT_EQ(arguments.log(), "bmtu");
   ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_INIT_TOP).has_value());
-  EXPECT_STREQ(log_, "bmtu");
+  EXPECT_EQ(arguments.log(), "bmtu");
   ld.reset();
-  EXPECT_STREQ(log_, "bmtuUTMB");
+  EXPECT_EQ(arguments.log(), "bmtuUTMB");
 }
 
 } // namespace

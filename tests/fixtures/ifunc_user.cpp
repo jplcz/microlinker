@@ -4,10 +4,12 @@
 
 // Calls ifunc_lib's exported IFUNC symbol: the reference binds to what its resolver returns.
 
+#include "fixture.hpp"
+
 extern "C" {
 
 int ifunc_value();
 
-int ifunc_user_call() { return ifunc_value() + 1; }
+FIXTURE_SYMBOL int ifunc_user_call() { return ifunc_value() + 1; }
 
 } // extern "C"

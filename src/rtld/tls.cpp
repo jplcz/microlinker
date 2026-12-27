@@ -293,7 +293,9 @@ __asm__(".text\n"
 
 #if defined(__i386__)
 // A hidden alias, so the thunk below can call it directly even when microlinker_tls_get_addr is exported.
-extern "C" void *microlinker_tls_get_addr_local(microlinker::rtld::tls_index *index) noexcept
+// Only the thunk calls it, so nothing in C++ meets its signature.
+RELOCO_UNSAFE_ATTR("the library's own name, hidden: it can clash with no other definition")
+extern "C" void *microlinker_tls_get_addr_local(microlinker::rtld::tls_index *index RELOCO_LIFETIMEBOUND) noexcept
     __attribute__((alias("microlinker_tls_get_addr"), visibility("hidden")));
 
 // i386 general-dynamic code calls ___tls_get_addr with the tls_index pointer in %eax (GNU regparm(1)).

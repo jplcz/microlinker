@@ -20,6 +20,8 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <bit>
@@ -31,6 +33,8 @@
 #include <utility>
 
 namespace {
+
+using microlinker::test::str;
 
 namespace elf = microlinker::elf;
 namespace rtld = microlinker::rtld;
@@ -47,7 +51,7 @@ struct loaded {
 };
 
 reloco::result<elf::elf_file> read_headers(reloco::value_ref<const backend::context_type> ctx, backend::file_type file,
-                                           reloco::span<std::byte> header) noexcept {
+                                           reloco::span<std::byte> header RELOCO_LIFETIMEBOUND) noexcept {
   const std::uint64_t size = RELOCO_TRY(backend::try_file_size(ctx, file));
   const std::size_t prefix = size < header.size() ? static_cast<std::size_t>(size) : header.size();
   const std::size_t read = RELOCO_TRY(backend::try_read(ctx, file, 0, header.first(prefix)));
@@ -55,7 +59,7 @@ reloco::result<elf::elf_file> read_headers(reloco::value_ref<const backend::cont
 }
 
 reloco::result<rtld::mapped_image> map(reloco::value_ref<const backend::context_type> ctx, reloco::string_view path,
-                                       reloco::allocator_ref alloc) noexcept {
+                                       reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept {
   const backend::file_type file = RELOCO_TRY(backend::try_open(ctx, path));
   reloco::array<std::byte, header_bytes> header{};
   auto parsed = read_headers(ctx, file, reloco::span<std::byte>(header));
@@ -80,7 +84,9 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
   }
 
   reloco::result<loaded> load(reloco::string_view path) noexcept {
@@ -116,7 +122,9 @@ protected:
       return nullptr;
     }
     EXPECT_EQ(match->sym.type(), elf::stt_func);
-    return std::bit_cast<Fn>(static_cast<std::uintptr_t>(lib.image.runtime(match->sym.value)));
+    RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+      return std::bit_cast<Fn>(static_cast<std::uintptr_t>(lib.image.runtime(match->sym.value)));
+    }
   }
 
   void unload(loaded &lib) {
@@ -124,24 +132,23 @@ protected:
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
 };
 
 TEST(SegmentNames, KeepTheSuffixWithinTheBackendsLimit) {
   using microlinker::os::archetype_backend_tag;
   using microlinker::os::linux_backend_tag;
   using microlinker::os::memory_protection;
-  const auto text = [](reloco::string_view view) { return std::string(view.begin(), view.end()); };
   // Haiku-sized (31 characters): the file name gives way, "_seg2rx" stays.
   const microlinker::rtld::detail::segment_name<archetype_backend_tag> haiku(
       "libmicrolinker_rather_long_name.so", 2, memory_protection{.read = true, .execute = true});
-  EXPECT_EQ(text(haiku.view()), "libmicrolinker_rather_lo_seg2rx");
+  EXPECT_EQ(str(haiku.view()), "libmicrolinker_rather_lo_seg2rx");
   const microlinker::rtld::detail::segment_name<linux_backend_tag> linux_name(
       "libmicrolinker_rather_long_name.so", 0, memory_protection{.read = true, .write = true});
-  EXPECT_EQ(text(linux_name.view()), "libmicrolinker_rather_long_name.so_seg0rw");
+  EXPECT_EQ(str(linux_name.view()), "libmicrolinker_rather_long_name.so_seg0rw");
   const microlinker::rtld::detail::segment_name<linux_backend_tag> short_name("a.so", 1,
                                                                               memory_protection{.read = true});
-  EXPECT_EQ(text(short_name.view()), "a.so_seg1ro");
+  EXPECT_EQ(str(short_name.view()), "a.so_seg1ro");
 }
 
 TEST_P(LoadFixture, MapsRelocatesAndRuns) {
@@ -174,8 +181,10 @@ TEST_P(LoadFixture, MapsRelocatesAndRuns) {
   EXPECT_EQ(through_table(4, 5), 9); // word relocation against fixture_add
   EXPECT_EQ(increment(), 41);        // GLOB_DAT for fixture_value; the .bss counter starts at zero
   EXPECT_EQ(increment(), 42);
-  EXPECT_EQ(message(0)[0], 'h');     // RELATIVE / RELR pointers to internal data
-  EXPECT_EQ(message(1)[0], 'e');
+  RELOCO_UNSAFE("fixture_message returns NUL-terminated strings of the library, which is still loaded") {
+    EXPECT_EQ(message(0)[0], 'h'); // RELATIVE / RELR pointers to internal data
+    EXPECT_EQ(message(1)[0], 'e');
+  }
 
   unload(*lib);
 }

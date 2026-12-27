@@ -16,6 +16,9 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+#include "test_global.hpp"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -25,6 +28,9 @@
 #include <vector>
 
 namespace {
+
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
 
 struct registry_tag {};
 
@@ -45,11 +51,11 @@ struct registry_state {
 };
 
 registry_state &registry() {
-  static registry_state state;
-  return state;
+  static const test_global<registry_state> state;
+  RELOCO_UNSAFE("the test's own thread is the only one, and keeps no reference across a call that changes it") {
+    return state.get();
+  }
 }
-
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
 
 std::string file_name(const std::string &path) { return path.substr(path.rfind('/') + 1U); }
 
@@ -101,9 +107,13 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<registry_tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
-    ld_ = std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(), rtld::loader_options{});
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<registry_tag>(context_);
+    }
+    reset_debugger();
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      ld_ = microlinker::test::pinned_loader<registry_tag>(context_, *heap_, rtld::loader_options{});
+    }
   }
 
   /// The registered file names, sorted.
@@ -117,8 +127,8 @@ protected:
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<registry_tag>> heap_;
-  std::unique_ptr<loader> ld_;
+  reloco::unique_ptr<rtld::loader_heap<registry_tag>> heap_;
+  reloco::unique_ptr<loader> ld_;
 };
 
 TEST_F(ImageRegistration, EveryMappedImageIsRegisteredAsItIsMapped) {

@@ -17,6 +17,9 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+#include "test_global.hpp"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -30,6 +33,10 @@
 
 namespace {
 
+using microlinker::test::directory;
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
+
 struct service_tag {};
 
 /// What the test service knows and what it was told.
@@ -42,11 +49,11 @@ struct service_state {
 };
 
 service_state &service() {
-  static service_state state;
-  return state;
+  static const test_global<service_state> state;
+  RELOCO_UNSAFE("the test's own thread is the only one, and keeps no reference across a call that changes it") {
+    return state.get();
+  }
 }
-
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
 
 } // namespace
 
@@ -59,11 +66,11 @@ template <> struct os_backend_traits<service_tag> : os_backend_traits<linux_back
 
   static reloco::result<provided_library<file_type, library_handle_type>>
   try_provide_library(reloco::value_ref<const context_type> ctx, reloco::string_view name) noexcept {
-    const auto known = service().files.find(str(name));
-    if (known == service().files.end()) {
+    const std::string wanted = microlinker::test::str(name);
+    if (!service().files.contains(wanted)) {
       return reloco::unexpected(reloco::error::not_found);
     }
-    const file_type file = RELOCO_TRY(try_open(ctx, reloco::string_view(known->second.c_str())));
+    const file_type file = RELOCO_TRY(try_open(ctx, reloco::string_view(service().files.at(wanted).c_str())));
     return provided_library<file_type, library_handle_type>{.file = file,
                                                             .handle = {.id = service().next_handle++}};
   }
@@ -93,11 +100,6 @@ using backend = microlinker::os::os_backend_traits<service_tag>;
 using loader = rtld::loader<service_tag>;
 using int_function = int (*)();
 
-std::string directory(const char *path) {
-  const std::string text(path);
-  return text.substr(0, text.rfind('/'));
-}
-
 class LibraryService : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -105,17 +107,21 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<service_tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<service_tag>(context_);
+    }
+    reset_debugger();
     fixtures_ = directory(MICROLINKER_FIXTURE_SCOPE_B);
-    ld_ = std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(),
-                                   rtld::loader_options{.library_path = reloco::string_view(fixtures_.c_str())});
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      ld_ = microlinker::test::pinned_loader<service_tag>(
+          context_, *heap_, rtld::loader_options{.library_path = reloco::string_view(fixtures_.c_str())});
+    }
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<service_tag>> heap_;
+  reloco::unique_ptr<rtld::loader_heap<service_tag>> heap_;
   std::string fixtures_;
-  std::unique_ptr<loader> ld_;
+  reloco::unique_ptr<loader> ld_;
 };
 
 TEST_F(LibraryService, ProvidesRootsAndDependenciesAndGetsTheHandlesBack) {
@@ -127,7 +133,9 @@ TEST_F(LibraryService, ProvidesRootsAndDependenciesAndGetsTheHandlesBack) {
   EXPECT_EQ(str(ld_->state()->object(*top).path_view()), "provided_top");
   auto which = ld_->try_lookup_in(*top, "scope_which");
   ASSERT_TRUE(which.has_value());
-  EXPECT_EQ(std::bit_cast<int_function>(*which)(), 1);
+  RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+    EXPECT_EQ(std::bit_cast<int_function>(*which)(), 1);
+  }
   EXPECT_EQ(service().next_handle, 3); // two instances handed out
   EXPECT_TRUE(service().released.empty());
   ASSERT_TRUE(ld_->try_close(*top).has_value());
@@ -167,8 +175,10 @@ TEST_F(LibraryService, AForkedChildListsTheInstancesItHolds) {
   // What libc does around fork, run in this process: the hooks behave as in the child.
   const rtld::active_loader *const active = rtld::active_loader_slot().load();
   ASSERT_NE(active, nullptr);
-  active->hooks->fork_prepare(active->loader);
-  active->hooks->fork_child(active->loader);
+  RELOCO_UNSAFE("the active loader is ld_, which outlives the calls") {
+    active->hooks->fork_prepare(active->loader);
+    active->hooks->fork_child(active->loader);
+  }
   EXPECT_EQ(service().forks, 1);
   std::vector<std::pair<int, std::string>> forked = service().forked;
   std::sort(forked.begin(), forked.end());

@@ -16,6 +16,8 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -26,21 +28,17 @@
 
 namespace {
 
+using microlinker::test::debugger;
+using microlinker::test::debugger_extended;
+using microlinker::test::names_in;
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
+
 namespace rtld = microlinker::rtld;
 using tag = microlinker::os::linux_backend_tag;
 using backend = microlinker::os::os_backend_traits<tag>;
 using loader = rtld::loader<tag>;
 using int_function = int (*)();
-
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
-
-std::vector<std::string> names_in(const r_debug &list) {
-  std::vector<std::string> names;
-  for (const link_map *map = list.r_map; map != nullptr; map = map->l_next) {
-    names.push_back(str(rtld::file_name_of(map->l_name)));
-  }
-  return names;
-}
 
 class Namespaces : public ::testing::Test {
 protected:
@@ -48,9 +46,13 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
-    ld_ = std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(), rtld::loader_options{});
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      ld_ = microlinker::test::pinned_loader<tag>(context_, *heap_, rtld::loader_options{});
+    }
   }
 
   rtld::object_id open(reloco::string_view path, rtld::open_mode mode, rtld::namespace_id ns) {
@@ -65,8 +67,8 @@ protected:
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
-  std::unique_ptr<loader> ld_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<loader> ld_;
 };
 
 TEST_F(Namespaces, EachNamespaceLoadsItsOwnCopyWithItsOwnScope) {
@@ -82,7 +84,9 @@ TEST_F(Namespaces, EachNamespaceLoadsItsOwnCopyWithItsOwnScope) {
   EXPECT_EQ(open(MICROLINKER_FIXTURE_SCOPE_A, {.global = true}, ns), other); // a reopen in that namespace
   const unsigned long in_other = address(ld_->try_lookup("scope_which", {}, ns));
   EXPECT_NE(in_base, in_other);
-  EXPECT_EQ(std::bit_cast<int_function>(in_other)(), 1);
+  RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+    EXPECT_EQ(std::bit_cast<int_function>(in_other)(), 1);
+  }
   EXPECT_EQ(ld_->state()->scope(ns).size(), 1U);
   EXPECT_EQ(ld_->state()->scope().size(), 1U);
 }
@@ -108,7 +112,7 @@ TEST_F(Namespaces, ANamespaceEndsWithItsLastObjectAndItsIdIsReused) {
 
 TEST_F(Namespaces, AFailedOpenLeavesNoNamespaceBehind) {
   ASSERT_FALSE(ld_->try_open(MICROLINKER_FIXTURE_SCOPE_USER, {}, rtld::new_namespace).has_value()); // undefined
-  EXPECT_EQ(_r_debug_extended.r_next, nullptr);
+  EXPECT_EQ(debugger_extended().r_next, nullptr);
   const rtld::object_id next = open(MICROLINKER_FIXTURE_SCOPE_A, {}, rtld::new_namespace);
   EXPECT_EQ(ld_->namespace_of(next), 1U);
 }
@@ -132,22 +136,24 @@ TEST_F(Namespaces, ANewNamespaceCannotBeOpenedGlobal) {
 }
 
 TEST_F(Namespaces, DebuggersSeeEveryNamespaceThroughTheExtendedChain) {
-  open(MICROLINKER_FIXTURE_SCOPE_A, {}, rtld::base_namespace);
-  EXPECT_EQ(_r_debug.r_version, 1);
-  const rtld::object_id top = open(MICROLINKER_FIXTURE_NEXT_TOP, {}, rtld::new_namespace);
-  EXPECT_EQ(_r_debug.r_version, 2);
-  EXPECT_EQ(names_in(_r_debug), std::vector<std::string>{"libmicrolinker_scope_a.so"});
-  const r_debug_extended *const second = _r_debug_extended.r_next;
-  ASSERT_NE(second, nullptr);
-  EXPECT_EQ(second->base.r_version, 2);
-  EXPECT_EQ(second->base.r_brk, _r_debug.r_brk);
-  EXPECT_EQ(second->base.r_state, RT_CONSISTENT);
-  EXPECT_EQ(names_in(second->base), (std::vector<std::string>{"libmicrolinker_next_top.so",
-                                                               "libmicrolinker_scope_a.so",
-                                                               "libmicrolinker_scope_b.so"}));
-  EXPECT_EQ(second->r_next, nullptr);
-  ASSERT_TRUE(ld_->try_close(top).has_value());
-  EXPECT_EQ(_r_debug_extended.r_next, nullptr); // the namespace ended
+  RELOCO_UNSAFE("the chain links the live namespaces, and no thread changes it meanwhile") {
+    open(MICROLINKER_FIXTURE_SCOPE_A, {}, rtld::base_namespace);
+    EXPECT_EQ(debugger().r_version, 1);
+    const rtld::object_id top = open(MICROLINKER_FIXTURE_NEXT_TOP, {}, rtld::new_namespace);
+    EXPECT_EQ(debugger().r_version, 2);
+    EXPECT_EQ(names_in(debugger()), std::vector<std::string>{"libmicrolinker_scope_a.so"});
+    const r_debug_extended *const second = debugger_extended().r_next;
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->base.r_version, 2);
+    EXPECT_EQ(second->base.r_brk, debugger().r_brk);
+    EXPECT_EQ(second->base.r_state, RT_CONSISTENT);
+    EXPECT_EQ(names_in(second->base),
+              (std::vector<std::string>{"libmicrolinker_next_top.so", "libmicrolinker_scope_a.so",
+                                        "libmicrolinker_scope_b.so"}));
+    EXPECT_EQ(second->r_next, nullptr);
+    ASSERT_TRUE(ld_->try_close(top).has_value());
+    EXPECT_EQ(debugger_extended().r_next, nullptr); // the namespace ended
+  }
 }
 
 TEST_F(Namespaces, ForEachPhdrCoversEveryNamespace) {
@@ -162,40 +168,43 @@ TEST_F(Namespaces, ForEachPhdrCoversEveryNamespace) {
 }
 
 TEST_F(Namespaces, LibcInterfaceOpensInNamespacesAndTellsThemApart) {
-  ASSERT_TRUE(ld_->try_activate().has_value());
-  const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
-  ASSERT_TRUE(MICROLINKER_RTLD_HAS(ops, handle_namespace));
-  std::array<char, 128> error{};
-  void *const base = ops->open(MICROLINKER_NAMESPACE_BASE, MICROLINKER_FIXTURE_SCOPE_A, MICROLINKER_OPEN_GLOBAL,
-                               error.data(), error.size());
-  ASSERT_NE(base, nullptr) << error.data();
-  void *const other =
-      ops->open(MICROLINKER_NAMESPACE_NEW, MICROLINKER_FIXTURE_SCOPE_A, 0, error.data(), error.size());
-  ASSERT_NE(other, nullptr) << error.data();
-  EXPECT_EQ(ops->handle_namespace(base), 0L);
-  const long lmid = ops->handle_namespace(other);
-  EXPECT_GT(lmid, 0L);
-  EXPECT_EQ(ops->handle_namespace(error.data()), -1L);
-  EXPECT_EQ(ops->open(lmid, MICROLINKER_FIXTURE_SCOPE_A, MICROLINKER_OPEN_GLOBAL, error.data(), error.size()), other);
+  RELOCO_UNSAFE("test code: the loader's C interface, called as libc calls it, with handles it gave out, "
+                "NUL-terminated names and buffers that outlive each call") {
+    ASSERT_TRUE(ld_->try_activate().has_value());
+    const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
+    ASSERT_TRUE(MICROLINKER_RTLD_HAS(ops, handle_namespace));
+    std::array<char, 128> error{};
+    void *const base = ops->open(MICROLINKER_NAMESPACE_BASE, MICROLINKER_FIXTURE_SCOPE_A, MICROLINKER_OPEN_GLOBAL,
+                                 error.data(), error.size());
+    ASSERT_NE(base, nullptr) << error.data();
+    void *const other =
+        ops->open(MICROLINKER_NAMESPACE_NEW, MICROLINKER_FIXTURE_SCOPE_A, 0, error.data(), error.size());
+    ASSERT_NE(other, nullptr) << error.data();
+    EXPECT_EQ(ops->handle_namespace(base), 0L);
+    const long lmid = ops->handle_namespace(other);
+    EXPECT_GT(lmid, 0L);
+    EXPECT_EQ(ops->handle_namespace(error.data()), -1L);
+    EXPECT_EQ(ops->open(lmid, MICROLINKER_FIXTURE_SCOPE_A, MICROLINKER_OPEN_GLOBAL, error.data(), error.size()), other);
 
-  void *const in_base = ops->symbol(base, "scope_a_only", nullptr, nullptr, error.data(), error.size());
-  void *const in_other = ops->symbol(other, "scope_a_only", nullptr, nullptr, error.data(), error.size());
-  ASSERT_NE(in_base, nullptr);
-  ASSERT_NE(in_other, nullptr);
-  EXPECT_EQ(ops->is_initial_namespace(in_base), 1);
-  EXPECT_EQ(ops->is_initial_namespace(in_other), 0);
-  EXPECT_EQ(ops->is_initial_namespace(error.data()), 1); // outside every loaded object
-  // RTLD_DEFAULT searches the caller's namespace.
-  EXPECT_EQ(ops->symbol(MICROLINKER_HANDLE_DEFAULT, "scope_a_only", nullptr, in_other, error.data(), error.size()),
-            in_other);
-  EXPECT_EQ(ops->symbol(MICROLINKER_HANDLE_DEFAULT, "scope_a_only", nullptr, in_base, error.data(), error.size()),
-            in_base);
-  EXPECT_EQ(ops->open(7L, MICROLINKER_FIXTURE_SCOPE_A, 0, error.data(), error.size()), nullptr);
-  EXPECT_STREQ(error.data(), "invalid namespace");
-  EXPECT_EQ(ops->close(other, error.data(), error.size()), 0);
-  EXPECT_EQ(ops->close(other, error.data(), error.size()), 0);
-  EXPECT_EQ(ops->close(base, error.data(), error.size()), 0);
-  EXPECT_EQ(ld_->object_count(), 0U);
+    void *const in_base = ops->symbol(base, "scope_a_only", nullptr, nullptr, error.data(), error.size());
+    void *const in_other = ops->symbol(other, "scope_a_only", nullptr, nullptr, error.data(), error.size());
+    ASSERT_NE(in_base, nullptr);
+    ASSERT_NE(in_other, nullptr);
+    EXPECT_EQ(ops->is_initial_namespace(in_base), 1);
+    EXPECT_EQ(ops->is_initial_namespace(in_other), 0);
+    EXPECT_EQ(ops->is_initial_namespace(error.data()), 1); // outside every loaded object
+    // RTLD_DEFAULT searches the caller's namespace.
+    EXPECT_EQ(ops->symbol(MICROLINKER_HANDLE_DEFAULT, "scope_a_only", nullptr, in_other, error.data(), error.size()),
+              in_other);
+    EXPECT_EQ(ops->symbol(MICROLINKER_HANDLE_DEFAULT, "scope_a_only", nullptr, in_base, error.data(), error.size()),
+              in_base);
+    EXPECT_EQ(ops->open(7L, MICROLINKER_FIXTURE_SCOPE_A, 0, error.data(), error.size()), nullptr);
+    EXPECT_STREQ(error.data(), "invalid namespace");
+    EXPECT_EQ(ops->close(other, error.data(), error.size()), 0);
+    EXPECT_EQ(ops->close(other, error.data(), error.size()), 0);
+    EXPECT_EQ(ops->close(base, error.data(), error.size()), 0);
+    EXPECT_EQ(ld_->object_count(), 0U);
+  }
 }
 
 } // namespace

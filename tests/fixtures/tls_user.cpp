@@ -4,12 +4,14 @@
 
 // Reads tls_lib's tls_counter (a cross-module general-dynamic access) and has a TLS variable of its own.
 
+#include "fixture.hpp"
+
 extern "C" {
 
 extern __thread int tls_counter;
-__thread int tls_user_own = 3;
+FIXTURE_SYMBOL __thread int tls_user_own = 3;
 
-int tls_user_read() { return tls_counter; }
-int tls_user_own_get() { return tls_user_own; }
+FIXTURE_SYMBOL int tls_user_read() { return tls_counter; }
+FIXTURE_SYMBOL int tls_user_own_get() { return tls_user_own; }
 
 } // extern "C"

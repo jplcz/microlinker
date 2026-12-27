@@ -14,6 +14,8 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <bit>
@@ -22,13 +24,14 @@
 
 namespace {
 
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
+
 namespace rtld = microlinker::rtld;
 using tag = microlinker::os::linux_backend_tag;
 using backend = microlinker::os::os_backend_traits<tag>;
 using loader = rtld::loader<tag>;
 using int_function = int (*)();
-
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
 
 class Filters : public ::testing::Test {
 protected:
@@ -36,9 +39,13 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
-    ld_ = std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(), rtld::loader_options{});
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      ld_ = microlinker::test::pinned_loader<tag>(context_, *heap_, rtld::loader_options{});
+    }
   }
 
   rtld::object_id open(reloco::string_view path) {
@@ -50,12 +57,14 @@ protected:
   int call(rtld::object_id id, reloco::string_view name) {
     auto address = ld_->try_lookup_in(id, name);
     EXPECT_TRUE(address.has_value()) << str(name);
-    return address.has_value() ? std::bit_cast<int_function>(*address)() : -1;
+    RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+      return address.has_value() ? std::bit_cast<int_function>(*address)() : -1;
+    }
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
-  std::unique_ptr<loader> ld_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<loader> ld_;
 };
 
 TEST_F(Filters, AStandardFilterTakesItsDefinitionsFromTheFiltee) {

@@ -15,6 +15,8 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <bit>
@@ -25,6 +27,9 @@
 
 namespace {
 
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
+
 namespace elf = microlinker::elf;
 namespace rtld = microlinker::rtld;
 using tag = microlinker::os::linux_backend_tag;
@@ -32,18 +37,20 @@ using backend = microlinker::os::os_backend_traits<tag>;
 using loader = rtld::loader<tag>;
 using nullary = int (*)();
 
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
-
 class Versions : public ::testing::Test {
 protected:
   void SetUp() override {
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
-    loader_ = std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(),
-                                       rtld::loader_options{.publish_to_debugger = false});
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      loader_ =
+          microlinker::test::pinned_loader<tag>(context_, *heap_, rtld::loader_options{.publish_to_debugger = false});
+    }
   }
 
   rtld::object_id load(reloco::string_view path) {
@@ -55,18 +62,22 @@ protected:
   int call(reloco::string_view symbol) {
     auto address = loader_->try_lookup(symbol);
     EXPECT_TRUE(address.has_value()) << str(symbol);
-    return address.has_value() ? std::bit_cast<nullary>(static_cast<std::uintptr_t>(*address))() : -1;
+    RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+      return address.has_value() ? std::bit_cast<nullary>(static_cast<std::uintptr_t>(*address))() : -1;
+    }
   }
 
   int call(reloco::string_view symbol, reloco::string_view version) {
     auto address = loader_->try_lookup(symbol, version);
     EXPECT_TRUE(address.has_value()) << str(symbol) << "@" << str(version);
-    return address.has_value() ? std::bit_cast<nullary>(static_cast<std::uintptr_t>(*address))() : -1;
+    RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+      return address.has_value() ? std::bit_cast<nullary>(static_cast<std::uintptr_t>(*address))() : -1;
+    }
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
-  std::unique_ptr<loader> loader_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<loader> loader_;
 };
 
 TEST_F(Versions, ReadsDefinitionsAndRequirements) {

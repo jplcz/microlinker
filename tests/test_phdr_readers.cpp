@@ -14,6 +14,9 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+#include "scoped_threads.hpp"
+
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -23,7 +26,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -31,12 +33,13 @@
 
 namespace {
 
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
+
 namespace rtld = microlinker::rtld;
 using tag = microlinker::os::linux_backend_tag;
 using backend = microlinker::os::os_backend_traits<tag>;
 using loader = rtld::loader<tag>;
-
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
 
 /// Whether `path` (a fixture) is mapped in this process.
 bool mapped(const char *path) {
@@ -51,7 +54,7 @@ bool mapped(const char *path) {
   return false;
 }
 
-int count_objects(loader &ld) {
+int count_objects(const loader &ld) {
   int objects = 0;
   ld.for_each_phdr([&objects](const rtld::phdr_info &) noexcept {
     ++objects;
@@ -60,22 +63,26 @@ int count_objects(loader &ld) {
   return objects;
 }
 
-std::atomic<loader *> g_loader{nullptr};
+std::atomic<const loader *> g_loader{nullptr};
 std::atomic<int> g_holder_count{-1};
 std::atomic<int> g_other_count{-1};
 
 /// The init_hook fixture's initializer: runs with the loader lock held, and waits for a thread that iterates.
-extern "C" void initializer_waits_for_an_iterating_thread() {
-  loader &ld = *g_loader.load();
-  g_holder_count = count_objects(ld); // the lock holder iterates too
-  std::promise<int> done;
-  std::future<int> result = done.get_future();
-  std::thread other([&done, &ld] { done.set_value(count_objects(ld)); });
-  if (result.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
-    std::abort(); // dl_iterate_phdr from another thread deadlocked against the initializer
+void initializer_waits_for_an_iterating_thread() {
+  RELOCO_UNSAFE("the test sets g_loader to its loader, which is running this initializer") {
+    const loader &ld = *g_loader.load();
+    g_holder_count = count_objects(ld); // the lock holder iterates too
+    with_threads([&ld](scoped_threads &threads) {
+      threads.spawn([&ld]() noexcept { g_other_count = count_objects(ld); });
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (g_other_count.load() < 0) {
+        if (std::chrono::steady_clock::now() > deadline) {
+          std::abort(); // dl_iterate_phdr from another thread deadlocked against the initializer
+        }
+        std::this_thread::yield();
+      }
+    });
   }
-  g_other_count = result.get();
-  other.join();
 }
 
 class PhdrReaders : public ::testing::Test {
@@ -84,31 +91,36 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
     builtins_.push_back(rtld::builtin_symbol{
         "microlinker_test_init_hook", std::bit_cast<std::uintptr_t>(&initializer_waits_for_an_iterating_thread)});
-    ld_ = std::make_unique<loader>(
-        reloco::value_ref(context_), heap_->ref(),
-        rtld::loader_options{.publish_to_debugger = false,
-                             .builtins = reloco::span<const rtld::builtin_symbol>(builtins_.data(), builtins_.size())});
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      ld_ = microlinker::test::pinned_loader<tag>(
+          context_, *heap_,
+          rtld::loader_options{.publish_to_debugger = false,
+                               .builtins =
+                                   reloco::span<const rtld::builtin_symbol>(builtins_.data(), builtins_.size())});
+    }
   }
 
-  rtld::object_id open(reloco::string_view path) {
+  rtld::object_id open(reloco::string_view path) const {
     auto id = ld_->try_open(path, {});
     EXPECT_TRUE(id.has_value()) << str(ld_->state()->last_error());
     return id.has_value() ? *id : rtld::no_object;
   }
 
-  void close(rtld::object_id id) {
+  void close(rtld::object_id id) const {
     auto closed = ld_->try_close(id);
     EXPECT_TRUE(closed.has_value()) << str(ld_->state()->last_error());
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
   std::vector<rtld::builtin_symbol> builtins_;
-  std::unique_ptr<loader> ld_;
+  reloco::unique_ptr<loader> ld_;
 };
 
 TEST_F(PhdrReaders, TheCallbackMayCloseWhatItWasGivenAndOpenMore) {
@@ -118,14 +130,16 @@ TEST_F(PhdrReaders, TheCallbackMayCloseWhatItWasGivenAndOpenMore) {
   bool kept_mapped = false;
   std::uint32_t first_type = 0;
   std::uint64_t subs = 0;
-  ld_->for_each_phdr([&](const rtld::phdr_info &info) noexcept {
+  std::as_const(ld_)->for_each_phdr([&](const rtld::phdr_info &info) noexcept {
     names.push_back(str(rtld::file_name_of(info.name)));
     subs = info.subs;
     if (names.size() == 1U) {
       close(top); // unloads all three
       // What the iteration was given stays readable: the name, the program headers, the mapping.
-      names.back() += "|" + str(rtld::file_name_of(info.name));
-      first_type = *std::bit_cast<const std::uint32_t *>(info.phdr); // p_type: first in Elf32_Phdr and Elf64_Phdr
+      names.at(0) += "|" + str(rtld::file_name_of(info.name));
+      RELOCO_UNSAFE("info.phdr is the address of the object's program headers, which stay mapped for the iteration") {
+        first_type = *std::bit_cast<const std::uint32_t *>(info.phdr); // p_type: first in Elf32_Phdr and Elf64_Phdr
+      }
       kept_mapped = mapped(MICROLINKER_FIXTURE_NEXT_TOP);
       opened = open(MICROLINKER_FIXTURE_SCOPE_A); // later in load order: reported
     }

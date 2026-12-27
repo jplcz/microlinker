@@ -12,6 +12,7 @@
 #include <reloco/array.hpp>
 #include <reloco/byte_cursor.hpp>
 #include <reloco/endian.hpp>
+#include <reloco/lifetime.hpp>
 #include <reloco/span.hpp>
 
 #include <cstddef>
@@ -34,17 +35,18 @@ struct test_image {
 
 class writer {
 public:
-  writer(reloco::span<std::byte> out, reloco::byte_order order, elf::elf_class file_class) noexcept
+  writer(reloco::span<std::byte> out RELOCO_LIFETIMEBOUND, reloco::byte_order order, elf::elf_class file_class) noexcept
       : out_(out), order_(order), class_(file_class) {}
 
-  void u8(std::uint8_t value) noexcept { check(out_.try_write_u8(value)); }
+  void u8(std::uint8_t value) noexcept {
+    const bool written = out_.try_write_u8(value).has_value();
+    check(written);
+  }
 
   template <typename T> void put(T value) noexcept {
-    if (order_ == reloco::byte_order::little) {
-      check(out_.try_write_le<T>(value));
-    } else {
-      check(out_.try_write_be<T>(value));
-    }
+    const bool written = order_ == reloco::byte_order::little ? out_.try_write_le<T>(value).has_value()
+                                                              : out_.try_write_be<T>(value).has_value();
+    check(written);
   }
 
   void word(std::uint64_t value) noexcept {
@@ -58,7 +60,7 @@ public:
   [[nodiscard]] bool ok() const noexcept { return ok_; }
 
 private:
-  void check(const reloco::result<void> &result) noexcept { ok_ = ok_ && result.has_value(); }
+  void check(bool written) noexcept { ok_ = ok_ && written; }
 
   reloco::byte_writer out_;
   reloco::byte_order order_;

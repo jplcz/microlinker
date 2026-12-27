@@ -14,6 +14,8 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <unistd.h>
@@ -27,6 +29,11 @@
 
 namespace {
 
+using microlinker::test::debugger;
+using microlinker::test::names_in;
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
+
 namespace rtld = microlinker::rtld;
 using tag = microlinker::os::linux_backend_tag;
 using backend = microlinker::os::os_backend_traits<tag>;
@@ -38,27 +45,32 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
   }
 
-  std::unique_ptr<loader> make(rtld::loader_options options = {}) {
-    return std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(), options);
+  reloco::unique_ptr<loader> make(rtld::loader_options options = {}) {
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      return microlinker::test::pinned_loader<tag>(context_, *heap_, options);
+    }
   }
 
   template <typename Fn> static Fn function(loader &ld, reloco::string_view name) {
     auto address = ld.try_lookup(name);
-    EXPECT_TRUE(address.has_value()) << std::string(name.begin(), name.end());
-    return address.has_value() ? std::bit_cast<Fn>(static_cast<std::uintptr_t>(*address)) : nullptr;
+    EXPECT_TRUE(address.has_value()) << str(name);
+    RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+      return address.has_value() ? std::bit_cast<Fn>(static_cast<std::uintptr_t>(*address)) : nullptr;
+    }
   }
 
-  static std::string name_of(loader &ld, rtld::object_id id) {
+  static std::string name_of(const loader &ld, rtld::object_id id) {
     const auto state = ld.state();
-    const reloco::string_view path = rtld::file_name_of(state->object(id).path_view());
-    return {path.begin(), path.end()};
+    return str(rtld::file_name_of(state->object(id).path_view()));
   }
 
-  static std::vector<std::string> scope_names(loader &ld) {
+  static std::vector<std::string> scope_names(const loader &ld) {
     std::vector<std::string> names;
     const auto state = ld.state();
     for (const rtld::object_id id : state->scope()) {
@@ -67,10 +79,10 @@ protected:
     return names;
   }
 
-  static std::string error_of(loader &ld) { return {ld.state()->last_error().begin(), ld.state()->last_error().end()}; }
+  static std::string error_of(const loader &ld) { return str(ld.state()->last_error()); }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
 };
 
 TEST_F(Loader, LoadsADiamondBreadthFirstThroughRunpath) {
@@ -156,36 +168,30 @@ TEST_F(Loader, NonexistentPathFails) {
   EXPECT_NE(error_of(*ld).find("cannot load /nonexistent/libnothing.so"), std::string::npos);
 }
 
-std::vector<std::string> debugger_names() {
-  std::vector<std::string> names;
-  for (const link_map *map = _r_debug.r_map; map != nullptr; map = map->l_next) {
-    names.emplace_back(rtld::file_name_of(map->l_name).begin(), rtld::file_name_of(map->l_name).end());
-  }
-  return names;
-}
-
 TEST_F(Loader, PublishesObjectsToTheDebuggerAndRemovesThemOnUnload) {
   {
     auto ld = make();
     ASSERT_TRUE(ld->try_load(MICROLINKER_FIXTURE_TOP).has_value()) << error_of(*ld);
-    EXPECT_EQ(debugger_names(), (std::vector<std::string>{"libmicrolinker_top.so", "libmicrolinker_dep_b.so",
-                                                           "libmicrolinker_dep_a.so"}));
-    EXPECT_EQ(_r_debug.r_state, RT_CONSISTENT);
-    const link_map *first = _r_debug.r_map;
+    EXPECT_EQ(names_in(debugger()), (std::vector<std::string>{"libmicrolinker_top.so", "libmicrolinker_dep_b.so",
+                                                              "libmicrolinker_dep_a.so"}));
+    EXPECT_EQ(debugger().r_state, RT_CONSISTENT);
+    const link_map *first = debugger().r_map;
     ASSERT_NE(first, nullptr);
-    EXPECT_EQ(first->l_addr, static_cast<std::uintptr_t>(ld->state()->object(0).image.load_bias));
-    EXPECT_EQ(first->l_prev, nullptr);
-    ASSERT_NE(first->l_next, nullptr);
-    EXPECT_EQ(first->l_next->l_prev, first);
+    RELOCO_UNSAFE("the list links the live objects' link maps, and nothing changes it meanwhile") {
+      EXPECT_EQ(first->l_addr, static_cast<std::uintptr_t>(ld->state()->object(0).image.load_bias));
+      EXPECT_EQ(first->l_prev, nullptr);
+      ASSERT_NE(first->l_next, nullptr);
+      EXPECT_EQ(first->l_next->l_prev, first);
+    }
   }
-  EXPECT_TRUE(debugger_names().empty());
-  EXPECT_EQ(_r_debug.r_state, RT_CONSISTENT);
+  EXPECT_TRUE(names_in(debugger()).empty());
+  EXPECT_EQ(debugger().r_state, RT_CONSISTENT);
 }
 
 TEST_F(Loader, FailedLoadsAreNeverPublished) {
   auto ld = make();
   ASSERT_FALSE(ld->try_load(MICROLINKER_FIXTURE_NEEDS_MISSING).has_value());
-  EXPECT_TRUE(debugger_names().empty());
+  EXPECT_TRUE(names_in(debugger()).empty());
 }
 
 // One file under several names (symlink, hard link): loaded once per namespace, by file identity. The links sit
@@ -211,7 +217,7 @@ protected:
 TEST_F(FileIdentity, OneFileUnderOtherNamesIsLoadedOnce) {
   auto ld = make();
   auto original = ld->try_open(MICROLINKER_FIXTURE_GNU, {});
-  ASSERT_TRUE(original.has_value()) << std::string(ld->state()->last_error().begin(), ld->state()->last_error().end());
+  ASSERT_TRUE(original.has_value()) << error_of(*ld);
   const std::string alias = link("alias.so");
   const std::string hard = link("hard.so");
   auto via_symlink = ld->try_open(reloco::string_view(alias.c_str()), {});
@@ -244,7 +250,7 @@ TEST_F(FileIdentity, EachNamespaceStillLoadsItsOwnCopy) {
   ASSERT_TRUE(base.has_value());
   const std::string alias = link("alias.so");
   auto other = ld->try_open(reloco::string_view(alias.c_str()), {}, rtld::new_namespace);
-  ASSERT_TRUE(other.has_value()) << std::string(ld->state()->last_error().begin(), ld->state()->last_error().end());
+  ASSERT_TRUE(other.has_value()) << error_of(*ld);
   EXPECT_NE(*other, *base);
   EXPECT_NE(ld->state()->object(*other).image.load_bias, ld->state()->object(*base).image.load_bias);
 }

@@ -6,15 +6,17 @@
 // dynamic symbol table holds two entries named ver_func. Built a second time with MICROLINKER_VER_LIB_V3 (and a
 // VER_3 node) as the link-time stand-in that ver_needs_new is linked against.
 
+#include "fixture.hpp"
+
 extern "C" {
 
-int ver_func_v1() { return 1; }
-int ver_func_v2() { return 2; }
+FIXTURE_SYMBOL int ver_func_v1() { return 1; }
+FIXTURE_SYMBOL int ver_func_v2() { return 2; }
 
-int ver_only_v1() { return 10; }
+FIXTURE_SYMBOL int ver_only_v1() { return 10; }
 
 #if defined(MICROLINKER_VER_LIB_V3)
-int ver_new() { return 3; }
+FIXTURE_SYMBOL int ver_new() { return 3; }
 #endif
 
 } // extern "C"

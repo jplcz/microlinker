@@ -16,6 +16,8 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <elf.h>
@@ -29,6 +31,10 @@
 
 namespace {
 
+using microlinker::test::debugger;
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
+
 namespace rtld = microlinker::rtld;
 using tag = microlinker::os::linux_backend_tag;
 using backend = microlinker::os::os_backend_traits<tag>;
@@ -37,17 +43,19 @@ using int_function = int (*)();
 using watch_function = void (*)(int *);
 using program_header = std::conditional_t<sizeof(void *) == 8, Elf64_Phdr, Elf32_Phdr>;
 
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
-
 class Lifetime : public ::testing::Test {
 protected:
   void SetUp() override {
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
-    ld_ = std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(), rtld::loader_options{});
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      ld_ = microlinker::test::pinned_loader<tag>(context_, *heap_, rtld::loader_options{});
+    }
   }
 
   rtld::object_id open(reloco::string_view path, rtld::open_mode mode = {}) {
@@ -68,14 +76,16 @@ protected:
 
   template <typename Fn> static Fn as(reloco::result<unsigned long> address) {
     EXPECT_TRUE(address.has_value());
-    return address.has_value() ? std::bit_cast<Fn>(*address) : nullptr;
+    RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+      return address.has_value() ? std::bit_cast<Fn>(*address) : nullptr;
+    }
   }
 
   std::string file_of(rtld::object_id id) { return str(rtld::file_name_of(ld_->state()->object(id).path_view())); }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
-  std::unique_ptr<loader> ld_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<loader> ld_;
 };
 
 TEST_F(Lifetime, LocalGroupsStayOutOfTheGlobalScope) {
@@ -107,11 +117,11 @@ TEST_F(Lifetime, ClosingRunsFinalizersUnpublishesAndReusesTheSlot) {
   int finalized = 0;
   const rtld::object_id a = open(MICROLINKER_FIXTURE_SCOPE_A);
   as<watch_function>(ld_->try_lookup_in(a, "scope_a_watch"))(&finalized);
-  ASSERT_NE(_r_debug.r_map, nullptr);
+  ASSERT_NE(debugger().r_map, nullptr);
   close(a);
   EXPECT_EQ(finalized, 1);
   EXPECT_EQ(ld_->object_count(), 0U);
-  EXPECT_EQ(_r_debug.r_map, nullptr);
+  EXPECT_EQ(debugger().r_map, nullptr);
   EXPECT_EQ(ld_->try_close(a).error(), reloco::error::invalid_argument);
   EXPECT_EQ(open(MICROLINKER_FIXTURE_SCOPE_B), a); // the freed slot
   EXPECT_EQ(file_of(a), "libmicrolinker_scope_b.so");
@@ -225,92 +235,102 @@ TEST_F(Lifetime, FindAddressNamesTheObjectAndTheSymbol) {
 }
 
 TEST_F(Lifetime, ForEachPhdrReportsObjectsInLoadOrder) {
-  const rtld::object_id top = open(MICROLINKER_FIXTURE_NEXT_TOP);
-  std::vector<std::string> names;
-  std::uint64_t adds = 0;
-  std::uint64_t subs = 0;
-  bool all_have_load_and_dynamic = true;
-  const int result = ld_->for_each_phdr([&](const rtld::phdr_info &info) noexcept {
-    names.push_back(str(rtld::file_name_of(info.name)));
-    adds = info.adds;
-    subs = info.subs;
-    bool load = false;
-    bool dynamic = false;
-    for (std::size_t index = 0; index < info.phnum; ++index) {
-      const auto *const phdr = std::bit_cast<const program_header *>(info.phdr) + index;
-      load = load || phdr->p_type == PT_LOAD;
-      dynamic = dynamic || phdr->p_type == PT_DYNAMIC;
-    }
-    all_have_load_and_dynamic = all_have_load_and_dynamic && info.phdr != 0U && load && dynamic;
-    return 0;
-  });
-  EXPECT_EQ(result, 0);
-  EXPECT_EQ(names, (std::vector<std::string>{"libmicrolinker_next_top.so", "libmicrolinker_scope_a.so",
-                                              "libmicrolinker_scope_b.so"}));
-  EXPECT_TRUE(all_have_load_and_dynamic);
-  EXPECT_EQ(adds, 3U);
-  EXPECT_EQ(subs, 0U);
-  int calls = 0;
-  EXPECT_EQ(ld_->for_each_phdr([&calls](const rtld::phdr_info &) noexcept { return ++calls == 1 ? 7 : 0; }), 7);
-  EXPECT_EQ(calls, 1);
-  close(top);
-  const rtld::object_id a = open(MICROLINKER_FIXTURE_SCOPE_A);
-  ld_->for_each_phdr([&](const rtld::phdr_info &info) noexcept {
-    adds = info.adds;
-    subs = info.subs;
-    return 0;
-  });
-  EXPECT_EQ(adds, 4U);
-  EXPECT_EQ(subs, 3U);
-  close(a);
+  RELOCO_UNSAFE(
+      "info.phdr is the address of the phnum program headers of an object that stays loaded for the iteration") {
+    const rtld::object_id top = open(MICROLINKER_FIXTURE_NEXT_TOP);
+    std::vector<std::string> names;
+    std::uint64_t adds = 0;
+    std::uint64_t subs = 0;
+    bool all_have_load_and_dynamic = true;
+    const int result = ld_->for_each_phdr([&](const rtld::phdr_info &info) noexcept {
+      names.push_back(str(rtld::file_name_of(info.name)));
+      adds = info.adds;
+      subs = info.subs;
+      bool load = false;
+      bool dynamic = false;
+      for (std::size_t index = 0; index < info.phnum; ++index) {
+        const auto *const phdr = std::bit_cast<const program_header *>(info.phdr) + index;
+        load = load || phdr->p_type == PT_LOAD;
+        dynamic = dynamic || phdr->p_type == PT_DYNAMIC;
+      }
+      all_have_load_and_dynamic = all_have_load_and_dynamic && info.phdr != 0U && load && dynamic;
+      return 0;
+    });
+    EXPECT_EQ(result, 0);
+    EXPECT_EQ(names, (std::vector<std::string>{"libmicrolinker_next_top.so", "libmicrolinker_scope_a.so",
+                                               "libmicrolinker_scope_b.so"}));
+    EXPECT_TRUE(all_have_load_and_dynamic);
+    EXPECT_EQ(adds, 3U);
+    EXPECT_EQ(subs, 0U);
+    int calls = 0;
+    EXPECT_EQ(ld_->for_each_phdr([&calls](const rtld::phdr_info &) noexcept { return ++calls == 1 ? 7 : 0; }), 7);
+    EXPECT_EQ(calls, 1);
+    close(top);
+    const rtld::object_id a = open(MICROLINKER_FIXTURE_SCOPE_A);
+    ld_->for_each_phdr([&](const rtld::phdr_info &info) noexcept {
+      adds = info.adds;
+      subs = info.subs;
+      return 0;
+    });
+    EXPECT_EQ(adds, 4U);
+    EXPECT_EQ(subs, 3U);
+    close(a);
+  }
 }
 
 TEST_F(Lifetime, LibcInterfaceOpensLooksUpDescribesAndCloses) {
-  ASSERT_TRUE(ld_->try_activate().has_value());
-  const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
-  ASSERT_TRUE(MICROLINKER_RTLD_HAS(ops, iterate_phdr));
-  std::array<char, 128> error{};
+  RELOCO_UNSAFE("test code: the loader's C interface, called as libc calls it, with handles it gave out, "
+                "NUL-terminated names and buffers that outlive each call") {
+    ASSERT_TRUE(ld_->try_activate().has_value());
+    const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
+    ASSERT_TRUE(MICROLINKER_RTLD_HAS(ops, iterate_phdr));
+    std::array<char, 128> error{};
 
-  void *const handle = ops->open(MICROLINKER_NAMESPACE_BASE, MICROLINKER_FIXTURE_NEXT_TOP, MICROLINKER_OPEN_GLOBAL, error.data(), error.size());
-  ASSERT_NE(handle, nullptr) << error.data();
-  EXPECT_STREQ(static_cast<link_map *>(handle)->l_name, MICROLINKER_FIXTURE_NEXT_TOP); // the handle is the link_map
+    void *const handle = ops->open(MICROLINKER_NAMESPACE_BASE, MICROLINKER_FIXTURE_NEXT_TOP, MICROLINKER_OPEN_GLOBAL,
+                                   error.data(), error.size());
+    ASSERT_NE(handle, nullptr) << error.data();
+    EXPECT_STREQ(static_cast<link_map *>(handle)->l_name, MICROLINKER_FIXTURE_NEXT_TOP); // the handle is the link_map
 
-  void *const which = ops->symbol(MICROLINKER_HANDLE_DEFAULT, "scope_which", nullptr, nullptr, error.data(),
-                                  error.size());
-  ASSERT_NE(which, nullptr) << error.data();
-  EXPECT_EQ(std::bit_cast<int_function>(which)(), 1);
-  void *const in_a = ops->symbol(handle, "scope_a_only", nullptr, nullptr, error.data(), error.size());
-  ASSERT_NE(in_a, nullptr) << error.data();
-  void *const next = ops->symbol(MICROLINKER_HANDLE_NEXT, "scope_which", nullptr, in_a, error.data(), error.size());
-  ASSERT_NE(next, nullptr) << error.data();
-  EXPECT_EQ(std::bit_cast<int_function>(next)(), 2);
-  EXPECT_EQ(ops->symbol(handle, "no_such_symbol", nullptr, nullptr, error.data(), error.size()), nullptr);
-  EXPECT_STREQ(error.data(), "undefined symbol no_such_symbol");
+    void *const which =
+        ops->symbol(MICROLINKER_HANDLE_DEFAULT, "scope_which", nullptr, nullptr, error.data(), error.size());
+    ASSERT_NE(which, nullptr) << error.data();
+    EXPECT_EQ(std::bit_cast<int_function>(which)(), 1);
+    void *const in_a = ops->symbol(handle, "scope_a_only", nullptr, nullptr, error.data(), error.size());
+    ASSERT_NE(in_a, nullptr) << error.data();
+    void *const next = ops->symbol(MICROLINKER_HANDLE_NEXT, "scope_which", nullptr, in_a, error.data(), error.size());
+    ASSERT_NE(next, nullptr) << error.data();
+    EXPECT_EQ(std::bit_cast<int_function>(next)(), 2);
+    EXPECT_EQ(ops->symbol(handle, "no_such_symbol", nullptr, nullptr, error.data(), error.size()), nullptr);
+    EXPECT_STREQ(error.data(), "undefined symbol no_such_symbol");
 
-  microlinker_symbol_info info{};
-  ASSERT_EQ(ops->address(in_a, &info), 1);
-  EXPECT_STREQ(info.symbol, "scope_a_only");
-  EXPECT_EQ(info.address, in_a);
-  EXPECT_NE(std::string(info.file).find("libmicrolinker_scope_a.so"), std::string::npos);
+    microlinker_symbol_info info{};
+    ASSERT_EQ(ops->address(in_a, &info), 1);
+    EXPECT_STREQ(info.symbol, "scope_a_only");
+    EXPECT_EQ(info.address, in_a);
+    EXPECT_NE(std::string(info.file).find("libmicrolinker_scope_a.so"), std::string::npos);
 
-  int objects = 0;
-  const auto count = [](microlinker_phdr_info *object, std::size_t size, void *data) -> int {
-    EXPECT_EQ(size, sizeof *object);
-    EXPECT_NE(object->phdr, nullptr);
-    ++*static_cast<int *>(data);
-    return 0;
-  };
-  EXPECT_EQ(ops->iterate_phdr(count, &objects), 0);
-  EXPECT_EQ(objects, 3);
+    int objects = 0;
+    const auto count = [](microlinker_phdr_info *object, std::size_t size, void *data) -> int {
+      EXPECT_EQ(size, sizeof *object);
+      EXPECT_NE(object->phdr, nullptr);
+      ++*static_cast<int *>(data);
+      return 0;
+    };
+    EXPECT_EQ(ops->iterate_phdr(count, &objects), 0);
+    EXPECT_EQ(objects, 3);
 
-  EXPECT_EQ(ops->close(handle, error.data(), error.size()), 0) << error.data();
-  EXPECT_EQ(ld_->object_count(), 0U);
-  EXPECT_EQ(ops->close(handle, error.data(), error.size()), -1);
-  EXPECT_STREQ(error.data(), "invalid handle");
-  EXPECT_EQ(ops->open(MICROLINKER_NAMESPACE_BASE, "libmicrolinker_scope_a.so", MICROLINKER_OPEN_NOLOAD, error.data(), error.size()), nullptr);
-  EXPECT_STREQ(error.data(), ""); // an RTLD_NOLOAD miss is not an error
-  EXPECT_EQ(ops->open(MICROLINKER_NAMESPACE_BASE, "/nonexistent/libnothing.so", 0, error.data(), error.size()), nullptr);
-  EXPECT_NE(std::string(error.data()).find("cannot load"), std::string::npos);
+    EXPECT_EQ(ops->close(handle, error.data(), error.size()), 0) << error.data();
+    EXPECT_EQ(ld_->object_count(), 0U);
+    EXPECT_EQ(ops->close(handle, error.data(), error.size()), -1);
+    EXPECT_STREQ(error.data(), "invalid handle");
+    EXPECT_EQ(ops->open(MICROLINKER_NAMESPACE_BASE, "libmicrolinker_scope_a.so", MICROLINKER_OPEN_NOLOAD, error.data(),
+                        error.size()),
+              nullptr);
+    EXPECT_STREQ(error.data(), ""); // an RTLD_NOLOAD miss is not an error
+    EXPECT_EQ(ops->open(MICROLINKER_NAMESPACE_BASE, "/nonexistent/libnothing.so", 0, error.data(), error.size()),
+              nullptr);
+    EXPECT_NE(std::string(error.data()).find("cannot load"), std::string::npos);
+  }
 }
 
 } // namespace

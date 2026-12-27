@@ -17,6 +17,8 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <linux/futex.h>
@@ -36,13 +38,14 @@
 
 namespace {
 
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
+
 namespace rtld = microlinker::rtld;
 using tag = microlinker::os::linux_backend_tag;
 using backend = microlinker::os::os_backend_traits<tag>;
 using loader = rtld::loader<tag>;
 using nullary = int (*)();
-
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
 
 /// Functions to call on the TLS thread, and their results.
 struct job {
@@ -87,9 +90,12 @@ void run_on_thread(job &work) {
   // installs its own thread pointer, so the backend's implementation is what gets tested.
   const int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM |
                     CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
-  void *const stack_top = stack.data() + stack.size();
-  const int created =
-      ::clone(&run_job, stack_top, flags, &work, &parent_tid, nullptr, std::bit_cast<pid_t *>(&child_tid));
+  int created = -1;
+  RELOCO_UNSAFE("the stack, work and both ids stay in place until child_tid says the thread has exited, below; the "
+                "kernel writes child_tid as the pid_t its lock-free atomic consists of") {
+    void *const stack_top = stack.data() + stack.size();
+    created = ::clone(&run_job, stack_top, flags, &work, &parent_tid, nullptr, std::bit_cast<pid_t *>(&child_tid));
+  }
   ASSERT_GT(created, 0);
   // CLONE_CHILD_CLEARTID zeroes child_tid and wakes it once the thread has exited.
   for (pid_t seen = child_tid.load(); seen != 0; seen = child_tid.load()) {
@@ -104,8 +110,10 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
     builtins_.push_back(
         rtld::builtin_symbol{"__tls_get_addr", std::bit_cast<std::uintptr_t>(&microlinker_tls_get_addr)});
 #if defined(__i386__)
@@ -120,11 +128,13 @@ protected:
   }
 
   void make_loader(std::size_t surplus) {
-    loader_ = std::make_unique<loader>(
-        reloco::value_ref(context_), heap_->ref(),
-        rtld::loader_options{.publish_to_debugger = false,
-                             .builtins = reloco::span<const rtld::builtin_symbol>(builtins_.data(), builtins_.size()),
-                             .static_tls_surplus = surplus});
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      loader_ = microlinker::test::pinned_loader<tag>(
+          context_, *heap_,
+          rtld::loader_options{.publish_to_debugger = false,
+                               .builtins = reloco::span<const rtld::builtin_symbol>(builtins_.data(), builtins_.size()),
+                               .static_tls_surplus = surplus});
+    }
   }
 
   void TearDown() override {
@@ -158,8 +168,10 @@ protected:
   static void fill_libc_tcb(unsigned long tp) {
 #if defined(__i386__)
     unsigned long sysinfo = 0;
-    __asm__("movl %%gs:0x10, %0" : "=r"(sysinfo));
-    *std::bit_cast<unsigned long *>(tp + 0x10U) = sysinfo;
+    RELOCO_UNSAFE("tp is a new TCB with tcb_size bytes for libc, nobody's yet; %gs:0x10 is this thread's own word") {
+      __asm__("movl %%gs:0x10, %0" : "=r"(sysinfo));
+      *std::bit_cast<unsigned long *>(tp + 0x10U) = sysinfo;
+    }
 #else
     static_cast<void>(tp);
 #endif
@@ -179,34 +191,38 @@ protected:
   /// The DTV pointer of thread `tp`.
   static unsigned long dtv_of(unsigned long tp) {
     using traits = microlinker::arch::arch_traits<microlinker::arch::host_arch>;
-    return *std::bit_cast<const unsigned long *>(tp + static_cast<unsigned long>(traits::tls_dtv_slot));
+    RELOCO_UNSAFE("tp is a live thread's thread pointer, which has the DTV pointer at this offset") {
+      return *std::bit_cast<const unsigned long *>(tp + static_cast<unsigned long>(traits::tls_dtv_slot));
+    }
   }
 
   /// Results of calling `names` in order on the thread with thread pointer `tp`; with `exit_through`, the thread
   /// then calls its thread_exit().
   std::vector<int> run(std::uintptr_t tp, const std::vector<const char *> &names,
                        const microlinker_rtld_ops *exit_through = nullptr) {
-    job work{};
-    for (const char *name : names) {
-      auto address = loader_->try_lookup(name);
-      EXPECT_TRUE(address.has_value()) << name;
-      if (!address.has_value()) {
-        return {};
+    RELOCO_UNSAFE("the fixtures define names as int(), and stay loaded; context_ and work outlive the thread") {
+      job work{};
+      for (const char *name : names) {
+        auto address = loader_->try_lookup(name);
+        EXPECT_TRUE(address.has_value()) << name;
+        if (!address.has_value()) {
+          return {};
+        }
+        work.calls[work.count] = std::bit_cast<nullary>(static_cast<std::uintptr_t>(*address));
+        ++work.count;
       }
-      work.calls[work.count] = std::bit_cast<nullary>(static_cast<std::uintptr_t>(*address));
-      ++work.count;
+      work.thread_pointer = tp;
+      work.context = &context_;
+      work.exit_through = exit_through;
+      run_on_thread(work);
+      return {work.results.begin(), work.results.begin() + static_cast<std::ptrdiff_t>(work.count)};
     }
-    work.thread_pointer = tp;
-    work.context = &context_;
-    work.exit_through = exit_through;
-    run_on_thread(work);
-    return {work.results.begin(), work.results.begin() + static_cast<std::ptrdiff_t>(work.count)};
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
   std::vector<rtld::builtin_symbol> builtins_;
-  std::unique_ptr<loader> loader_;
+  reloco::unique_ptr<loader> loader_;
   std::vector<std::uintptr_t> threads_;
 };
 
@@ -265,64 +281,73 @@ TEST_F(Tls, ObjectsLoadedAfterThreadsGetBlocksOnFirstUse) {
 int dlsym_tls_dyn_value() {
   const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
   std::array<char, 128> error{};
-  const auto *const value =
-      static_cast<const int *>(ops->symbol(nullptr, "tls_dyn_value", nullptr, nullptr, error.data(), error.size()));
-  return value == nullptr ? -1 : *value;
+  RELOCO_UNSAFE("tls_dyn_value is an int of the calling thread's block; ops and error outlive the call") {
+    const auto *const value =
+        static_cast<const int *>(ops->symbol(nullptr, "tls_dyn_value", nullptr, nullptr, error.data(), error.size()));
+    return value == nullptr ? -1 : *value;
+  }
 }
 
 int phdr_tls_data_seen() {
   const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
   int seen = 0;
-  ops->iterate_phdr(
-      [](microlinker_phdr_info *info, std::size_t, void *data) {
-        if (info->tls_modid != 0U && info->tls_data != nullptr) {
-          *static_cast<int *>(data) += *static_cast<const int *>(info->tls_data); // tls_dyn_value is first
-        }
-        return 0;
-      },
-      &seen);
+  RELOCO_UNSAFE("data is seen, below; a module's tls_data is the calling thread's block, tls_dyn_value first") {
+    ops->iterate_phdr(
+        [](microlinker_phdr_info *info, std::size_t, void *data) {
+          if (info->tls_modid != 0U && info->tls_data != nullptr) {
+            *static_cast<int *>(data) += *static_cast<const int *>(info->tls_data); // tls_dyn_value is first
+          }
+          return 0;
+        },
+        &seen);
+  }
   return seen;
 }
 
 TEST_F(Tls, LibcLookupsOfTlsSymbolsAnswerWithTheCallersCopy) {
-  ASSERT_TRUE(loader_->try_activate().has_value());
-  const std::uintptr_t tp = new_thread();
-  ASSERT_NE(tp, 0U);
-  load(MICROLINKER_FIXTURE_TLS_DYN);
-  job work{};
-  work.calls[0] = &phdr_tls_data_seen;    // no block yet
-  work.calls[1] = &dlsym_tls_dyn_value;   // allocates it
-  work.calls[2] = &phdr_tls_data_seen;    // reported now
-  work.count = 3;
-  work.thread_pointer = tp;
-  work.context = &context_;
-  run_on_thread(work);
-  EXPECT_EQ(work.results[0], 0);
-  EXPECT_EQ(work.results[1], 11);
-  EXPECT_EQ(work.results[2], 11);
-  EXPECT_EQ(run(tp, {"tls_dyn_bump"}), std::vector<int>{12});
-  work.count = 2;
-  run_on_thread(work);
-  EXPECT_EQ(work.results[1], 12); // the same block the code uses
+  RELOCO_UNSAFE("work and context_ outlive the threads run_on_thread starts, which it waits for") {
+    ASSERT_TRUE(loader_->try_activate().has_value());
+    const std::uintptr_t tp = new_thread();
+    ASSERT_NE(tp, 0U);
+    load(MICROLINKER_FIXTURE_TLS_DYN);
+    job work{};
+    work.calls[0] = &phdr_tls_data_seen;  // no block yet
+    work.calls[1] = &dlsym_tls_dyn_value; // allocates it
+    work.calls[2] = &phdr_tls_data_seen;  // reported now
+    work.count = 3;
+    work.thread_pointer = tp;
+    work.context = &context_;
+    run_on_thread(work);
+    EXPECT_EQ(work.results[0], 0);
+    EXPECT_EQ(work.results[1], 11);
+    EXPECT_EQ(work.results[2], 11);
+    EXPECT_EQ(run(tp, {"tls_dyn_bump"}), std::vector<int>{12});
+    work.count = 2;
+    run_on_thread(work);
+    EXPECT_EQ(work.results[1], 12); // the same block the code uses
+  }
 }
 
 TEST_F(Tls, LibcInterfaceOffersThreadAndForkMembers) {
-  const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
-  ASSERT_NE(ops, nullptr);
-  EXPECT_EQ(ops->version, MICROLINKER_RTLD_ABI_VERSION);
-  EXPECT_EQ(microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION + 1U), nullptr);
-  EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, allocate_tls));
-  EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, fork_child));
-  EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, is_initial_namespace));
-  EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, program_name));
-  // No loader started this process: nothing was recorded.
-  int found = 1;
-  EXPECT_EQ(ops->getauxval(6 /* AT_PAGESZ */, &found), 0U);
-  EXPECT_EQ(found, 0);
-  EXPECT_STREQ(ops->program_name(), "");
-  EXPECT_EQ(ops->is_initial_namespace(&ops), 1);
-  // No active loader: nothing to allocate from.
-  EXPECT_EQ(ops->allocate_tls(nullptr, tcb_size, 64), nullptr);
+  RELOCO_UNSAFE("test code: the loader's C interface, called as libc calls it: ops is its table, and every pointer "
+                "passed outlives the call") {
+    const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
+    ASSERT_NE(ops, nullptr);
+    EXPECT_EQ(ops->version, MICROLINKER_RTLD_ABI_VERSION);
+    EXPECT_EQ(microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION + 1U), nullptr);
+    EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, allocate_tls));
+    EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, fork_child));
+    EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, is_initial_namespace));
+    EXPECT_TRUE(MICROLINKER_RTLD_HAS(ops, program_name));
+    // No loader started this process: nothing was recorded.
+    int found = 1;
+    EXPECT_EQ(ops->getauxval(6 /* AT_PAGESZ */, &found), 0U);
+    EXPECT_EQ(found, 0);
+    EXPECT_STREQ(ops->program_name(), "");
+    EXPECT_EQ(ops->is_initial_namespace(&ops), 1);
+    // No active loader: nothing to allocate from.
+    EXPECT_EQ(ops->allocate_tls(nullptr, tcb_size, 64), nullptr);
+  }
 }
 
 TEST_F(Tls, OnlyOneLoaderIsActive) {
@@ -338,26 +363,30 @@ TEST_F(Tls, OnlyOneLoaderIsActive) {
 }
 
 TEST_F(Tls, ThreadsAllocatedThroughTheLibcInterfaceRunTlsCode) {
-  const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
-  ASSERT_TRUE(loader_->try_activate().has_value());
-  load(MICROLINKER_FIXTURE_TLS_USER);
-  void *const first = ops->allocate_tls(nullptr, tcb_size, 64);
-  ASSERT_NE(first, nullptr);
-  const auto first_tp = std::bit_cast<unsigned long>(first);
-  fill_libc_tcb(first_tp);
-  *std::bit_cast<unsigned long *>(libc_tcb(first_tp) + 0x40U) = 0x5ca1ab1eUL; // a libc field
-  EXPECT_EQ(run(first_tp, {"tls_get_counter", "tls_bump_counter", "tls_user_read"}), (std::vector<int>{5, 6, 6}));
+  RELOCO_UNSAFE("test code: the loader's C interface, called as libc calls it: ops is its table, and every pointer "
+                "passed outlives the call; a thread pointer it gave out is live, with tcb_size bytes of libc's below "
+                "or above it, until free_tls") {
+    const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
+    ASSERT_TRUE(loader_->try_activate().has_value());
+    load(MICROLINKER_FIXTURE_TLS_USER);
+    void *const first = ops->allocate_tls(nullptr, tcb_size, 64);
+    ASSERT_NE(first, nullptr);
+    const auto first_tp = std::bit_cast<unsigned long>(first);
+    fill_libc_tcb(first_tp);
+    *std::bit_cast<unsigned long *>(libc_tcb(first_tp) + 0x40U) = 0x5ca1ab1eUL; // a libc field
+    EXPECT_EQ(run(first_tp, {"tls_get_counter", "tls_bump_counter", "tls_user_read"}), (std::vector<int>{5, 6, 6}));
 
-  // A copy carries libc's fields over, but gets its own DTV and fresh TLS blocks.
-  void *const second = ops->allocate_tls(first, tcb_size, 64);
-  ASSERT_NE(second, nullptr);
-  const auto second_tp = std::bit_cast<unsigned long>(second);
-  EXPECT_EQ(*std::bit_cast<const unsigned long *>(libc_tcb(second_tp) + 0x40U), 0x5ca1ab1eUL);
-  EXPECT_NE(dtv_of(second_tp), dtv_of(first_tp));
-  EXPECT_EQ(run(second_tp, {"tls_get_counter", "tls_user_read"}), (std::vector<int>{5, 5}));
+    // A copy carries libc's fields over, but gets its own DTV and fresh TLS blocks.
+    void *const second = ops->allocate_tls(first, tcb_size, 64);
+    ASSERT_NE(second, nullptr);
+    const auto second_tp = std::bit_cast<unsigned long>(second);
+    EXPECT_EQ(*std::bit_cast<const unsigned long *>(libc_tcb(second_tp) + 0x40U), 0x5ca1ab1eUL);
+    EXPECT_NE(dtv_of(second_tp), dtv_of(first_tp));
+    EXPECT_EQ(run(second_tp, {"tls_get_counter", "tls_user_read"}), (std::vector<int>{5, 5}));
 
-  ops->free_tls(second, tcb_size, 64);
-  ops->free_tls(first, tcb_size, 64);
+    ops->free_tls(second, tcb_size, 64);
+    ops->free_tls(first, tcb_size, 64);
+  }
 }
 
 TEST_F(Tls, ThreadExitReleasesDynamicBlocks) {
@@ -388,18 +417,18 @@ TEST_F(Tls, ClosingAModuleFreesItsIdAndThreadsDropItsBlocks) {
 TEST_F(Tls, ForkHooksLeaveTheLoaderUsableInParentAndChild) {
   const microlinker_rtld_ops *const ops = microlinker_rtld_interface(MICROLINKER_RTLD_ABI_VERSION);
   ASSERT_TRUE(loader_->try_activate().has_value());
-  ops->fork_prepare();
+  RELOCO_UNSAFE("the loader is active, and its hooks run in the order libc runs them") { ops->fork_prepare(); }
   const pid_t child = ::fork();
   if (child == 0) {
-    ops->fork_child();
+    RELOCO_UNSAFE("as above, in the child") { ops->fork_child(); }
     ::alarm(10); // a lock fork_child failed to reset would hang here
     const bool usable = loader_->try_load(MICROLINKER_FIXTURE_TLS_DYN).has_value();
     ::_exit(usable ? 0 : 1);
   }
-  ops->fork_parent();
+  RELOCO_UNSAFE("as above, in the parent") { ops->fork_parent(); }
   ASSERT_GT(child, 0);
   int status = 0;
-  ASSERT_EQ(::waitpid(child, &status, 0), child);
+  RELOCO_UNSAFE("status outlives the call") { ASSERT_EQ(::waitpid(child, &status, 0), child); }
   ASSERT_TRUE(WIFEXITED(status)) << "child status " << status;
   EXPECT_EQ(WEXITSTATUS(status), 0);
   load(MICROLINKER_FIXTURE_TLS_DYN);

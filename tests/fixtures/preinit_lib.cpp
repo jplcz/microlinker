@@ -4,15 +4,20 @@
 
 // DT_PREINIT_ARRAY (test_preinit.cpp): records the order in which the program's and its own initializers run.
 
+#include "fixture.hpp"
+
 extern "C" {
 
-char preinit_log[8];
-int preinit_count;
+RELOCO_UNSAFE("preinit_note stays within it, and the test reads up to the NUL")
+FIXTURE_SYMBOL char preinit_log[8];
+FIXTURE_SYMBOL int preinit_count;
 
-void preinit_note(char what) {
-  if (preinit_count < 7) {
-    preinit_log[preinit_count] = what;
-    ++preinit_count;
+FIXTURE_SYMBOL void preinit_note(char what) {
+  RELOCO_UNSAFE("the loader lock is held while initializers run; preinit_count stays below 7") {
+    if (preinit_count < 7) {
+      preinit_log[preinit_count] = what;
+      ++preinit_count;
+    }
   }
 }
 

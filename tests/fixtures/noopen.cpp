@@ -4,8 +4,10 @@
 
 // Linked with -z nodlopen (DF_1_NOOPEN): may be a dependency, never opened by name.
 
+#include "fixture.hpp"
+
 extern "C" {
 
-int noopen_fn() { return 6; }
+FIXTURE_SYMBOL int noopen_fn() { return 6; }
 
 } // extern "C"

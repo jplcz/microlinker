@@ -12,6 +12,8 @@
 #include <reloco/string_view.hpp>
 #include <reloco/value_ref.hpp>
 
+#include "loader_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <sys/auxv.h>
@@ -24,12 +26,14 @@
 
 namespace {
 
+using microlinker::test::permissions_at;
+using microlinker::test::reset_debugger;
+using microlinker::test::str;
+
 namespace rtld = microlinker::rtld;
 using tag = microlinker::os::linux_backend_tag;
 using backend = microlinker::os::os_backend_traits<tag>;
 using loader = rtld::loader<tag>;
-
-std::string str(reloco::string_view text) { return {text.begin(), text.end()}; }
 
 class Relocations : public ::testing::Test {
 protected:
@@ -37,10 +41,14 @@ protected:
     auto context = backend::try_create_context();
     ASSERT_TRUE(context.has_value());
     context_ = *context;
-    heap_ = std::make_unique<rtld::loader_heap<tag>>(reloco::value_ref(context_));
-    rtld::debug_initialize(0);
-    loader_ = std::make_unique<loader>(reloco::value_ref(context_), heap_->ref(),
-                                       rtld::loader_options{.publish_to_debugger = false});
+    RELOCO_UNSAFE("context_ is declared before heap_, and is set only here") {
+      heap_ = microlinker::test::pinned_heap<tag>(context_);
+    }
+    reset_debugger();
+    RELOCO_UNSAFE("the loader goes before context_ and heap_, which stay as they are") {
+      loader_ =
+          microlinker::test::pinned_loader<tag>(context_, *heap_, rtld::loader_options{.publish_to_debugger = false});
+    }
   }
 
   void load(reloco::string_view path) {
@@ -51,12 +59,14 @@ protected:
   template <typename Fn> Fn function(reloco::string_view name) {
     auto address = loader_->try_lookup(name);
     EXPECT_TRUE(address.has_value()) << str(name);
-    return address.has_value() ? std::bit_cast<Fn>(*address) : nullptr;
+    RELOCO_UNSAFE("the fixture defines the symbol with this type, and stays loaded while the test uses it") {
+      return address.has_value() ? std::bit_cast<Fn>(*address) : nullptr;
+    }
   }
 
   backend::context_type context_{};
-  std::unique_ptr<rtld::loader_heap<tag>> heap_;
-  std::unique_ptr<loader> loader_;
+  reloco::unique_ptr<rtld::loader_heap<tag>> heap_;
+  reloco::unique_ptr<loader> loader_;
 };
 
 using int_function = int (*)();
@@ -101,7 +111,10 @@ TEST_F(Relocations, IfuncResolversGetTheCpuFeatures) {
   using hwprobe_function = int (*)(hwprobe_pair *, std::size_t, std::size_t, unsigned long *, unsigned);
   const auto probe_of = function<void *(*)()>("ifunc_resolver_probe");
   ASSERT_NE(probe_of, nullptr);
-  const auto probe = std::bit_cast<hwprobe_function>(probe_of());
+  hwprobe_function probe = nullptr;
+  RELOCO_UNSAFE("the resolver got __riscv_hwprobe, of this type, as its second argument") {
+    probe = std::bit_cast<hwprobe_function>(probe_of());
+  }
   ASSERT_NE(probe, nullptr);
   hwprobe_pair pair{.key = 3, .value = 0};
   ASSERT_EQ(probe(&pair, 1, 0, nullptr, 0), 0);
@@ -112,38 +125,14 @@ TEST_F(Relocations, IfuncResolversGetTheCpuFeatures) {
 #endif
 }
 
-/// The access `/proc/self/maps` lists for the mapping holding `address` ("r-xp", ...), empty if none does.
-std::string access_of(unsigned long address) {
-  std::FILE *maps = std::fopen("/proc/self/maps", "r");
-  if (maps == nullptr) {
-    return {};
-  }
-  std::string found;
-  unsigned long low = 0;
-  unsigned long high = 0;
-  std::array<char, 5> access{};
-  int skipped = 0;
-  while (std::fscanf(maps, "%lx-%lx %4s", &low, &high, access.data()) == 3) {
-    if (address >= low && address < high) {
-      found = access.data();
-      break;
-    }
-    while ((skipped = std::fgetc(maps)) != EOF && skipped != '\n') {
-    }
-  }
-  std::fclose(maps);
-  return found;
-}
-
 TEST_F(Relocations, TextRelocationsWriteIntoTheTextAndLeaveItReadOnly) {
   load(MICROLINKER_FIXTURE_TEXTREL);
   EXPECT_EQ(function<int_function>("textrel_read")(), 1234);
   using slot_function = const int *const *(*)();
   const unsigned long slot = std::bit_cast<unsigned long>(function<slot_function>("textrel_slot_address")());
-  const std::string access = access_of(slot);
+  const std::string access = permissions_at(slot);
   ASSERT_EQ(access.size(), 4U);
-  EXPECT_EQ(access[1], '-'); // written while relocating, read-only again
-  EXPECT_EQ(access[2], 'x');
+  EXPECT_EQ(access.substr(1, 2), "-x"); // written while relocating, read-only again
 }
 
 TEST_F(Relocations, CopyRelocationsGiveTheExecutableTheDataAndShareIt) {
@@ -160,7 +149,9 @@ TEST_F(Relocations, CopyRelocationsGiveTheExecutableTheDataAndShareIt) {
   // The scope's definition is the executable's copy (it comes first), so the library's own references reach it.
   auto data = loader_->try_lookup("copy_data");
   ASSERT_TRUE(data.has_value());
-  EXPECT_EQ(std::bit_cast<const int *>(*data)[1], 2);
+  RELOCO_UNSAFE("copy_data is an int[4] of the executable, which stays loaded") {
+    EXPECT_EQ(std::bit_cast<const int *>(*data)[1], 2);
+  }
   exe_write(2, 30);
   EXPECT_EQ(lib_read(2), 30);
   EXPECT_EQ(exe_read(2), 30);

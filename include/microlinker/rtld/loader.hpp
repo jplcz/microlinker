@@ -3408,6 +3408,17 @@ private:
   active_loader registration_; ///< Published by try_activate: the owning loader's hooks and address.
 };
 
+} // namespace microlinker::rtld
+
+/// Any thread may hold the loader lock and work on the state: nothing in it belongs to the thread that made it.
+template <typename Tag>
+  requires microlinker::os::os_backend<Tag>
+struct RELOCO_UNSAFE("its raw pointers are the loaded objects' own link maps, the loader's hooks, and the program's "
+                     "arguments, which no thread owns") reloco::is_send<microlinker::rtld::loader_state<Tag>>
+    : std::true_type {};
+
+namespace microlinker::rtld {
+
 /**
  * @brief Loads objects and their dependencies into one global scope.
  *
