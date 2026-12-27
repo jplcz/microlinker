@@ -1224,7 +1224,8 @@ private:
   }
 
   /// Stores the image `mapped` (unmapped here on failure, unless adopted) as a new object named `path`.
-  [[nodiscard]] reloco::result<object_id> try_store_mapped(mapped_image mapped_value, reloco::string_view path,
+  [[nodiscard]] reloco::result<object_id> try_store_mapped(mapped_image mapped_value RELOCO_LIFETIME_CAPTURE_BY_THIS,
+                                                           reloco::string_view path,
                                                            reloco::sso_vector<object_id, 8> &added) noexcept {
     reloco::result<mapped_image> mapped(std::move(mapped_value));
     std::size_t slot = 0;
