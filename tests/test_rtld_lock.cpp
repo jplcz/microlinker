@@ -18,6 +18,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include <pthread.h>
 #include <sys/wait.h>
@@ -131,6 +132,12 @@ TEST_F(RtldLock, ChildCanTakeTheLockAfterFork) {
   ASSERT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
+
+// Write windows of the lookup gate need the writer, which only the loader's locked state makes.
+static_assert(!std::is_constructible_v<rtld::lookup_writer<tag>, const rtld::lookup_gate<tag> &>);
+static_assert(!std::is_constructible_v<rtld::lookup_write_guard<tag>, const rtld::lookup_gate<tag> &>);
+static_assert(!std::is_copy_constructible_v<rtld::lookup_writer<tag>> &&
+              !std::is_move_constructible_v<rtld::lookup_writer<tag>>);
 
 TEST_F(RtldLock, HeapServesSmallAndLargeBlocksFromTheBackend) {
   rtld::loader_heap<tag> heap{reloco::value_ref(context_)};

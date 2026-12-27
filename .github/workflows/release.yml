@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: 2026 Jarosław Pelczar
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+name: Release
+
+# Manual-only: never triggers on a tag push, so creating a GitHub release
+# is always a deliberate action, not an implicit side effect of pushing a
+# tag (e.g. one created for unrelated reasons).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Git tag to release (e.g. v1.2.3); defaults to the current CMakeLists.txt version
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create GitHub release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag
+        id: resolve
+        run: |
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            version=$(grep -oP 'project\([^)]*VERSION \K\d+\.\d+\.\d+' CMakeLists.txt)
+            tag="v${version}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      # Before the tag is made, so that a version without a changelog section
+      # stops here and leaves nothing behind.
+      - name: Take the release notes from CHANGELOG.md
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: python3 scripts/changelog-section.py "$TAG" > "$RUNNER_TEMP/release-notes.md"
+
+      # The dependencies at the releases CMake pins, which a user of the tag
+      # gets: fails if one is not released yet, or too old.
+      - name: Build with the released dependencies
+        run: |
+          cmake -S . -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release \
+            -DJPLCZ_MICROLINKER_BUILD_TESTS=OFF
+          cmake --build "$RUNNER_TEMP/build" --parallel "$(nproc)"
+
+      - name: Ensure tag exists
+        run: |
+          if ! git rev-parse "${{ steps.resolve.outputs.tag }}" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${{ steps.resolve.outputs.tag }}" -m "${{ steps.resolve.outputs.tag }}"
+            git push origin "${{ steps.resolve.outputs.tag }}"
+          fi
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.resolve.outputs.tag }}
+          # GitHub's own list of pull requests goes below the changelog.
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: true

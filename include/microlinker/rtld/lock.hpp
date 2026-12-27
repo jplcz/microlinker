@@ -289,15 +289,21 @@ struct RELOCO_UNSAFE("a T that may move to another thread may be reached by the 
 
 namespace microlinker::rtld {
 
+template <typename Tag>
+  requires os::os_backend<Tag>
+class loader_state;
+template <typename Tag> class lookup_write_guard;
+
 /**
  * @brief Lets readers that must not take the loader lock (lazy binding) walk the lookup structures, while writers,
  *        which hold the loader lock, change them.
  *
- * A writer brackets each change of reader-visible state with `begin_write` / `end_write`: it waits until no reader
- * is inside, and readers arriving meanwhile wait for it to finish. The windows are short and run no user code, so
- * a reader never waits for anything that could wait for it in turn: an initializer that joins a thread which is
- * binding a function lazily cannot deadlock, as it would with the loader lock. Writers nest (only the lock holder
- * writes). A reader on the thread that holds the loader lock must not use the gate: it already excludes writers.
+ * A writer brackets each change of reader-visible state with a `lookup_write_guard`: it waits until no reader is
+ * inside, and readers arriving meanwhile wait for it to finish. The windows are short and run no user code, so a
+ * reader never waits for anything that could wait for it in turn: an initializer that joins a thread which is binding
+ * a function lazily cannot deadlock, as it would with the loader lock. Writers nest; only the lock holder writes,
+ * because a window needs the `lookup_writer`, which the lock guards. A reader on the thread that holds the loader
+ * lock must not use the gate: it already excludes writers.
  *
  * Readers and the writer meet Dekker-style through sequentially consistent operations: a reader announces itself,
  * then checks for a writer; the writer announces itself, then checks for readers. Shared (`const`) like a lock.
@@ -329,7 +335,9 @@ public:
 
   void exit_read() const noexcept { leave(); }
 
-  /// Caller holds the loader lock.
+private:
+  friend class lookup_write_guard<Tag>; // needs a lookup_writer, so it runs under the loader lock
+
   void begin_write() const noexcept {
     if (depth_++ != 0U) {
       return;
@@ -341,7 +349,6 @@ public:
     }
   }
 
-  /// Caller holds the loader lock.
   void end_write() const noexcept {
     RELOCO_ASSERT(depth_ != 0U, "lookup_gate: end_write without begin_write");
     if (--depth_ != 0U) {
@@ -351,7 +358,6 @@ public:
     traits::wake_all(ctx_, writing_);
   }
 
-private:
   void leave() const noexcept {
     if (readers_.fetch_sub(1, std::memory_order_seq_cst) == 1U && writing_.load(std::memory_order_seq_cst) != 0U) {
       traits::wake_all(ctx_, readers_); // the last reader out lets the writer in
@@ -362,7 +368,7 @@ private:
   mutable os::wait_word readers_{0};
   mutable os::wait_word writing_{0};
   /// Nesting of the writer's windows.
-  RELOCO_UNSAFE("loader-lock holder only: begin_write and end_write are called by the thread that holds the loader lock")
+  RELOCO_UNSAFE("loader-lock holder only: a write window needs the lookup_writer, which the loader lock guards")
   mutable std::uint32_t depth_ = 0;
 };
 
@@ -377,12 +383,29 @@ struct RELOCO_UNSAFE("ctx_ only reaches a Sync backend context; depth_ is touche
 
 namespace microlinker::rtld {
 
-/** @brief A writer's window of a `lookup_gate` for a scope. Caller holds the loader lock. */
+/**
+ * @brief The right to open write windows of a `lookup_gate`. It belongs in what the loader lock guards (the
+ *        `loader_state`), so whoever reaches it holds the lock. It can be neither copied nor moved out of there.
+ */
+template <typename Tag> class RELOCO_POINTER lookup_writer {
+public:
+  lookup_writer(const lookup_writer &) = delete;
+  lookup_writer(lookup_writer &&) = delete;
+  lookup_writer &operator=(const lookup_writer &) = delete;
+  lookup_writer &operator=(lookup_writer &&) = delete;
+  ~lookup_writer() = default;
+
+private:
+  friend class lookup_write_guard<Tag>;
+  friend class loader_state<Tag>; // the only one that makes a writer, for its own gate
+  explicit lookup_writer(const lookup_gate<Tag> &gate RELOCO_LIFETIMEBOUND) noexcept : gate_(gate) {}
+  const lookup_gate<Tag> &gate_;
+};
+
+/** @brief A writer's window of a `lookup_gate` for a scope. Windows nest. */
 template <typename Tag> class RELOCO_POINTER lookup_write_guard {
 public:
-  explicit lookup_write_guard(const lookup_gate<Tag> &gate RELOCO_LIFETIMEBOUND) noexcept : gate_(gate) {
-    gate_.begin_write();
-  }
+  explicit lookup_write_guard(const lookup_writer<Tag> &writer) noexcept : gate_(writer.gate_) { gate_.begin_write(); }
   lookup_write_guard(const lookup_write_guard &) = delete;
   lookup_write_guard(lookup_write_guard &&) = delete;
   lookup_write_guard &operator=(const lookup_write_guard &) = delete;

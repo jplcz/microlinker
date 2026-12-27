@@ -7,13 +7,19 @@
 # Each one is taken, in this order of preference, from:
 #   1. a target the parent project already created (add_subdirectory/FetchContent before ours);
 #   2. a local checkout: -DJPLCZ_MICROLINKER_<NAME>_SOURCE_DIR=... or the environment variable of the same name;
-#   3. its GitHub repository at JPLCZ_MICROLINKER_<NAME>_GIT_TAG.
+#   3. its GitHub repository at JPLCZ_MICROLINKER_<NAME>_GIT_TAG, by default the release named below; the
+#      environment variable of the same name overrides it (CI follows the dependencies' master).
 #
 # reloco and microfmt are resolved before structo, so structo reuses them instead of fetching its own copies.
 # The dependencies' own development targets (tests, examples, header checks, strict warnings) stay out of
 # this build, and they install their packages exactly when this project installs its own. Their headers are
 # SYSTEM includes, so this project's warning policy applies to its own code only; the dependencies are checked
 # with their own policies in their own trees.
+
+# The oldest releases that work (also in jplcz_microlinkerConfig.cmake).
+set(JPLCZ_MICROLINKER_RELOCO_VERSION 0.11.0)
+set(JPLCZ_MICROLINKER_MICROFMT_VERSION 0.9.0)
+set(JPLCZ_MICROLINKER_STRUCTO_VERSION 0.8.0)
 
 include(FetchContent)
 
@@ -31,7 +37,11 @@ function(_jplcz_microlinker_dependency name target repository)
     endif()
     set(JPLCZ_MICROLINKER_${upper}_GIT_REPOSITORY "${repository}" CACHE STRING
         "Git repository to fetch jplcz_${name} from when JPLCZ_MICROLINKER_${upper}_SOURCE_DIR is unset")
-    set(JPLCZ_MICROLINKER_${upper}_GIT_TAG "master" CACHE STRING
+    set(tag "v${JPLCZ_MICROLINKER_${upper}_VERSION}")
+    if(DEFINED ENV{JPLCZ_MICROLINKER_${upper}_GIT_TAG})
+        set(tag "$ENV{JPLCZ_MICROLINKER_${upper}_GIT_TAG}")
+    endif()
+    set(JPLCZ_MICROLINKER_${upper}_GIT_TAG "${tag}" CACHE STRING
         "Git tag or commit to fetch jplcz_${name} from when JPLCZ_MICROLINKER_${upper}_SOURCE_DIR is unset")
 
     if(JPLCZ_MICROLINKER_${upper}_SOURCE_DIR)

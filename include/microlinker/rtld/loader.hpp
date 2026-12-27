@@ -296,8 +296,9 @@ public:
   loader_state(reloco::value_ref<const context_type> ctx RELOCO_LIFETIMEBOUND,
                const lookup_gate<Tag> &gate RELOCO_LIFETIMEBOUND, reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND,
                loader_options options RELOCO_LIFETIMEBOUND, active_loader registration RELOCO_LIFETIMEBOUND) noexcept
-      : ctx_(ctx), alloc_(alloc), options_(options), gate_(gate), objects_(alloc), provided_(alloc), registered_(alloc),
-        base_space_(alloc), namespaces_(alloc), tls_modules_(alloc), tls_assigned_(alloc), registration_(registration) {
+      : ctx_(ctx), alloc_(alloc), options_(options), writer_(gate), objects_(alloc), provided_(alloc),
+        registered_(alloc), base_space_(alloc), namespaces_(alloc), tls_modules_(alloc), tls_assigned_(alloc),
+        registration_(registration) {
     if constexpr (os::can_query_cpu_features<Tag>) {
       cpu_ = traits::query_cpu_features(reloco::value_ref<const context_type>(ctx_));
     }
@@ -1014,7 +1015,7 @@ private:
 
   /// Moves the base scope entries from `from` on (what a preload just added) to the end of the preloads.
   void move_to_front(std::size_t from) noexcept {
-    const lookup_write_guard<Tag> writing(gate_);
+    const lookup_write_guard<Tag> writing(writer_);
     auto &scope = space_mut(base_namespace).scope;
     const std::size_t moved = scope.size() - from;
     // [preload_end_, from) then the new entries becomes the new entries then [preload_end_, from).
@@ -1236,7 +1237,7 @@ private:
         reserved = reloco::unexpected(reloco::error::capacity_exceeded);
       } else {
         // Reserved before storing, so that storing the object cannot fail. Growing may move the table.
-        const lookup_write_guard<Tag> writing(gate_);
+        const lookup_write_guard<Tag> writing(writer_);
         reserved = objects_.try_reserve(objects_.size() + 1U);
       }
     }
@@ -1274,7 +1275,7 @@ private:
       return reloco::unexpected(stored.error());
     }
     object->id = id_of(slot);
-    const lookup_write_guard<Tag> writing(gate_);
+    const lookup_write_guard<Tag> writing(writer_);
     if (slot == objects_.size()) {
       RELOCO_RETURN_IF_ERROR(objects_.try_push_back(std::move(object))); // capacity reserved above: cannot fail
     } else {
@@ -1672,7 +1673,7 @@ private:
     RELOCO_RETURN_IF_ERROR(try_check_openable(root));
     RELOCO_RETURN_IF_ERROR(try_build_own_search_list(root));
     {
-      const lookup_write_guard<Tag> writing(gate_); // reserving may move lists lazy binding reads
+      const lookup_write_guard<Tag> writing(writer_); // reserving may move lists lazy binding reads
       const std::size_t members = at(root).search_list.size();
       link_namespace &space_of_root = space_mut(at(root).ns);
       RELOCO_RETURN_IF_ERROR(space_of_root.scope.try_reserve(space_of_root.scope.size() + members));
@@ -1773,7 +1774,7 @@ private:
   /// it stores was reserved by `try_link`, so it cannot fail.
   void commit(object_id root, reloco::span<const object_id> added, open_mode mode) noexcept {
     reclaim_retired(false);
-    const lookup_write_guard<Tag> writing(gate_);
+    const lookup_write_guard<Tag> writing(writer_);
     at_mut(root).open_count = 1;
     const namespace_id ns = at(root).ns;
     bool new_tls = false;
@@ -1813,7 +1814,7 @@ private:
       RELOCO_RETURN_IF_ERROR(try_build_own_search_list(id)); // so far only a dependency
     }
     if (opens_global(at(id), mode)) {
-      const lookup_write_guard<Tag> writing(gate_);
+      const lookup_write_guard<Tag> writing(writer_);
       const std::size_t members = at(id).search_list.size();
       link_namespace &home = space_mut(at(id).ns);
       RELOCO_RETURN_IF_ERROR(home.scope.try_reserve(home.scope.size() + members));
@@ -1875,7 +1876,7 @@ private:
 
   /// Unmaps the objects of a failed open (never published or committed) and frees their slots.
   void discard(reloco::span<const object_id> added) noexcept {
-    const lookup_write_guard<Tag> writing(gate_);
+    const lookup_write_guard<Tag> writing(writer_);
     for (std::size_t index = added.size(); index > 0U; --index) {
       drop_object(added[index - 1U]);
     }
@@ -2233,7 +2234,7 @@ private:
     if (!needs_note(requester, target)) {
       return {};
     }
-    const lookup_write_guard<Tag> writing(gate_); // lazy binding reads `reldeps` (needs_note)
+    const lookup_write_guard<Tag> writing(writer_); // lazy binding reads `reldeps` (needs_note)
     return at_mut(requester).reldeps.try_push_back(target);
   }
 
@@ -3178,7 +3179,7 @@ private:
       return reloco::unexpected(reloco::error::resource_exhausted);
     }
     if (slot == 0U) {
-      const lookup_write_guard<Tag> writing(gate_);
+      const lookup_write_guard<Tag> writing(writer_);
       RELOCO_RETURN_IF_ERROR(namespaces_.try_reserve(namespaces_.size() + 1U));
     }
     auto created = reloco::unique_ptr<link_namespace>::try_allocate(alloc_, alloc_);
@@ -3186,7 +3187,7 @@ private:
       return reloco::unexpected(created.error());
     }
     {
-      const lookup_write_guard<Tag> writing(gate_);
+      const lookup_write_guard<Tag> writing(writer_);
       if (slot == 0U) {
         RELOCO_RETURN_IF_ERROR(namespaces_.try_push_back(std::move(*created))); // reserved
         slot = namespaces_.size();
@@ -3212,7 +3213,7 @@ private:
     if (space(ns).chained) {
       RELOCO_UNSAFE("chained: try_create_namespace linked it") { debug_unlink_namespace(space_mut(ns).debug); }
     }
-    const lookup_write_guard<Tag> writing(gate_);
+    const lookup_write_guard<Tag> writing(writer_);
     namespaces_[ns - 1U].reset();
     while (!namespaces_.empty() && !namespaces_[namespaces_.size() - 1U]) {
       namespaces_.pop_back();
@@ -3306,7 +3307,7 @@ private:
   /// Unpublishes, unmaps and forgets every `closing` object, after removing it from the scopes of the rest.
   void unload_closing() noexcept {
     reclaim_retired(false);
-    const lookup_write_guard<Tag> writing(gate_);
+    const lookup_write_guard<Tag> writing(writer_);
     // Each list is taken out while it is filtered (Rust's mem::take): the filter reads the other objects, and is made
     // for each list, so that it borrows the state only while it filters.
     for (std::size_t index = 0; index < objects_.size(); ++index) {
@@ -3377,8 +3378,8 @@ private:
   object_id opener_ = no_object; ///< The object calling the open in progress (`try_open`'s `opener`).
   bool loading_program_ = false;  ///< `try_load_program` is opening the program.
   bool tls_for_caller_ = false; ///< A lookup for the libc interface: TLS symbols give the calling thread's address. ///< Base scope entries before this index came from `try_preload`.
-  /// The owning loader's gate: lazy binding reads lookup state without the lock; changes to it go through here.
-  const lookup_gate<Tag> &gate_;
+  /// Opens the owning loader's gate: lazy binding reads lookup state without the lock; changes to it go through here.
+  lookup_writer<Tag> writer_;
   reloco::vector<reloco::unique_ptr<loaded_object>> objects_;
   /// The objects the library service provided, with its handles on them (`os::can_provide_libraries`).
   reloco::vector<provided_record> provided_;

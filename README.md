@@ -414,7 +414,8 @@ reloco, microfmt and structo are taken from, in order:
 1. targets a parent project already created;
 2. local checkouts set with `-DJPLCZ_MICROLINKER_{RELOCO,MICROFMT,STRUCTO}_SOURCE_DIR=...` or the environment
    variables of the same names;
-3. their GitHub repositories at `JPLCZ_MICROLINKER_*_GIT_TAG` (default `master`).
+3. their GitHub repositories at `JPLCZ_MICROLINKER_*_GIT_TAG` (default: the releases this version was
+   tested with; also read from the environment).
 
 | Option | Default | Effect |
 |---|---|---|

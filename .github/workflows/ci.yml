@@ -23,6 +23,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Tested against the dependencies' master; releases use the versions CMake pins.
+env:
+  JPLCZ_MICROLINKER_RELOCO_GIT_TAG: master
+  JPLCZ_MICROLINKER_MICROFMT_GIT_TAG: master
+  JPLCZ_MICROLINKER_STRUCTO_GIT_TAG: master
+
 jobs:
   test:
     name: ${{ matrix.preset }}

@@ -1,0 +1,19 @@
+# Changelog
+
+## Unreleased
+
+## v0.1.0
+
+First release: a dynamic ELF loader (the `ld.so` role) for homebrew and RTOS kernels and for Linux, on reloco, microfmt
+and structo. Needs reloco 0.11.0, microfmt 0.9.0 and structo 0.8.0 or newer, and GCC or Clang with C++20.
+
+- Architectures: x86-64, i686, aarch64, armv7 and riscv64.
+- Loading: dependency trees with search paths, symbol versions, lazy binding, IFUNCs, copy relocations, text
+  relocations, link-map namespaces, initializers and finalizers in order.
+- TLS: static and dynamic, with TLS descriptors.
+- RELRO: protected, or shared between processes.
+- `microlinker-ld.so` starts Linux programs as their interpreter or when run directly. It serves programs without libc,
+  or with a libc ported to its interface (`microlinker/rtld_abi.h`); it does not run glibc or musl binaries.
+- Porting: one `os_backend_traits` specialization, checked by concepts. No libc and no POSIX is assumed.
+- The loader is safe to use from several threads and across `fork`. Its parsers are fuzzed, and the code is checked with
+  reloco-tidy.
