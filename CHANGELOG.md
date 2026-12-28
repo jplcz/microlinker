@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.1
+
 - Needs reloco 0.12.0, microfmt 0.10.0 and structo 0.9.0 or newer.
 - `rtld/loader.hpp`: a lifetime hint for mapped images that the loader keeps.
 
