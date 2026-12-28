@@ -72,7 +72,7 @@ reloco::result<rtld::mapped_image> map(reloco::value_ref<const backend::context_
   return mapped;
 }
 
-elf::image_view view_of(const rtld::mapped_image &image) noexcept {
+elf::image_view view_of(const rtld::mapped_image &image RELOCO_LIFETIMEBOUND) noexcept {
   RELOCO_UNSAFE("test code: callers pass images that stay mapped while the view is used") {
     return rtld::unsafe_image_view(image);
   }
