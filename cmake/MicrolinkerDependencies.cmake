@@ -17,9 +17,9 @@
 # with their own policies in their own trees.
 
 # The oldest releases that work (also in jplcz_microlinkerConfig.cmake).
-set(JPLCZ_MICROLINKER_RELOCO_VERSION 0.11.0)
-set(JPLCZ_MICROLINKER_MICROFMT_VERSION 0.9.0)
-set(JPLCZ_MICROLINKER_STRUCTO_VERSION 0.8.0)
+set(JPLCZ_MICROLINKER_RELOCO_VERSION 0.12.0)
+set(JPLCZ_MICROLINKER_MICROFMT_VERSION 0.10.0)
+set(JPLCZ_MICROLINKER_STRUCTO_VERSION 0.9.0)
 
 include(FetchContent)
 
