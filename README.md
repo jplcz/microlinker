@@ -56,6 +56,7 @@ caller, see reloco `docs/extending.md`). It is checked at compile time by C++20 
 | `try_register_image` / `unregister_image` | no (`can_register_images`) | Tell the kernel about loaded images, as Haiku does |
 | `preloaded_image_count` / `try_preloaded_image` | no (`can_query_preloaded_images`) | List images the kernel mapped before the loader ran |
 | `try_attach_shared_relro` / `try_publish_shared_relro` | no (`can_share_relro`) | Share relocated RELRO pages between processes |
+| `try_open_code` / `close_code` / `synchronize_code` | no (`can_patch_code`) | Change code that other threads or CPUs may be executing: make its pages writable, and make every CPU see the change |
 | `try_file_identity` | no (`can_identify_files`) | Which file an open file is (device, inode), so a file reached by two names loads once |
 
 Memory follows kernels whose only calls are "create an area" and "map a file" (Haiku): memory is created with
@@ -521,7 +522,9 @@ include/microlinker/
   loader_config.hpp        run-time policy (RELRO mode)
   rtld/                    debugger interface (debug), mapping (map), relocation (relocate),
                            loader lock (lock), backend-fed allocator (allocator), address-to-memory (memory),
-                           library search paths (search), dependency loading and symbol scope (loader)
+                           library search paths (search), dependency loading and symbol scope (loader),
+                           replacing functions at run time (live_patch)
+  patchable.hpp            marks functions that can be replaced at run time
   log.hpp, panic.hpp       diagnostics and fatal errors through the backend
   detail/reloco_port.hpp   routes reloco/microfmt assertions to microlinker_panic
 src/                       out-of-line parts of the core and the Linux backend (raw system calls)
@@ -668,6 +671,33 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   has no Arm TLS descriptors, so the Arm build makes that fixture with GNU `arm-linux-gnueabihf-g++` when
   present. riscv32 is not built (see Known gaps), and no toolchain at hand emits `TLS_TPOFF32` (lld cannot link
   `@gottpoff`), so those two are untested.
+
+### Live patching
+
+`rtld::live_patcher` (`rtld/live_patch.hpp`) replaces a function while the program, or kernel, runs, without stopping
+a thread or CPU. It needs only the backend, not the loader; the new function may come from a library just loaded.
+
+```cpp
+#include <microlinker/patchable.hpp>
+#include <microlinker/rtld/live_patch.hpp>
+
+MICROLINKER_PATCHABLE int checksum(const unsigned char *data, unsigned size);   // or -fpatchable-function-entry
+
+rtld::live_patcher<os::linux_backend_tag> patcher(context);
+patcher.replace(old_address, new_address);     // from now on, who calls the old one gets the new one
+patcher.original(old_address);                 // the old function, also for the new one to call
+patcher.restore(old_address);
+```
+
+- The compiler leaves room before the function for a jump to the new one, which costs 20 to 28 bytes for each, and a
+  NOP at its beginning. Only that NOP changes while others may execute it, in one aligned write.
+- Calls that are running go on in the old function. Several functions change one after the other.
+- What was a replacement must stay loaded until no thread can be in it.
+- Programs compiled by GCC for x86 call `prepare` for each such function before other threads can call it.
+- Tested on x86-64, and on i686, armv7 (Arm and Thumb), aarch64 and riscv64 under qemu-user, which has no caches that
+  could be out of date. The encodings for riscv32 are tested too.
+- On Linux the code is writable for a moment (`mprotect`), which SELinux and similar policies may refuse; and the
+  kernel needs `membarrier` with `SYNC_CORE` (4.16 and newer).
 
 ### Public API and the libc contract
 

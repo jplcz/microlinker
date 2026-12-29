@@ -74,7 +74,9 @@
  * `can_query_security` | The process runs with more privilege than its invoker (setuid / setgid, Linux `AT_SECURE`):
  * the loader then trusts only system directories (secure mode) | | `static constexpr std::size_t namespace_limit` |
  * `can_isolate_namespaces` | Link-map namespaces (`dlmopen`): how many may exist at once, the base one included.
- * Without it, only the base namespace exists |
+ * Without it, only the base namespace exists | | `try_open_code(ctx, range) -> result<unsigned long>`,
+ * `close_code(ctx, range, view) -> void` and `synchronize_code(ctx, range) -> result<void>` | `can_patch_code` | Change
+ * code that other threads or CPUs may be executing (`rtld::live_patcher`) |
  *
  * Memory is created with its access, as kernels that only have "create an area" and "map a file" calls (Haiku)
  * need. A reservation holds no memory: it only keeps a range free for one image's segments, and the only thing the
@@ -442,6 +444,26 @@ template <typename Tag>
 concept can_query_security =
     os_backend<Tag> && requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> cctx) {
       { os_backend_traits<Tag>::is_secure(cctx) } noexcept -> std::same_as<bool>;
+    };
+
+/**
+ * @brief Code can be changed while threads or CPUs execute it (`rtld::live_patcher`).
+ *
+ * - `try_open_code(ctx, range)` makes whole pages of code writable, while they stay executable all the time, and gives
+ *   the address where they can be written: `range.base` itself, or another mapping of the same memory.
+ * - `close_code(ctx, range, view)` ends that.
+ * - `synchronize_code(ctx, range)` returns when no CPU can execute anymore what was in `range` before the last write:
+ *   the data is out of the data cache, it is out of every instruction cache, and each CPU has gone through a context
+ *   synchronization since (`isb`, `fence.i`, `iret`). A kernel sends an interrupt to the other CPUs for that; Linux
+ *   has `membarrier` for programs.
+ */
+template <typename Tag>
+concept can_patch_code =
+    os_backend<Tag> && requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx,
+                                address_range range, unsigned long view) {
+      { os_backend_traits<Tag>::try_open_code(ctx, range) } noexcept -> std::same_as<reloco::result<unsigned long>>;
+      { os_backend_traits<Tag>::close_code(ctx, range, view) } noexcept -> std::same_as<void>;
+      { os_backend_traits<Tag>::synchronize_code(ctx, range) } noexcept -> std::same_as<reloco::result<void>>;
     };
 
 /** @brief The backend knows the CPU's capability bits; without it IFUNC resolvers see only the baseline. */

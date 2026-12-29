@@ -112,6 +112,15 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   static void library_service_forked(reloco::value_ref<const context_type> ctx,
                                      const loaded_libraries<library_handle_type> &libraries) noexcept;
 
+  // can_patch_code
+  RELOCO_UNSAFE("callers pass whole pages of code, and write there only what CPUs may execute at any moment")
+  [[nodiscard]] static reloco::result<unsigned long> try_open_code(reloco::value_ref<const context_type> ctx,
+                                                                   address_range range) noexcept;
+  RELOCO_UNSAFE("callers pass what try_open_code was given and has returned, and do not write there afterwards")
+  static void close_code(reloco::value_ref<const context_type> ctx, address_range range, unsigned long view) noexcept;
+  [[nodiscard]] static reloco::result<void> synchronize_code(reloco::value_ref<const context_type> ctx,
+                                                             address_range range) noexcept;
+
   /// Region names, as on Haiku: `B_OS_NAME_LENGTH` (32) less the terminator.
   static constexpr std::size_t region_name_length = 31;
 
@@ -142,5 +151,6 @@ static_assert(can_share_relro<archetype_backend_tag>);
 static_assert(can_mask_signals<archetype_backend_tag>);
 static_assert(can_query_security<archetype_backend_tag>);
 static_assert(can_provide_libraries<archetype_backend_tag>);
+static_assert(can_patch_code<archetype_backend_tag>);
 
 } // namespace microlinker::os

@@ -24,6 +24,7 @@
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/default_allocator.hpp>
 #include <microlinker/rtld/ifunc.hpp>
+#include <microlinker/rtld/live_patch.hpp>
 #include <microlinker/rtld/loader.hpp>
 #include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/map.hpp>
@@ -57,6 +58,7 @@ template class microlinker::log::logger<microlinker::os::archetype_backend_tag>;
 template class microlinker::rtld::loader_lock<microlinker::os::archetype_backend_tag>;
 template class microlinker::rtld::loader_heap<microlinker::os::archetype_backend_tag>;
 template class microlinker::rtld::loader<microlinker::os::archetype_backend_tag>;
+template class microlinker::rtld::live_patcher<microlinker::os::archetype_backend_tag>;
 
 namespace microlinker::header_check {
 

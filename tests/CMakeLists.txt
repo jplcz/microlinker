@@ -23,6 +23,7 @@ add_executable(jplcz_microlinker_tests
     test_elf_file.cpp
     test_loader_config.cpp
     test_log.cpp
+    test_patch_site.cpp
     test_rtld_debug.cpp
     test_search.cpp
     test_static_tls.cpp
@@ -39,7 +40,8 @@ set_source_files_properties(test_log.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<CXX_COMPILER_ID:Clang>:-Wno-thread-safety-analysis>")
 
 if(TARGET jplcz_microlinker_os_linux)
-    target_sources(jplcz_microlinker_tests PRIVATE test_os_linux.cpp test_load_fixture.cpp test_rtld_lock.cpp)
+    target_sources(jplcz_microlinker_tests PRIVATE test_live_patch.cpp test_os_linux.cpp test_load_fixture.cpp
+        test_rtld_lock.cpp)
     # The lock tests exercise recursion and fork handoff on purpose, which Clang's static lock analysis does not
     # model, and call the raw allocator interface directly.
     set_source_files_properties(test_rtld_lock.cpp PROPERTIES COMPILE_OPTIONS

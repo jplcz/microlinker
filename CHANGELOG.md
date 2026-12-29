@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `rtld/live_patch.hpp` and `patchable.hpp`: replace functions while the program or kernel runs, without stopping any CPU.
+
 ## v0.1.2
 
 - Looking up a symbol in a damaged library with a `DT_HASH` table could take minutes: its chains may be endless loops.

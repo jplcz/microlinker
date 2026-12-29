@@ -840,6 +840,82 @@ reloco::result<void> traits::try_protect(reloco::value_ref<const context_type> c
   }
 }
 
+#if !defined(__riscv)
+namespace {
+
+/** @brief `membarrier` with one of the commands of <linux/membarrier.h>. */
+[[nodiscard]] reloco::result<void> sys_membarrier(long command) noexcept {
+  RELOCO_UNSAFE("membarrier reads and writes no memory of the program") {
+    const long result = linux_sys::linux_syscall(__NR_membarrier, command, 0, 0);
+    return linux_sys::failed(result) ? reloco::result<void>(reloco::unexpected(linux_sys::error_of(result)))
+                                     : reloco::result<void>();
+  }
+}
+constexpr long membarrier_sync_core = 1L << 5U;          // MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
+constexpr long membarrier_register_sync_core = 1L << 6U; // ..._REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+
+} // namespace
+#endif
+
+reloco::result<unsigned long> traits::try_open_code(reloco::value_ref<const context_type> ctx,
+                                                    address_range range) noexcept {
+#if !defined(__riscv)
+  // Before anything changes: without it the other threads could not be told.
+  RELOCO_TRY(sys_membarrier(membarrier_register_sync_core));
+#endif
+  RELOCO_UNSAFE("this function's contract: the pages are code, and stay readable and executable") {
+    RELOCO_TRY(try_protect(ctx, range, {.read = true, .write = true, .execute = true}));
+  }
+  return range.base;
+}
+
+void traits::close_code(reloco::value_ref<const context_type> ctx, address_range range, unsigned long view) noexcept {
+  static_cast<void>(view); // the pages themselves
+  RELOCO_UNSAFE("this function's contract: the pages are code that nobody writes anymore") {
+    // Lifting the write permission of mapped pages does not fail; if it did, the code would still be right.
+    static_cast<void>(try_protect(ctx, range, {.read = true, .write = false, .execute = true}));
+  }
+}
+
+reloco::result<void> traits::synchronize_code(reloco::value_ref<const context_type> ctx, address_range range) noexcept {
+  static_cast<void>(ctx); // The process is the one that runs this.
+  RELOCO_UNSAFE("cache maintenance of mapped code changes nothing that the program can see but the code") {
+#if defined(__riscv)
+    // Without the flag for only this thread, all of them run fence.i before they go on.
+    const long result = linux_sys::linux_syscall(__NR_riscv_flush_icache, std::bit_cast<long>(range.base),
+                                                 std::bit_cast<long>(range.base + range.size), 0);
+    if (linux_sys::failed(result)) {
+      return reloco::unexpected(linux_sys::error_of(result));
+    }
+    return {};
+#else
+#if defined(__aarch64__)
+    unsigned long types = 0;
+    __asm__("mrs %0, ctr_el0" : "=r"(types));
+    const unsigned long data_line = 4UL << (types >> 16U & 0xFU);
+    const unsigned long code_line = 4UL << (types & 0xFU);
+    for (unsigned long at = range.base / data_line * data_line; at < range.base + range.size; at += data_line) {
+      __asm__ volatile("dc cvau, %0" : : "r"(at) : "memory");
+    }
+    __asm__ volatile("dsb ish" : : : "memory");
+    for (unsigned long at = range.base / code_line * code_line; at < range.base + range.size; at += code_line) {
+      __asm__ volatile("ic ivau, %0" : : "r"(at) : "memory");
+    }
+    __asm__ volatile("dsb ish\n\tisb" : : : "memory");
+#elif defined(__arm__)
+    const long result = linux_sys::linux_syscall(0x0F0002 /* __ARM_NR_cacheflush */, std::bit_cast<long>(range.base),
+                                                 std::bit_cast<long>(range.base + range.size), 0);
+    if (linux_sys::failed(result)) {
+      return reloco::unexpected(linux_sys::error_of(result));
+    }
+#else
+    static_cast<void>(range); // x86 keeps its instruction caches up to date.
+#endif
+    return sys_membarrier(membarrier_sync_core);
+#endif
+  }
+}
+
 reloco::result<traits::file_type> traits::try_open(reloco::value_ref<const context_type> ctx,
                                                    reloco::string_view path) noexcept {
   static_cast<void>(ctx); // Opening a file needs no backend state.

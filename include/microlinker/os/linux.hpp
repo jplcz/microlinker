@@ -171,6 +171,16 @@ template <> struct os_backend_traits<linux_backend_tag> {
                                                                      const relro_key &key,
                                                                      address_range range) noexcept;
 
+  /// Changing code: the pages are writable and executable meanwhile (`mprotect`, which a security policy may refuse).
+  /// `membarrier` makes the threads of the process see it, `riscv_flush_icache` on RISC-V.
+  RELOCO_UNSAFE("callers pass whole pages of code, and write there only what CPUs may execute at any moment")
+  [[nodiscard]] static reloco::result<unsigned long> try_open_code(reloco::value_ref<const context_type> ctx,
+                                                                   address_range range) noexcept;
+  RELOCO_UNSAFE("callers pass what try_open_code was given and has returned, and do not write there afterwards")
+  static void close_code(reloco::value_ref<const context_type> ctx, address_range range, unsigned long view) noexcept;
+  [[nodiscard]] static reloco::result<void> synchronize_code(reloco::value_ref<const context_type> ctx,
+                                                             address_range range) noexcept;
+
   /// Anonymous mapping names (`PR_SET_VMA_ANON_NAME`): `ANON_VMA_NAME_MAX_LEN` (80) less the terminator.
   static constexpr std::size_t region_name_length = 79;
 
@@ -192,5 +202,6 @@ static_assert(can_share_relro<linux_backend_tag>);
 static_assert(can_mask_signals<linux_backend_tag>);
 static_assert(can_query_security<linux_backend_tag>);
 static_assert(!can_provide_libraries<linux_backend_tag>);
+static_assert(can_patch_code<linux_backend_tag>);
 
 } // namespace microlinker::os
