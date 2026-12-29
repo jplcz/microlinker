@@ -135,10 +135,18 @@ namespace {
   const unsigned long buckets = RELOCO_TRY(try_element(table, 2, 4));
   const unsigned long chains = RELOCO_TRY(try_element(buckets, nbucket, 4));
   std::uint32_t index = RELOCO_TRY(try_u32(image, buckets, sysv_hash(name) % nbucket));
-  // A chain visits each of the nchain symbols at most once; more steps than that means a cycle.
-  for (std::uint32_t steps = 0; index != 0U; ++steps) {
-    if (steps >= nchain || index >= nchain) {
+  // A damaged chain may be a cycle. nchain does not bound the steps well, as it is whatever the file says, so remember
+  // one symbol, later and later ones, and see whether the chain comes back to it (Brent's algorithm).
+  std::uint32_t seen = 0;
+  std::uint64_t steps = 0;
+  std::uint64_t remember_at = 1;
+  while (index != 0U) {
+    if (index == seen || index >= nchain) {
       return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    if (++steps == remember_at) {
+      seen = index;
+      remember_at *= 2U;
     }
     const symbol sym = RELOCO_TRY(try_read_symbol(image, dynamic, index));
     if (RELOCO_TRY(try_matches(image, dynamic, index, sym, name, version))) {

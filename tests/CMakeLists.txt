@@ -26,6 +26,7 @@ add_executable(jplcz_microlinker_tests
     test_rtld_debug.cpp
     test_search.cpp
     test_static_tls.cpp
+    test_symbols.cpp
 )
 target_link_libraries(jplcz_microlinker_tests PRIVATE
     jplcz_microlinker

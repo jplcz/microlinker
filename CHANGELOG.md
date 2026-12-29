@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Looking up a symbol in a damaged library with a `DT_HASH` table could take minutes: its chains may be endless loops.
+
 ## v0.1.1
 
 - Needs reloco 0.12.0, microfmt 0.10.0 and structo 0.9.0 or newer.
