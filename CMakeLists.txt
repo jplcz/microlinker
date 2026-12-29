@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 cmake_minimum_required(VERSION 3.25)
-project(jplcz_microlinker VERSION 0.1.1 LANGUAGES CXX)
+project(jplcz_microlinker VERSION 0.1.2 LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(JPLCZ_MICROLINKER_IS_TOP_LEVEL ON)
