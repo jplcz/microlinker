@@ -41,6 +41,7 @@
 #include <reloco/array.hpp>
 #include <reloco/error.hpp>
 #include <reloco/expected.hpp>
+#include <reloco/int_ops.hpp>
 #include <reloco/lifetime.hpp>
 #include <reloco/optional.hpp>
 #include <reloco/span.hpp>
@@ -172,7 +173,7 @@ private:
              const arch::patch_site &site) noexcept {
       const unsigned long page = traits::page_size(context);
       const unsigned long first = site.slot / page * page;
-      const unsigned long last = (site.entry + site.entry_size + page - 1U) / page * page;
+      const unsigned long last = reloco::next_multiple_of<unsigned long>(site.entry + site.entry_size, page);
       const os::address_range pages{first, last - first};
       RELOCO_UNSAFE("the pages have the code of the function, and only a few aligned bytes of them change") {
         const unsigned long view = RELOCO_TRY(traits::try_open_code(context, pages));

@@ -26,6 +26,7 @@
 #include <microlinker/rtld_abi.h>
 
 #include <reloco/array.hpp>
+#include <reloco/int_ops.hpp>
 #include <reloco/lifetime.hpp>
 #include <reloco/optional.hpp>
 #include <reloco/span.hpp>
@@ -383,8 +384,8 @@ extern "C" RELOCO_UNSAFE_ATTR("the entry the loader's assembly start calls, defi
   if (!memory.has_value()) {
     die(*created, "out of memory", "");
   }
-  const unsigned long heap_at = (memory->base + sizeof(process_state) + 15U) & ~15UL;
-  const unsigned long loader_at = (heap_at + sizeof(heap_type) + 15U) & ~15UL;
+  const unsigned long heap_at = reloco::next_multiple_of(memory->base + sizeof(process_state), 16UL);
+  const unsigned long loader_at = reloco::next_multiple_of(heap_at + sizeof(heap_type), 16UL);
   // The memory is a fresh read-write mapping, never freed, with room for the process state, the heap and the
   // loader, each at an aligned offset of its own.
   reloco::optional<process_state &> placed_state;

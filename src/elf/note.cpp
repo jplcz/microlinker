@@ -24,7 +24,7 @@ std::uint32_t word_at(reloco::span<const std::byte> bytes, std::size_t at) noexc
 
 table_range find_gnu_build_id(reloco::span<const std::byte> notes, unsigned long vaddr, unsigned long align) noexcept {
   const std::size_t pad = align == 8U ? 8U : 4U;
-  const auto padded = [pad](std::size_t size) noexcept { return (size + pad - 1U) & ~(pad - 1U); };
+  const auto padded = [pad](std::size_t size) noexcept { return reloco::saturating_next_multiple_of(size, pad); };
   std::size_t at = 0;
   while (notes.size() - at >= 12U) {
     const std::size_t name_size = word_at(notes, at);
@@ -32,7 +32,6 @@ table_range find_gnu_build_id(reloco::span<const std::byte> notes, unsigned long
     const std::uint32_t type = word_at(notes, at + 8U);
     const std::size_t name_at = at + 12U;
     const std::size_t left = notes.size() - name_at;
-    // Sizes are 32-bit, so the padded values cannot overflow a size_t of 32 bits or more by more than `pad`.
     if (name_size > left || padded(name_size) > left || desc_size > left - padded(name_size)) {
       return {};
     }
