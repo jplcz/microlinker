@@ -3,6 +3,8 @@
 ## Unreleased
 
 - `rtld/live_patch.hpp` and `patchable.hpp`: replace functions while the program or kernel runs, without stopping any CPU.
+- `rtld/patch_loader.hpp` and `patch_bundle.hpp`: live patches from a shared library, with a check of the build ID, and
+  undo.
 
 ## v0.1.2
 

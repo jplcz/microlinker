@@ -103,6 +103,22 @@ if(TARGET jplcz_microlinker_os_linux)
         jplcz_microlinker_fixture_dep_a jplcz_microlinker_fixture_missing_stub)
     target_link_options(jplcz_microlinker_fixture_needs_missing PRIVATE
         "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN/deps")
+    # Live patches for patch_target, which has a build ID that they know. A bundle that cannot be applied has the
+    # reason in its name.
+    _microlinker_fixture(patch_target patch_target.cpp .)
+    target_include_directories(jplcz_microlinker_fixture_patch_target PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    target_link_options(jplcz_microlinker_fixture_patch_target PRIVATE "LINKER:--build-id=0x00112233445566778899aabbccddeeff")
+    foreach(bundle first second any static_function other_version no_function not_patchable twice no_object no_table)
+        _microlinker_fixture(patch_${bundle} patch_bundle.cpp .)
+        string(TOUPPER "PATCH_${bundle}" kind)
+        target_compile_definitions(jplcz_microlinker_fixture_patch_${bundle} PRIVATE "${kind}=1")
+        target_include_directories(jplcz_microlinker_fixture_patch_${bundle} PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    endforeach()
+    target_compile_definitions(jplcz_microlinker_tests PRIVATE
+        MICROLINKER_FIXTURE_PATCH_TARGET="$<TARGET_FILE:jplcz_microlinker_fixture_patch_target>"
+        MICROLINKER_FIXTURE_PATCH_DIR="$<TARGET_FILE_DIR:jplcz_microlinker_fixture_patch_first>/libmicrolinker_patch_")
+    target_sources(jplcz_microlinker_tests PRIVATE test_patch_loader.cpp)
+
     # Symbol-versioning fixtures:
     #   ver_lib: ver_func@VER_1 and ver_func@@VER_2; ver_other: ver_func@@OTHER_1
     #   ver_user -> ver_lib, referencing ver_func@VER_2

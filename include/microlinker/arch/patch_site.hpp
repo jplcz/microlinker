@@ -39,12 +39,14 @@
 
 namespace microlinker::arch {
 
-/** @brief The most bytes before and after the address of a function that `find_patch_site` looks at. */
+/** @brief The most bytes before and after the address of a function that `find_patch_site` looks at. No more than the
+ * room that a patchable function has: what is before that may not be mapped. */
 template <arch_id Arch>
 inline constexpr std::size_t patch_room_before = Arch == arch_id::x86_64 || Arch == arch_id::aarch64 ? 20U
-                                                 : Arch == arch_id::x86 || Arch == arch_id::arm      ? 12U
-                                                 : Arch == arch_id::riscv64                          ? 26U
-                                                                                                     : 18U;
+                                                 : Arch == arch_id::x86                              ? 12U
+                                                 : Arch == arch_id::arm     ? 10U // five NOPs of Thumb
+                                                 : Arch == arch_id::riscv64 ? 26U
+                                                                            : 18U;
 inline constexpr std::size_t patch_room_after = 8;
 
 /** @brief What is at the entry of a function. */
@@ -104,6 +106,10 @@ constexpr void put_little(reloco::span<std::byte> bytes, std::size_t at, std::ui
   if (end >= 2U) {
     const std::uint32_t v = little(text, end - 2U, 2);
     if ((is_riscv(arch) && v == 0x0001U) || (arch == arch_id::arm && (v == 0xBF00U || v == 0x46C0U))) {
+      return 2;
+    }
+    // GCC fills the room before Thumb functions with NOPs of four bytes, and `text` may begin within one.
+    if (arch == arch_id::arm && end == 2U && (v == 0xE320U || v == 0xE1A0U || v == 0x8000U)) {
       return 2;
     }
   }

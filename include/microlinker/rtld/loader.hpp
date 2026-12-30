@@ -384,6 +384,27 @@ public:
     return find_containing(address);
   }
 
+  /// The object of namespace `ns` that is loaded as `name`: a path, or a soname (or file name, if it has none).
+  [[nodiscard]] reloco::result<object_id> try_find_loaded(reloco::string_view name,
+                                                          namespace_id ns = base_namespace) const noexcept {
+    return find_loaded(name, ns);
+  }
+
+  /// Another open of the loaded object `id`, whatever it was loaded for.
+  [[nodiscard]] reloco::result<void> try_hold(object_id id) noexcept {
+    if (!live(id) || at(id).closing) {
+      return reloco::unexpected(reloco::error::invalid_argument);
+    }
+    if (at(id).open_count == UINT32_MAX) {
+      return reloco::unexpected(reloco::error::capacity_exceeded);
+    }
+    if (at(id).search_list.empty()) {
+      RELOCO_RETURN_IF_ERROR(try_build_own_search_list(id)); // so far only a dependency
+    }
+    ++at_mut(id).open_count;
+    return {};
+  }
+
 private:
   [[nodiscard]] reloco::result<object_id> try_open_namespaced(reloco::string_view name, open_mode mode, namespace_id ns,
                                                               init_plan &plan) noexcept {
@@ -3557,6 +3578,14 @@ public:
   /// The object holding `address` (code or data of a loaded object), e.g. a `dlopen` caller's return address.
   [[nodiscard]] reloco::result<object_id> try_find_object(unsigned long address) const noexcept {
     return read_state([address](const state_type &state) noexcept { return state.try_find_object(address); });
+  }
+
+  /** @brief Keeps the loaded object `id` loaded until one more `try_close`. */
+  [[nodiscard]] reloco::result<void> try_hold(object_id id) const noexcept {
+    if (reentered()) {
+      return reloco::unexpected(reloco::error::busy);
+    }
+    return with_state([id](state_type &state) noexcept { return state.try_hold(id); });
   }
 
   /**

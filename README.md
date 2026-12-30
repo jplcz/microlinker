@@ -523,8 +523,9 @@ include/microlinker/
   rtld/                    debugger interface (debug), mapping (map), relocation (relocate),
                            loader lock (lock), backend-fed allocator (allocator), address-to-memory (memory),
                            library search paths (search), dependency loading and symbol scope (loader),
-                           replacing functions at run time (live_patch)
+                           replacing functions at run time (live_patch), from libraries made for it (patch_loader)
   patchable.hpp            marks functions that can be replaced at run time
+  patch_bundle.hpp         what a library with replacements exports
   log.hpp, panic.hpp       diagnostics and fatal errors through the backend
   detail/reloco_port.hpp   routes reloco/microfmt assertions to microlinker_panic
 src/                       out-of-line parts of the core and the Linux backend (raw system calls)
@@ -698,6 +699,29 @@ patcher.restore(old_address);
   could be out of date. The encodings for riscv32 are tested too.
 - On Linux the code is writable for a moment (`mprotect`), which SELinux and similar policies may refuse; and the
   kernel needs `membarrier` with `SYNC_CORE` (4.16 and newer).
+
+`rtld::patch_loader` (`rtld/patch_loader.hpp`) does that with a **bundle**: a shared library that says which functions
+of which library it replaces, and for which build ID it was made.
+
+```cpp
+#include <microlinker/patch_bundle.hpp>       // in the bundle
+
+static int (*checksum_before)(const unsigned char *, unsigned);
+static int fixed_checksum(const unsigned char *data, unsigned size) { return size == 0 ? 0 : checksum_before(data, size); }
+static reloco::array functions{microlinker::replace_function("checksum", fixed_checksum, &checksum_before)};
+MICROLINKER_PATCH_BUNDLE("checksum-of-nothing", "libnet.so.1", "8f3ac0d21be4…", functions);
+```
+
+```cpp
+rtld::patch_loader<os::linux_backend_tag> patches(loader, context);       // in the program
+auto fix = patches.apply("/usr/lib/patches/checksum-of-nothing.so");      // checks everything, then replaces
+patches.undo(*fix);
+```
+
+- Nothing changes unless the build ID matches and every function is there and patchable. Functions without a dynamic
+  symbol are given by their link-time address (`replace_function_at`).
+- Bundles for the same function stack, and are undone in reverse order. The patched library stays loaded meanwhile.
+- There is no signature: apply only files that you trust.
 
 ### Public API and the libc contract
 

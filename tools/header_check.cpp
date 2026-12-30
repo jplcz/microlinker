@@ -20,6 +20,8 @@
 #include <microlinker/os/backend.hpp>
 #include <microlinker/os/backend_archetype.hpp>
 #include <microlinker/panic.hpp>
+#include <microlinker/patch_bundle.hpp>
+#include <microlinker/patchable.hpp>
 #include <microlinker/rtld/allocator.hpp>
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/default_allocator.hpp>
@@ -29,6 +31,7 @@
 #include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/map.hpp>
 #include <microlinker/rtld/memory.hpp>
+#include <microlinker/rtld/patch_loader.hpp>
 #include <microlinker/rtld/relocate.hpp>
 #include <microlinker/rtld/search.hpp>
 #include <microlinker/rtld/startup.hpp>
@@ -59,6 +62,7 @@ template class microlinker::rtld::loader_lock<microlinker::os::archetype_backend
 template class microlinker::rtld::loader_heap<microlinker::os::archetype_backend_tag>;
 template class microlinker::rtld::loader<microlinker::os::archetype_backend_tag>;
 template class microlinker::rtld::live_patcher<microlinker::os::archetype_backend_tag>;
+template class microlinker::rtld::patch_loader<microlinker::os::archetype_backend_tag>;
 
 namespace microlinker::header_check {
 
