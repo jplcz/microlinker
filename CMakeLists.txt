@@ -222,6 +222,12 @@ endif()
 # --- tests ----------------------------------------------------------------------------------------------------
 if(JPLCZ_MICROLINKER_BUILD_TESTS)
     enable_testing()
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_FOUND)
+        add_test(NAME jplcz_microlinker_no_floats
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-no-floats.py"
+                --include-dir "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    endif()
     add_subdirectory(tests)
 endif()
 
