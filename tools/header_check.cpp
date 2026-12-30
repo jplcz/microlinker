@@ -28,6 +28,7 @@
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/default_allocator.hpp>
 #include <microlinker/rtld/ifunc.hpp>
+#include <microlinker/rtld/image_signature.hpp>
 #include <microlinker/rtld/live_patch.hpp>
 #include <microlinker/rtld/loader.hpp>
 #include <microlinker/rtld/lock.hpp>

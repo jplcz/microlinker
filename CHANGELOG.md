@@ -9,6 +9,8 @@
   `microlinker-ld.so` keeps them in `MICROLINKER_BINDINGS_DIR`.
 - `rtld/audit.hpp`: a tool watches what is loaded and bound, and may change it. `microlinker-ld.so` runs the libraries of
   `LD_AUDIT` (`audit_abi.h`, as glibc's `rtld-audit(7)`).
+- `rtld/image_signature.hpp`: load only libraries with a valid signature, checked by the crypto library of your choice.
+  `scripts/append-signature.py` puts a signature behind a library.
 
 ## v0.1.2
 

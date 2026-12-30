@@ -463,6 +463,7 @@ try_adopt_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::con
  * `alloc` (normally the `loader_heap`) holds the segment list once it outgrows its inline storage. `name` (the
  * library's file name) names the memory for the OS: each segment's memory is called `name_seg<N>` plus `ro`, `rw`
  * or `rx`, as Haiku's runtime_loader names its areas.
+ * With `contents`, the whole file as it was read, the image is copied from there, and `file` is not looked at.
  * @return The mapped image, or the backend's error, or `error::unsupported_operation` (not `ET_DYN`, wrong
  *         architecture or byte order, segments sharing a page), `error::invalid_argument` (no loadable
  *         segment), `error::allocation_failed` (segment list), `error::io_error` (file too
@@ -473,7 +474,8 @@ template <typename Tag>
 [[nodiscard]] reloco::result<mapped_image>
 try_map_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::context_type> ctx,
               typename os::os_backend_traits<Tag>::file_type file, const elf::elf_file &elf,
-              reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, reloco::string_view name = {}) noexcept {
+              reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, reloco::string_view name = {},
+              reloco::optional<reloco::span<const std::byte>> contents = {}) noexcept {
   using traits = os::os_backend_traits<Tag>;
   const elf::file_header header = elf.header();
   if (header.type != elf::et_dyn || !arch::matches<arch::host_arch>(elf) || elf.order() != reloco::native_byte_order) {
@@ -544,7 +546,7 @@ try_map_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::conte
     if (phdr.filesz != 0U) {
       const os::address_range file_pages{.base = base,
                                          .size = RELOCO_TRY(reloco::try_from<std::size_t>(file_pages_end - start))};
-      constexpr bool copied = !os::can_map_file<Tag>;
+      const bool copied = !os::can_map_file<Tag> || contents.has_value();
       // Pages written before use are created writable and not executable, then given their final access.
       const bool filled = copied || zero_tail;
       const bool reprotect = filled && !protection.write;
@@ -552,10 +554,10 @@ try_map_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::conte
         return reloco::unexpected(reloco::error::unsupported_operation); // could not be made read-only again
       }
       const os::memory_protection initial = filled ? os::memory_protection{.read = true, .write = true} : protection;
-      if constexpr (copied) {
+      if (copied) {
         RELOCO_RETURN_IF_ERROR(guard.pages().template try_allocate_at<Tag>(ctx, file_pages, initial,
                                                                             segment_name.view()));
-      } else {
+      } else if constexpr (os::can_map_file<Tag>) {
         const unsigned long offset = detail::page_down(phdr.offset, page);
         RELOCO_RETURN_IF_ERROR(guard.pages().template try_map_file<Tag>(ctx, file, offset, file_pages, initial,
                                                                          segment_name.view()));
@@ -566,7 +568,12 @@ try_map_image(reloco::value_ref<const typename os::os_backend_traits<Tag>::conte
       const std::size_t file_size = RELOCO_TRY(reloco::try_from<std::size_t>(phdr.filesz));
       if (copied) {
         const reloco::span<std::byte> target = RELOCO_TRY(pages.try_subspan(in_page, file_size));
-        RELOCO_RETURN_IF_ERROR(detail::try_read_exact<Tag>(ctx, file, phdr.offset, target));
+        if (contents.has_value()) {
+          const std::size_t offset = RELOCO_TRY(reloco::try_from<std::size_t>(phdr.offset));
+          target.copy_from(RELOCO_TRY(contents->try_subspan(offset, file_size)));
+        } else {
+          RELOCO_RETURN_IF_ERROR(detail::try_read_exact<Tag>(ctx, file, phdr.offset, target));
+        }
       }
       if (zero_tail) {
         const std::size_t tail_start = RELOCO_TRY(reloco::checked_add(in_page, file_size));

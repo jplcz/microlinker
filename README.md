@@ -597,6 +597,22 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   objects of an open are mapped, not one by one, and not for the loader itself; and thread-local variables of the
   library must not be used before `la_preinit`, as the program's thread-local storage does not exist yet.
 
+### Signed libraries
+
+- `loader_options::verifier` (`rtld/image_signature.hpp`): an `image_verifier` is given each file before anything of it
+  is mapped, and refuses it or says how much of it is as it should be. A refused file fails the load with
+  `error::security_violation`; the search does not go on in other directories.
+- The loader brings no cryptography. `signed_by<Verifier>` checks a signature at the end of the file with a verifier of
+  reloco's `signature.hpp`, which uses the crypto library you choose, or with one of your own. Without such a library,
+  reloco's own code does it, which is **not meant for security**.
+- What is loaded is what was checked: the file is read into memory once and loaded from there. This costs its pages for
+  each process. Where files cannot change (a read-only file system, fs-verity), `verified_files_are_immutable` maps them
+  as usual.
+- To sign: `openssl pkeyutl -sign -rawin -inkey key.pem -in libx.so -out libx.sig`, then
+  `scripts/append-signature.py libx.so libx.sig libx-signed.so`.
+- Not covered: what the kernel mapped before the loader ran, and signed files under a wrong name or of an old version (a
+  verifier gets the path, and can check more). `microlinker-ld.so` has no keys, so it does not use this.
+
 ### Loading and unloading
 
 - Mapping a shared object through the backend, refusing objects whose `PT_GNU_STACK` asks for an executable

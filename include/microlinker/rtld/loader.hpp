@@ -56,6 +56,7 @@
 #include <microlinker/rtld/binding_cache.hpp>
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/ifunc.hpp>
+#include <microlinker/rtld/image_signature.hpp>
 #include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/map.hpp>
 #include <microlinker/rtld/memory.hpp>
@@ -142,6 +143,12 @@ struct RELOCO_POINTER loader_options {
   /// Watches and may change what is loaded and bound (`audit.hpp`). First calls through lazily bound PLT slots then
   /// take the loader lock.
   reloco::optional<const auditor &> audit{};
+  /// Only files it accepts are loaded (`image_signature.hpp`). They are read into memory whole, checked, and loaded
+  /// from there: their pages are not shared with other processes.
+  reloco::optional<const image_verifier &> verifier{};
+  /// The files cannot change once they are written (a read-only file system, fs-verity): after the check they are
+  /// mapped as always, and what was read is forgotten.
+  bool verified_files_are_immutable = false;
 };
 
 /** @brief One loaded object. Its address is stable while it is loaded: debuggers hold pointers to `debug`. */
@@ -1240,7 +1247,7 @@ private:
         identity = *queried;
       }
     }
-    auto mapped = try_map_file(file, file_name_of(path));
+    auto mapped = options_.verifier.has_value() ? try_map_verified(file, path) : try_map_file(file, file_name_of(path));
     traits::close(ctx_, file); // the mapping keeps the pages
     if (!mapped.has_value()) {
       return reloco::unexpected(mapped.error());
@@ -1326,6 +1333,40 @@ private:
     }
     RELOCO_RETURN_IF_ERROR(added.try_push_back(id_of(slot))); // reserved above
     return id_of(slot);
+  }
+
+  /// `try_map_file` for a file that `loader_options::verifier` must accept first.
+  [[nodiscard]] reloco::result<mapped_image> try_map_verified(typename traits::file_type file,
+                                                              reloco::string_view path) noexcept {
+    const std::uint64_t size = RELOCO_TRY(traits::try_file_size(ctx_, file));
+    reloco::vector<std::byte> contents(alloc_);
+    RELOCO_RETURN_IF_ERROR(contents.try_resize(RELOCO_TRY(reloco::try_from<std::size_t>(size))));
+    std::size_t done = 0;
+    while (done < contents.size()) {
+      const std::size_t read =
+          RELOCO_TRY(traits::try_read(ctx_, file, done, reloco::span<std::byte>(contents).subspan(done)));
+      if (read == 0U) {
+        return reloco::unexpected(reloco::error::io_error); // cut short meanwhile
+      }
+      done += read;
+    }
+    const reloco::span<const std::byte> bytes(contents);
+    // Not an ELF file, or for another machine: a search goes on, as without a verifier.
+    if (!arch::matches<arch::host_arch>(RELOCO_TRY(elf::elf_file::try_parse(bytes, size)))) {
+      return reloco::unexpected(reloco::error::unsupported_operation);
+    }
+    const auto verified = options_.verifier->verify(path, bytes);
+    if (!verified.has_value() || verified->empty()) {
+      note(path);
+      note(": no valid signature; ");
+      return reloco::unexpected(reloco::error::security_violation);
+    }
+    const elf::elf_file elf = RELOCO_TRY(elf::elf_file::try_parse(*verified, verified->size()));
+    reloco::optional<reloco::span<const std::byte>> copy{};
+    if (!options_.verified_files_are_immutable) {
+      copy = *verified;
+    }
+    return try_map_image<Tag>(ctx_, file, elf, alloc_, file_name_of(path), copy);
   }
 
   [[nodiscard]] reloco::result<mapped_image> try_map_file(typename traits::file_type file,

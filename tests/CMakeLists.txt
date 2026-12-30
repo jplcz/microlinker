@@ -211,7 +211,7 @@ if(TARGET jplcz_microlinker_os_linux)
         MICROLINKER_FIXTURE_NODELETE="$<TARGET_FILE:jplcz_microlinker_fixture_nodelete>"
         MICROLINKER_FIXTURE_NOOPEN="$<TARGET_FILE:jplcz_microlinker_fixture_noopen>")
     target_sources(jplcz_microlinker_tests PRIVATE test_lifetime.cpp test_namespaces.cpp test_binding_cache.cpp
-        test_audit.cpp)
+        test_audit.cpp test_image_signature.cpp)
     set_source_files_properties(test_lifetime.cpp PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # walks program headers through their raw address
 
