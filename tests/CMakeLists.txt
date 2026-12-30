@@ -196,6 +196,10 @@ if(TARGET jplcz_microlinker_os_linux)
         target_link_options(jplcz_microlinker_fixture_${name} PRIVATE
             "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN")
     endforeach()
+    # Saved symbol bindings (test_binding_cache.cpp) are of files with a build ID.
+    foreach(name scope_a scope_b scope_user)
+        target_link_options(jplcz_microlinker_fixture_${name} PRIVATE "LINKER:--build-id")
+    endforeach()
     target_link_options(jplcz_microlinker_fixture_nodelete PRIVATE "LINKER:-z,nodelete")
     target_link_options(jplcz_microlinker_fixture_noopen PRIVATE "LINKER:-z,nodlopen")
     target_compile_definitions(jplcz_microlinker_tests PRIVATE
@@ -206,7 +210,7 @@ if(TARGET jplcz_microlinker_os_linux)
         MICROLINKER_FIXTURE_DEEP_USER="$<TARGET_FILE:jplcz_microlinker_fixture_deep_user>"
         MICROLINKER_FIXTURE_NODELETE="$<TARGET_FILE:jplcz_microlinker_fixture_nodelete>"
         MICROLINKER_FIXTURE_NOOPEN="$<TARGET_FILE:jplcz_microlinker_fixture_noopen>")
-    target_sources(jplcz_microlinker_tests PRIVATE test_lifetime.cpp test_namespaces.cpp)
+    target_sources(jplcz_microlinker_tests PRIVATE test_lifetime.cpp test_namespaces.cpp test_binding_cache.cpp)
     set_source_files_properties(test_lifetime.cpp PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # walks program headers through their raw address
 
@@ -373,7 +377,7 @@ if(TARGET jplcz_microlinker_ldso)
         target_compile_options(jplcz_microlinker_fixture_${lib} PRIVATE
             -O1 -fPIC -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin)
         target_link_options(jplcz_microlinker_fixture_${lib} PRIVATE -nostdlib
-            "LINKER:-soname,libmicrolinker_${lib}.so")
+            "LINKER:--build-id" "LINKER:-soname,libmicrolinker_${lib}.so")
     endforeach()
     add_executable(jplcz_microlinker_fixture_ldso_program fixtures/ldso_program.cpp)
     set_target_properties(jplcz_microlinker_fixture_ldso_program PROPERTIES
@@ -383,7 +387,7 @@ if(TARGET jplcz_microlinker_ldso)
     target_compile_options(jplcz_microlinker_fixture_ldso_program PRIVATE
         -O1 -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin ${_ldso_arm_flags})
     target_link_options(jplcz_microlinker_fixture_ldso_program PRIVATE
-        -pie -nostdlib "LINKER:-e,_start" "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN"
+        -pie -nostdlib "LINKER:--build-id" "LINKER:-e,_start" "LINKER:--enable-new-dtags" "LINKER:-rpath,\$ORIGIN"
         "LINKER:--dynamic-linker=$<TARGET_FILE:jplcz_microlinker_ldso>")
     target_link_libraries(jplcz_microlinker_fixture_ldso_program PRIVATE
         jplcz_microlinker_fixture_ldso_dep jplcz_microlinker_ldso)
@@ -400,6 +404,9 @@ if(TARGET jplcz_microlinker_ldso)
         COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:jplcz_microlinker_ldso> ${_ldso_program} one two)
     add_test(NAME Ldso.WithAPreload COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
     add_test(NAME Ldso.BindNow COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
+    add_test(NAME Ldso.SavesBindings COMMAND ${CMAKE_COMMAND} "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
+        "-DPROGRAM=${_ldso_program}" "-DDIRECTORY=/tmp/microlinker-bindings-test-$<CONFIG>-${CMAKE_SYSTEM_PROCESSOR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/ldso_bindings.cmake")
     # Variables for the program, not for qemu-user's own host loader: qemu passes QEMU_SET_ENV on.
     if(CMAKE_CROSSCOMPILING_EMULATOR)
         set_tests_properties(Ldso.WithAPreload PROPERTIES ENVIRONMENT

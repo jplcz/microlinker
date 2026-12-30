@@ -377,6 +377,14 @@ extern "C" RELOCO_UNSAFE_ATTR("the entry the loader's assembly start calls, defi
   if (!created.has_value()) {
     die(bootstrap, "cannot read the auxiliary vector", "");
   }
+  if (!traits::is_secure(reloco::value_ref(std::as_const(*created)))) {
+    const reloco::string_view directory = stack.environment("MICROLINKER_BINDINGS_DIR");
+    if (directory.size() < created->bindings_directory.size()) { // else none are kept; the rest stays zero
+      for (std::size_t index = 0; index < directory.size(); ++index) {
+        created->bindings_directory[index] = directory[index];
+      }
+    }
+  }
   auto memory = traits::try_allocate(reloco::value_ref(*created), sizeof(process_state) + sizeof(heap_type) +
                                                                       sizeof(loader_type) + 64U,
                                      alignof(std::max_align_t), os::memory_protection{.read = true, .write = true},

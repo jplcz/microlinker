@@ -5,6 +5,8 @@
 - `rtld/live_patch.hpp` and `patchable.hpp`: replace functions while the program or kernel runs, without stopping any CPU.
 - `rtld/patch_loader.hpp` and `patch_bundle.hpp`: live patches from a shared library, with a check of the build ID, and
   undo.
+- Saved symbol bindings (`rtld/binding_cache.hpp`, `os::can_cache_bindings`): programs start faster the next time.
+  `microlinker-ld.so` keeps them in `MICROLINKER_BINDINGS_DIR`.
 
 ## v0.1.2
 

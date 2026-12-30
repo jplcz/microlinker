@@ -23,6 +23,7 @@
 #include <microlinker/patch_bundle.hpp>
 #include <microlinker/patchable.hpp>
 #include <microlinker/rtld/allocator.hpp>
+#include <microlinker/rtld/binding_cache.hpp>
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/default_allocator.hpp>
 #include <microlinker/rtld/ifunc.hpp>

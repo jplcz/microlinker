@@ -64,7 +64,9 @@
  * index) -> result<preloaded_image>` | `can_query_preloaded_images` | Images the kernel mapped before the loader ran:
  * the application, the loader itself, preloaded libraries, a vDSO | | `try_attach_shared_relro(ctx, key, range) ->
  * result<bool>` and `try_publish_shared_relro(ctx, key, range) -> result<void>` | `can_share_relro` | Reuse one
- * relocated copy of an image's RELRO pages across processes | | `query_cpu_features(cctx) -> cpu_features` |
+ * relocated copy of an image's RELRO pages across processes | | `try_read_bindings(ctx, key, out) -> result<void>` and
+ * `try_write_bindings(ctx, key, data) -> result<void>` | `can_cache_bindings` | Keep symbol bindings from one start of
+ * a program to the next | | `query_cpu_features(cctx) -> cpu_features` |
  * `can_query_cpu_features` | The CPU's capability bits (Linux `AT_HWCAP` / `AT_HWCAP2`), passed to IFUNC resolvers | |
  * `try_provide_library(ctx, name) -> result<provided_library<file_type, library_handle_type>>`, `release_library(ctx,
  * handle) -> void` and `library_service_forked(ctx, libraries) -> void` | `can_provide_libraries` | A service that
@@ -210,6 +212,14 @@ struct RELOCO_POINTER relro_key {
   reloco::span<const std::byte> identity{}; ///< Content identity, such as the GNU build ID; borrowed for the call.
   unsigned long load_bias = 0;
   std::uint64_t dependencies = 0;
+};
+
+/**
+ * @brief Names the saved symbol bindings of one open (`can_cache_bindings`). `digest` covers every file they depend on.
+ */
+struct RELOCO_POINTER binding_key {
+  reloco::string_view name{}; ///< The opened object's `DT_SONAME` or path; borrowed for the call only.
+  std::uint64_t digest = 0;
 };
 
 /**
@@ -534,6 +544,22 @@ concept can_share_relro =
       {
         os_backend_traits<Tag>::try_publish_shared_relro(ctx, key, range)
       } noexcept -> std::same_as<reloco::result<void>>;
+    };
+
+/**
+ * @brief Symbol bindings can be kept from one start of a program to the next (`loader_options::cache_bindings`).
+ *
+ * `try_read_bindings` fills all of `out` with what was saved under `key`: `error::not_found` when there is nothing,
+ * which makes the loader save, and any other error when it cannot be used. `try_write_bindings` saves `data`, whole or
+ * not at all. The backend must not give out what someone else than the user (or the system) can have written.
+ */
+template <typename Tag>
+concept can_cache_bindings =
+    os_backend<Tag> &&
+    requires(reloco::value_ref<const typename os_backend_traits<Tag>::context_type> ctx, const binding_key &key,
+             reloco::span<std::byte> out, reloco::span<const std::byte> data) {
+      { os_backend_traits<Tag>::try_read_bindings(ctx, key, out) } noexcept -> std::same_as<reloco::result<void>>;
+      { os_backend_traits<Tag>::try_write_bindings(ctx, key, data) } noexcept -> std::same_as<reloco::result<void>>;
     };
 
 } // namespace microlinker::os

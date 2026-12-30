@@ -24,6 +24,9 @@
  * says otherwise, one per key, created read-only by the first process and published atomically with `link`.
  * Attaching maps the file over just the pages whose contents equal the caller's, and only from a regular file
  * of this user that nobody else may write. The files are a cache: nothing removes them.
+ *
+ * Symbol bindings (`can_cache_bindings`) are such files, too, one per key, in `context_type::bindings_directory`. None
+ * are kept unless it is set; it should be a directory of this user.
  */
 
 #include <microlinker/os/backend.hpp>
@@ -80,6 +83,8 @@ template <> struct os_backend_traits<linux_backend_tag> {
     /// Directory of shared RELRO copies, NUL-terminated; empty turns sharing off. Fixed size: the context is
     /// copied around and owns no memory.
     reloco::array<char, 64> relro_directory{'/', 'd', 'e', 'v', '/', 's', 'h', 'm', '\0'};
+    /// Directory of saved symbol bindings, NUL-terminated; empty, the default, saves none.
+    reloco::array<char, 64> bindings_directory{};
   };
 
   /// An open file descriptor.
@@ -171,6 +176,14 @@ template <> struct os_backend_traits<linux_backend_tag> {
                                                                      const relro_key &key,
                                                                      address_range range) noexcept;
 
+  /// Saved symbol bindings, in files (see the file comment).
+  [[nodiscard]] static reloco::result<void> try_read_bindings(reloco::value_ref<const context_type> ctx,
+                                                              const binding_key &key,
+                                                              reloco::span<std::byte> out) noexcept;
+  [[nodiscard]] static reloco::result<void> try_write_bindings(reloco::value_ref<const context_type> ctx,
+                                                               const binding_key &key,
+                                                               reloco::span<const std::byte> data) noexcept;
+
   /// Changing code: the pages are writable and executable meanwhile (`mprotect`, which a security policy may refuse).
   /// `membarrier` makes the threads of the process see it, `riscv_flush_icache` on RISC-V.
   RELOCO_UNSAFE("callers pass whole pages of code, and write there only what CPUs may execute at any moment")
@@ -199,6 +212,7 @@ static_assert(!can_register_images<linux_backend_tag>);
 static_assert(can_query_preloaded_images<linux_backend_tag>);
 static_assert(can_identify_files<linux_backend_tag>);
 static_assert(can_share_relro<linux_backend_tag>);
+static_assert(can_cache_bindings<linux_backend_tag>);
 static_assert(can_mask_signals<linux_backend_tag>);
 static_assert(can_query_security<linux_backend_tag>);
 static_assert(!can_provide_libraries<linux_backend_tag>);

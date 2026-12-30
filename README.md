@@ -56,6 +56,7 @@ caller, see reloco `docs/extending.md`). It is checked at compile time by C++20 
 | `try_register_image` / `unregister_image` | no (`can_register_images`) | Tell the kernel about loaded images, as Haiku does |
 | `preloaded_image_count` / `try_preloaded_image` | no (`can_query_preloaded_images`) | List images the kernel mapped before the loader ran |
 | `try_attach_shared_relro` / `try_publish_shared_relro` | no (`can_share_relro`) | Share relocated RELRO pages between processes |
+| `try_read_bindings` / `try_write_bindings` | no (`can_cache_bindings`) | Keep what symbol references were bound to, so a program starts faster the next time |
 | `try_open_code` / `close_code` / `synchronize_code` | no (`can_patch_code`) | Change code that other threads or CPUs may be executing: make its pages writable, and make every CPU see the change |
 | `try_file_identity` | no (`can_identify_files`) | Which file an open file is (device, inode), so a file reached by two names loads once |
 
@@ -193,6 +194,23 @@ its dependencies' load biases. Each process still relocates, and the backend rep
 contents match, so a stale or forged copy is never used; saving the relocation work too would need a trusted
 publisher (Android's zygote). Without `can_share_relro`, `share` falls back to `protect`
 (`effective_relro_mode`).
+
+**Saved symbol bindings** make the next start faster (`loader_options::cache_bindings`, on by default where the backend
+has `can_cache_bindings`). Most of the time of starting a large program goes into looking up symbols in one object after
+another. The same files in the same order give the same answers, so the loader saves, for each symbol an object refers
+to, which object of the scope has it and where.
+
+- The key is a digest of the GNU build IDs of every object in the scope, in order. A changed library, another preload or
+  another order is another key. If an object has no build ID, or is a filter, nothing is saved.
+- A saved binding is only a hint: it is used if that object really has a definition of that name there, and looked up
+  otherwise. Addresses are not saved, so the objects may be loaded anywhere, and IFUNCs choose as always.
+- The Linux backend keeps files in `context_type::bindings_directory`, none by default. It reads only files of the same
+  user that nobody else may write, and trusts them as much as that user's `LD_PRELOAD`: who can write them can choose
+  among definitions of the same name. Off in secure mode.
+- Measured on x86-64, a library with 24,000 references to 60 others: opened in 22 ms instead of 113 ms, for a file of
+  192 KB, which is read into memory only while the objects are relocated.
+- `microlinker-ld.so` takes the directory from `MICROLINKER_BINDINGS_DIR` (at most 63 characters). Old files are not
+  removed: empty the directory now and then.
 
 ### 7. Untrusted input, validated once
 
@@ -551,8 +569,8 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
 - Run directly (`microlinker-ld.so PROGRAM ARGS...`): loads the program, removes its own `argv[0]` and rewrites
   `AT_PHDR`, `AT_PHNUM` and `AT_ENTRY` to describe the program. Under binfmt_misc's `O` flag it maps the file the
   kernel opened (`AT_EXECFD`, `try_load_program_file`), so execute-only programs work.
-- `LD_LIBRARY_PATH`, `LD_PRELOAD` (loaded with the program, ahead of its dependencies) and `LD_BIND_NOW`; the
-  kernel's `AT_SECURE` turns on secure mode.
+- `LD_LIBRARY_PATH`, `LD_PRELOAD` (loaded with the program, ahead of its dependencies) and `LD_BIND_NOW`;
+  `MICROLINKER_BINDINGS_DIR` (saved symbol bindings, section 6); the kernel's `AT_SECURE` turns on secure mode.
 - The main thread's TLS (with a libc TCB area) is in place before the preinit array runs, then every
   initializer runs, and the program starts with the stack the kernel built.
 - Exports only the ABI names, versioned `MICROLINKER_1.0`, and the `dl*` functions under `MICROLINKER_1.1`

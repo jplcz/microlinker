@@ -52,13 +52,14 @@
 #include <microlinker/loader_config.hpp>
 #include <microlinker/log.hpp>
 #include <microlinker/os/backend.hpp>
+#include <microlinker/rtld/binding_cache.hpp>
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/ifunc.hpp>
 #include <microlinker/rtld/lock.hpp>
 #include <microlinker/rtld/map.hpp>
+#include <microlinker/rtld/memory.hpp>
 #include <microlinker/rtld/object_info.hpp>
 #include <microlinker/rtld/plt.hpp>
-#include <microlinker/rtld/memory.hpp>
 #include <microlinker/rtld/relocate.hpp>
 #include <microlinker/rtld/search.hpp>
 #include <microlinker/rtld/tls.hpp>
@@ -134,6 +135,9 @@ struct RELOCO_POINTER loader_options {
   /// Bytes every thread's static TLS area keeps free for objects that need static TLS (`DF_STATIC_TLS`, initial-
   /// exec accesses) and are loaded once threads exist; glibc reserves about as much. 0 refuses such objects.
   std::size_t static_tls_surplus = 1664;
+  /// Save what symbol references are bound to, and start faster the next time (`binding_cache.hpp`), if the backend
+  /// has a place for it (`os::can_cache_bindings`). Never in secure mode.
+  bool cache_bindings = true;
 };
 
 /** @brief One loaded object. Its address is stable while it is loaded: debuggers hold pointers to `debug`. */
@@ -536,6 +540,10 @@ public:
     RELOCO_ASSERT(live(id), "loader: not a loaded object");
     return at(id).ns;
   }
+
+  /** @brief How many symbol references were bound as saved, without looking them up (`loader_options::cache_bindings`).
+   */
+  [[nodiscard]] std::size_t bindings_reused() const noexcept { return bindings_reused_; }
 
 private:
   [[nodiscard]] reloco::result<object_id> try_open_in(reloco::string_view name, open_mode mode, namespace_id ns,
@@ -1715,10 +1723,14 @@ private:
     // Dependencies first: they come later in breadth-first order.
     // The trampoline reaches the active loader: if another one is active, bind immediately instead.
     const bool lazy = mode.lazy && options_.allow_lazy && has_lazy_binding && try_activate().has_value();
+    open_bindings cache(alloc_);
+    if (!try_prepare_bindings(cache, root, added, lazy).has_value()) {
+      cache.mode = open_bindings::use::off;
+    }
     for (std::size_t index = added.size(); index > 0U; --index) {
       const object_id id = added[index - 1U];
       if (!at(id).prerelocated) {
-        RELOCO_RETURN_IF_ERROR(try_relocate_text_aware(id, lazy && can_bind_lazily(at(id))));
+        RELOCO_RETURN_IF_ERROR(try_relocate_text_aware(id, lazy && can_bind_lazily(at(id)), cache, index - 1U));
       }
       if (effective_relro_mode<Tag>(options_.relro) == relro_mode::share && !secure_ && !at(id).prerelocated) {
         share_relro(id);
@@ -1732,6 +1744,7 @@ private:
         }
       }
     }
+    save_bindings(cache, root);
     // Ordered before anything is published, so a failure here still rolls back cleanly.
     return try_init_order(root, added, init_order);
   }
@@ -2006,19 +2019,218 @@ private:
     return relro.size == 0U || end <= relro.vaddr || (first >= relro.vaddr && first - relro.vaddr >= relro.size);
   }
 
-  [[nodiscard]] reloco::result<void> try_relocate_object(object_id id, bool lazy) noexcept {
+  /// A binding, and the object `requester` must record in its `reldeps` for it (`no_object`: none).
+  struct resolved {
+    symbol_binding binding{};
+    object_id note = no_object;
+    object_id object = no_object; ///< Where the definition is; none for a builtin and for nothing at all.
+    std::uint32_t symbol = 0;     ///< Its index in that object's symbol table.
+  };
+
+  /// The bindings of the objects one open relocates: read from those saved, or taken down to be saved.
+  struct RELOCO_OWNER open_bindings {
+    explicit open_bindings(reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND) noexcept
+        : table(alloc), scope(alloc), first(alloc) {}
+    enum class use : std::uint8_t { off, read, record };
+    use mode = use::off;
+    std::uint64_t digest = 0;
+    binding_table table;
+    reloco::vector<object_id> scope;   ///< Every object a reference may bind to, in the order they are searched.
+    reloco::vector<std::size_t> first; ///< Of each object relocated: where its references start; then the end.
+  };
+
+  /// One more than the highest symbol that `object`'s relocations refer to.
+  [[nodiscard]] static reloco::result<std::size_t> try_reference_count(const loaded_object &object) noexcept {
+    const elf::image_view view = object.view();
+    const auto count = [&view](const elf::table_range &table, bool rela,
+                               std::size_t so_far) noexcept -> reloco::result<std::size_t> {
+      const unsigned long entry = sizeof(unsigned long) * (rela ? 3U : 2U);
+      for (unsigned long at = 0; table.size - at >= entry; at += entry) {
+        const auto r = RELOCO_TRY(detail::try_read_relocation(view, table.vaddr + at, rela));
+        so_far = r.symbol >= so_far ? std::size_t{r.symbol} + 1U : so_far;
+      }
+      return so_far;
+    };
+    std::size_t n = RELOCO_TRY(count(object.dynamic.rel, false, 0));
+    n = RELOCO_TRY(count(object.dynamic.rela, true, n));
+    return count(object.dynamic.jmprel, object.dynamic.jmprel_is_rela, n);
+  }
+
+  /// Adds `ids` to the scope of `cache` and to `digest`; fails if one of them is no object to save bindings for.
+  [[nodiscard]] reloco::result<void> try_add_scope(open_bindings &cache, scope_digest &digest,
+                                                   reloco::span<const object_id> ids) const noexcept {
+    for (const object_id id : ids) {
+      const loaded_object &object = at(id);
+      const elf::table_range build_id = object.image.build_id;
+      if (build_id.size == 0U || !object.filtees.empty()) {
+        return reloco::unexpected(reloco::error::unsupported_operation);
+      }
+      digest.add(std::uint64_t{build_id.size});
+      digest.add(RELOCO_TRY(object.view().try_bytes(build_id.vaddr, build_id.size)));
+      RELOCO_RETURN_IF_ERROR(cache.scope.try_push_back(id));
+    }
+    digest.add(std::uint64_t{ids.size()});
+    return {};
+  }
+
+  /// The saved bindings for the objects `added` by opening `root`. Without them (`mode` stays `off`) it only takes
+  /// longer, so no failure in here matters.
+  [[nodiscard]] reloco::result<void> try_prepare_bindings(open_bindings &cache, object_id root,
+                                                          reloco::span<const object_id> added,
+                                                          bool lazy) const noexcept {
+    if constexpr (os::can_cache_bindings<Tag>) {
+      if (secure_ || !options_.cache_bindings) {
+        return {};
+      }
+      scope_digest digest;
+      digest.add(std::uint64_t{arch::arch_traits<arch::host_arch>::machine});
+      digest.add(std::uint64_t{lazy ? 1U : 0U} | std::uint64_t{at(root).deepbind ? 2U : 0U});
+      const reloco::span<const object_id> global(space(at(root).ns).scope);
+      const reloco::span<const object_id> group(at(root).search_list); // the local scope of all of `added`
+      const bool group_first = at(root).deepbind;
+      RELOCO_RETURN_IF_ERROR(try_add_scope(cache, digest, group_first ? group : global));
+      RELOCO_RETURN_IF_ERROR(try_add_scope(cache, digest, group_first ? global : group));
+      std::size_t references = 0;
+      for (const object_id id : added) {
+        RELOCO_RETURN_IF_ERROR(cache.first.try_push_back(references));
+        const loaded_object &object = at(id);
+        const elf::table_range build_id = object.image.build_id;
+        if (build_id.size == 0U) {
+          return reloco::unexpected(reloco::error::unsupported_operation);
+        }
+        digest.add(RELOCO_TRY(object.view().try_bytes(build_id.vaddr, build_id.size)));
+        if (!object.prerelocated) {
+          references = RELOCO_TRY(reloco::checked_add(references, RELOCO_TRY(try_reference_count(object))));
+        }
+      }
+      RELOCO_RETURN_IF_ERROR(cache.first.try_push_back(references));
+      if (references == 0U) {
+        return {};
+      }
+      cache.digest = digest.value();
+      RELOCO_RETURN_IF_ERROR(cache.table.try_reset(cache.digest, references));
+      auto read = traits::try_read_bindings(ctx_, binding_key_of(root, cache.digest), cache.table.writable_bytes());
+      if (read.has_value()) {
+        cache.mode = cache.table.valid(cache.digest, references) ? open_bindings::use::read : open_bindings::use::off;
+      } else if (read.error() == reloco::error::not_found) {
+        RELOCO_RETURN_IF_ERROR(cache.table.try_reset(cache.digest, references));
+        cache.mode = open_bindings::use::record;
+      }
+    } else {
+      static_cast<void>(cache);
+      static_cast<void>(root);
+      static_cast<void>(added);
+      static_cast<void>(lazy);
+    }
+    return {};
+  }
+
+  [[nodiscard]] os::binding_key binding_key_of(object_id root,
+                                               std::uint64_t digest) const noexcept RELOCO_LIFETIMEBOUND {
+    const loaded_object &object = at(root);
+    auto soname = object.dynamic.has_soname ? object.dynamic.try_soname(object.view())
+                                            : reloco::result<reloco::string_view>(file_name_of(object.path_view()));
+    return {.name = soname.has_value() ? *soname : reloco::string_view(), .digest = digest};
+  }
+
+  /// Saves the bindings just made, for the next time. Best effort.
+  void save_bindings(const open_bindings &cache, object_id root) const noexcept {
+    if constexpr (os::can_cache_bindings<Tag>) {
+      if (cache.mode == open_bindings::use::record) {
+        static_cast<void>(traits::try_write_bindings(ctx_, binding_key_of(root, cache.digest), cache.table.bytes()));
+      }
+    } else {
+      static_cast<void>(cache);
+      static_cast<void>(root);
+    }
+  }
+
+  /// The saved binding `saved` of a reference of `requester` to `sym`, if it still is one: nothing makes the caller
+  /// look the symbol up.
+  [[nodiscard]] reloco::optional<resolved> cached(const open_bindings &cache, cached_binding saved, object_id requester,
+                                                  const elf::symbol &sym) const noexcept {
+    if (saved.object == binding_unknown) {
+      return reloco::nullopt;
+    }
+    const loaded_object &from = at(requester);
+    auto name = elf::try_symbol_name(from.view(), from.dynamic, sym);
+    if (!name.has_value()) {
+      return reloco::nullopt;
+    }
+    if (saved.object == binding_nowhere) {
+      if (auto builtin = try_find_builtin(*name); builtin.has_value()) {
+        return resolved{.binding = builtin->binding};
+      }
+      return sym.binding() == elf::stb_weak ? reloco::optional<resolved>(resolved{}) : reloco::nullopt;
+    }
+    const std::size_t place = saved.object - binding_first_object;
+    if (place >= cache.scope.size()) {
+      return reloco::nullopt;
+    }
+    const object_id id = cache.scope[place];
+    const loaded_object &object = at(id);
+    auto target = elf::try_read_symbol(object.view(), object.dynamic, saved.symbol);
+    if (!target.has_value() || !target->defined() || target->binding() == elf::stb_local) {
+      return reloco::nullopt;
+    }
+    auto target_name = elf::try_symbol_name(object.view(), object.dynamic, *target);
+    if (!target_name.has_value() || *target_name != *name) {
+      return reloco::nullopt;
+    }
+    return resolved{.binding = bind(object, saved.symbol, *target),
+                    .note = needs_note(requester, id) ? id : no_object,
+                    .object = id,
+                    .symbol = saved.symbol};
+  }
+
+  /// What to save for the binding `found`.
+  [[nodiscard]] static cached_binding to_save(const open_bindings &cache, const resolved &found) noexcept {
+    if (found.object == no_object) {
+      return {.object = binding_nowhere, .symbol = 0};
+    }
+    for (std::size_t place = 0; place < cache.scope.size(); ++place) {
+      if (cache.scope[place] == found.object) {
+        return {.object = static_cast<std::uint32_t>(place & 0x7fffffffU) + binding_first_object,
+                .symbol = found.symbol};
+      }
+    }
+    return {};
+  }
+
+  /// Relocates the object `added[place]`, whose bindings are in `cache` from `cache.first[place]` on.
+  [[nodiscard]] reloco::result<void> try_relocate_object(object_id id, bool lazy, open_bindings &cache,
+                                                         std::size_t place) noexcept {
+    const bool caching = cache.mode != open_bindings::use::off;
+    const std::size_t first = caching ? cache.first[place] : 0U;
     // The relocator reads the object while it runs: the bindings it makes are recorded once it is done.
     reloco::sso_vector<object_id, 8> notes(alloc_);
+    std::size_t reused = 0;      // references bound as saved
     std::uint32_t undefined = 0; // the reference that found no definition, if relocating fails with not_found
     reloco::result<relocation_stats> applied = reloco::unexpected(reloco::error::not_found);
     {
       const loaded_object &object = at(id);
-      auto resolve = [this, id, &notes, &undefined](std::uint32_t index, const elf::symbol &sym,
-                                                    symbol_lookup lookup) noexcept -> reloco::result<symbol_binding> {
+      auto resolve = [this, id, first, &cache, &notes, &reused,
+                      &undefined](std::uint32_t index, const elf::symbol &sym,
+                                  symbol_lookup lookup) noexcept -> reloco::result<symbol_binding> {
+        const bool cacheable =
+            cache.mode != open_bindings::use::off && lookup != symbol_lookup::copy && !binds_itself(at(id), sym);
+        const std::size_t slot = first + index; // in an array of at most binding_table::max_entries
+        if (cacheable && cache.mode == open_bindings::use::read) {
+          if (auto saved = cached(cache, cache.table.get(slot), id, sym); saved.has_value()) {
+            if (saved->note != no_object && !contains(reloco::span<const object_id>(notes), saved->note)) {
+              RELOCO_RETURN_IF_ERROR(notes.try_push_back(saved->note));
+            }
+            ++reused;
+            return saved->binding;
+          }
+        }
         auto found = try_resolve(id, index, sym, lookup);
         if (!found.has_value()) {
           undefined = index;
           return reloco::unexpected(found.error());
+        }
+        if (cacheable && cache.mode == open_bindings::use::record) {
+          cache.table.set(slot, to_save(cache, *found));
         }
         if (found->note != no_object && !contains(reloco::span<const object_id>(notes), found->note)) {
           RELOCO_RETURN_IF_ERROR(notes.try_push_back(found->note));
@@ -2043,6 +2255,7 @@ private:
       return reloco::unexpected(applied.error());
     }
     at_mut(id).lazy_slots = applied->lazy;
+    bindings_reused_ = reloco::saturating_add(bindings_reused_, reused);
     for (const object_id target : reloco::span<const object_id>(notes)) {
       RELOCO_RETURN_IF_ERROR(try_note_binding(id, target));
     }
@@ -2051,7 +2264,8 @@ private:
 
   /// Relocates `id` and resolves its IFUNCs, with its read-only segments opened for that time if it has text
   /// relocations (`DT_TEXTREL`); a failure leaves them open, which does not matter: the object is discarded.
-  [[nodiscard]] reloco::result<void> try_relocate_text_aware(object_id id, bool lazy) noexcept {
+  [[nodiscard]] reloco::result<void> try_relocate_text_aware(object_id id, bool lazy, open_bindings &cache,
+                                                             std::size_t place) noexcept {
     const bool text = at(id).dynamic.text_relocations();
     if (text) {
       auto opened = try_set_text_writable<Tag>(ctx_, at_mut(id).image, true);
@@ -2062,7 +2276,7 @@ private:
         return reloco::unexpected(opened.error());
       }
     }
-    RELOCO_RETURN_IF_ERROR(try_relocate_object(id, lazy));
+    RELOCO_RETURN_IF_ERROR(try_relocate_object(id, lazy, cache, place));
     RELOCO_RETURN_IF_ERROR(try_resolve_ifuncs(id));
     if (text) {
       RELOCO_RETURN_IF_ERROR(try_set_text_writable<Tag>(ctx_, at_mut(id).image, false));
@@ -2093,6 +2307,7 @@ private:
   struct definition {
     symbol_binding binding{};
     object_id object = no_object;
+    std::uint32_t symbol = 0; ///< Its index in the object's symbol table.
   };
 
   /// The version request of a public lookup: the default version if `version` is empty.
@@ -2204,7 +2419,7 @@ private:
           continue; // the filter only names the interface: no filtee has it, so it is not defined here
         }
       }
-      return definition{.binding = bind(object, match->index, match->sym), .object = id};
+      return definition{.binding = bind(object, match->index, match->sym), .object = id, .symbol = match->index};
     }
     return reloco::unexpected(reloco::error::not_found);
   }
@@ -2307,11 +2522,12 @@ private:
            !contains(reloco::span<const object_id>(from.reldeps), target);
   }
 
-  /// A binding, and the object `requester` must record in its `reldeps` for it (`no_object`: none).
-  struct resolved {
-    symbol_binding binding{};
-    object_id note = no_object;
-  };
+  /// Whether a reference of `from` to `sym` stays within `from`.
+  [[nodiscard]] static bool binds_itself(const loaded_object &from, const elf::symbol &sym) noexcept {
+    const std::uint8_t visibility = sym.other & 3U; // STV_DEFAULT = 0
+    return sym.defined() &&
+           (sym.binding() == elf::stb_local || visibility != 0U || (from.dynamic.flags & elf::df_symbolic) != 0U);
+  }
 
   /// Binds reference `index` of `requester`, to `sym` (see the file comment for the scopes). A `COPY` lookup skips
   /// `requester`, whose own definition is the copy's destination. Reads only: what the binding needs recorded comes
@@ -2320,10 +2536,8 @@ private:
   [[nodiscard]] reloco::result<resolved> try_resolve(object_id requester, std::uint32_t index, const elf::symbol &sym,
                                                      symbol_lookup lookup) const noexcept {
     const loaded_object &from = at(requester);
-    const std::uint8_t visibility = sym.other & 3U; // STV_DEFAULT = 0
-    const bool symbolic = (from.dynamic.flags & elf::df_symbolic) != 0U;
     const bool copy = lookup == symbol_lookup::copy;
-    if (!copy && sym.defined() && (sym.binding() == elf::stb_local || visibility != 0U || symbolic)) {
+    if (!copy && binds_itself(from, sym)) {
       return resolved{.binding = bind(from, index, sym)};
     }
     const reloco::string_view name = RELOCO_TRY(elf::try_symbol_name(from.view(), from.dynamic, sym));
@@ -2331,7 +2545,9 @@ private:
     auto found = try_find_for(requester, name, version, copy ? requester : no_object);
     if (found.has_value()) {
       return resolved{.binding = found->binding,
-                      .note = needs_note(requester, found->object) ? found->object : no_object};
+                      .note = needs_note(requester, found->object) ? found->object : no_object,
+                      .object = found->object,
+                      .symbol = found->symbol};
     }
     if (found.error() != reloco::error::not_found) {
       return reloco::unexpected(found.error());
@@ -3400,6 +3616,7 @@ private:
   /// The open program file `try_load_program_file` maps as the root, until it is consumed (or closed).
   reloco::optional<typename traits::file_type> program_file_{};
   object_id opener_ = no_object; ///< The object calling the open in progress (`try_open`'s `opener`).
+  std::size_t bindings_reused_ = 0;
   bool loading_program_ = false;  ///< `try_load_program` is opening the program.
   bool tls_for_caller_ = false; ///< A lookup for the libc interface: TLS symbols give the calling thread's address. ///< Base scope entries before this index came from `try_preload`.
   /// Opens the owning loader's gate: lazy binding reads lookup state without the lock; changes to it go through here.

@@ -542,37 +542,61 @@ reloco::result<traits::file_type> traits::try_take_exec_file(reloco::value_ref<c
 
 namespace {
 
-/// Builds a shared RELRO file's path: `<directory>/microlinker-relro-<name>-<build ID>-<bias>-<deps>-<size>`,
-/// plus `.<pid>` for the file being written (`temporary`). The name keeps at most 48 characters of the soname
-/// (others than letters, digits, `.`, `-`, `_` become `_`) and 32 bytes of the build ID.
-class relro_path {
+/// The path of a file the loader keeps for later: the name keeps at most 48 characters of the object's (others than
+/// letters, digits, `.`, `-`, `_` become `_`). The file being written (`temporary`) has `.<pid>` after it.
+class kept_file_path {
 public:
-  relro_path(const traits::context_type &context, const relro_key &key, std::size_t size, bool temporary) noexcept {
-    for (std::size_t index = 0; index < context.relro_directory.size() && context.relro_directory[index] != '\0';
-         ++index) {
-      put(context.relro_directory[index]);
+  /// Shared RELRO: `<directory>/microlinker-relro-<name>-<build ID>-<bias>-<deps>-<size>`, with 32 bytes of the ID.
+  kept_file_path(const traits::context_type &context, const relro_key &key, std::size_t size, bool temporary) noexcept {
+    if (directory(context.relro_directory)) {
+      text("/microlinker-relro-");
+      name(key.soname);
+      put('-');
+      for (std::size_t index = 0; index < key.identity.size() && index < 32U; ++index) {
+        hex(static_cast<std::uint8_t>(key.identity[index]), 2);
+      }
+      put('-');
+      hex(key.load_bias, 2 * sizeof(unsigned long));
+      put('-');
+      hex(key.dependencies, 16);
+      put('-');
+      hex(size, 2 * sizeof(std::size_t));
+      finish(temporary);
     }
-    if (length_ == 0U) {
-      ok_ = false; // sharing is off
-      return;
+  }
+  /// Symbol bindings: `<directory>/microlinker-bindings-<name>-<digest>`.
+  kept_file_path(const traits::context_type &context, const binding_key &key, bool temporary) noexcept {
+    if (directory(context.bindings_directory)) {
+      text("/microlinker-bindings-");
+      name(key.name);
+      put('-');
+      hex(key.digest, 16);
+      finish(temporary);
     }
-    text("/microlinker-relro-");
-    for (std::size_t index = 0; index < key.soname.size() && index < 48U; ++index) {
-      const char c = key.soname[index];
+  }
+
+  [[nodiscard]] bool ok() const noexcept { return ok_; }
+  [[nodiscard]] const reloco::array<char, PATH_MAX> &path() const & noexcept RELOCO_LIFETIMEBOUND { return path_; }
+  const reloco::array<char, PATH_MAX> &path() const && = delete;
+
+private:
+  /// False, and no path, when the directory is empty: that keeps no files.
+  [[nodiscard]] bool directory(const reloco::array<char, 64> &path) noexcept {
+    for (std::size_t index = 0; index < path.size() && path[index] != '\0'; ++index) {
+      put(path[index]);
+    }
+    ok_ = length_ != 0U;
+    return ok_;
+  }
+  void name(reloco::string_view of) noexcept {
+    for (std::size_t index = 0; index < of.size() && index < 48U; ++index) {
+      const char c = of[index];
       const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
                          c == '-' || c == '_';
       put(plain ? c : '_');
     }
-    put('-');
-    for (std::size_t index = 0; index < key.identity.size() && index < 32U; ++index) {
-      hex(static_cast<std::uint8_t>(key.identity[index]), 2);
-    }
-    put('-');
-    hex(key.load_bias, 2 * sizeof(unsigned long));
-    put('-');
-    hex(key.dependencies, 16);
-    put('-');
-    hex(size, 2 * sizeof(std::size_t));
+  }
+  void finish(bool temporary) noexcept {
     if (temporary) {
       put('.');
       long pid = 0;
@@ -581,12 +605,6 @@ public:
     }
     put('\0');
   }
-
-  [[nodiscard]] bool ok() const noexcept { return ok_; }
-  [[nodiscard]] const reloco::array<char, PATH_MAX> &path() const & noexcept RELOCO_LIFETIMEBOUND { return path_; }
-  const reloco::array<char, PATH_MAX> &path() const && = delete;
-
-private:
   void put(char c) noexcept {
     if (length_ + 1U >= path_.size()) {
       ok_ = false;
@@ -611,7 +629,6 @@ private:
   std::size_t length_ = 0;
   bool ok_ = true;
 };
-
 
 /// Maps the identical pages of shared RELRO file `fd` (`range.size` bytes) over `range`.
 RELOCO_UNSAFE("callers pass a readable mapped range, whole pages, that nothing writes meanwhile")
@@ -657,6 +674,21 @@ void sys_publish(const reloco::array<char, PATH_MAX> &temporary, const reloco::a
   }
 }
 
+/// Whether `fd` is a plain file of @p size bytes that this user wrote, and nobody else can.
+[[nodiscard]] bool own_file(int fd, std::size_t size) noexcept {
+  unsigned long user = 0;
+  RELOCO_UNSAFE("geteuid takes no arguments") {
+#if defined(__NR_geteuid32)
+    user = std::bit_cast<unsigned long>(linux_syscall(__NR_geteuid32));
+#else
+    user = std::bit_cast<unsigned long>(linux_syscall(__NR_geteuid));
+#endif
+  }
+  auto status = sys_statx(fd);
+  return status.has_value() && (status->stx_mode & file_type_mask) == regular_file && status->stx_uid == user &&
+         (status->stx_mode & group_or_other_write) == 0U && status->stx_size == size;
+}
+
 /// Writes `range` to the new file `fd`.
 RELOCO_UNSAFE("callers pass a readable mapped range")
 [[nodiscard]] bool write_all(int fd, address_range range) noexcept {
@@ -683,7 +715,7 @@ reloco::result<bool> traits::try_attach_shared_relro(reloco::value_ref<const con
     if ((range.base & (page - 1U)) != 0U || (range.size & (page - 1U)) != 0U || range.size == 0U) {
       return reloco::unexpected(reloco::error::invalid_argument);
     }
-    const relro_path path(*ctx, key, range.size, false);
+    const kept_file_path path(*ctx, key, range.size, false);
     if (!path.ok()) {
       return reloco::unexpected(reloco::error::unsupported_operation);
     }
@@ -692,18 +724,9 @@ reloco::result<bool> traits::try_attach_shared_relro(reloco::value_ref<const con
       return false;
     }
     const int fd = RELOCO_TRY(reloco::try_from<int>(RELOCO_TRY(checked(opened))));
-#if defined(__NR_geteuid32)
-  const auto user = std::bit_cast<unsigned long>(linux_syscall(__NR_geteuid32));
-#else
-  const auto user = std::bit_cast<unsigned long>(linux_syscall(__NR_geteuid));
-#endif
-  auto status = sys_statx(fd);
-  const bool trusted = status.has_value() && (status->stx_mode & file_type_mask) == regular_file &&
-                       status->stx_uid == user && (status->stx_mode & group_or_other_write) == 0U &&
-                       status->stx_size == range.size;
-  if (trusted) {
-    attach_identical_pages(fd, range, page);
-  }
+    if (own_file(fd, range.size)) {
+      attach_identical_pages(fd, range, page);
+    }
   sys_close(fd);
   return true; // a copy exists, whether or not it was usable: it is not published again
   }
@@ -712,8 +735,8 @@ reloco::result<bool> traits::try_attach_shared_relro(reloco::value_ref<const con
 reloco::result<void> traits::try_publish_shared_relro(reloco::value_ref<const context_type> ctx, const relro_key &key,
                                                       address_range range) noexcept {
   RELOCO_UNSAFE("callers pass whole, mapped pages they own, which nothing changes meanwhile") {
-    const relro_path path(*ctx, key, range.size, false);
-    const relro_path temporary(*ctx, key, range.size, true);
+    const kept_file_path path(*ctx, key, range.size, false);
+    const kept_file_path temporary(*ctx, key, range.size, true);
     if (!path.ok() || !temporary.ok()) {
       return reloco::unexpected(reloco::error::unsupported_operation);
     }
@@ -725,6 +748,42 @@ reloco::result<void> traits::try_publish_shared_relro(reloco::value_ref<const co
     sys_publish(temporary.path(), path.path(), written);
     return written ? reloco::result<void>() : reloco::unexpected(reloco::error::io_error);
   }
+}
+
+reloco::result<void> traits::try_read_bindings(reloco::value_ref<const context_type> ctx, const binding_key &key,
+                                               reloco::span<std::byte> out) noexcept {
+  const kept_file_path path(*ctx, key, false);
+  if (!path.ok()) {
+    return reloco::unexpected(reloco::error::unsupported_operation);
+  }
+  const long opened = sys_open_path(path.path(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
+  if (opened == -ENOENT) {
+    return reloco::unexpected(reloco::error::not_found);
+  }
+  const file_type file{.fd = RELOCO_TRY(reloco::try_from<int>(RELOCO_TRY(checked(opened))))};
+  auto read = own_file(file.fd, out.size())
+                  ? try_read(ctx, file, 0, out)
+                  : reloco::result<std::size_t>(reloco::unexpected(reloco::error::security_violation));
+  sys_close(file.fd);
+  return RELOCO_TRY(read) == out.size() ? reloco::result<void>() : reloco::unexpected(reloco::error::io_error);
+}
+
+reloco::result<void> traits::try_write_bindings(reloco::value_ref<const context_type> ctx, const binding_key &key,
+                                                reloco::span<const std::byte> data) noexcept {
+  const kept_file_path path(*ctx, key, false);
+  const kept_file_path temporary(*ctx, key, true);
+  if (!path.ok() || !temporary.ok()) {
+    return reloco::unexpected(reloco::error::unsupported_operation);
+  }
+  const int fd = RELOCO_TRY(reloco::try_from<int>(RELOCO_TRY(
+      checked(sys_open_path(temporary.path(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444)))));
+  bool written = false;
+  RELOCO_UNSAFE("data is a span of readable bytes, borrowed for the call") {
+    written = write_all(fd, {.base = std::bit_cast<unsigned long>(data.data()), .size = data.size()});
+  }
+  sys_close(fd);
+  sys_publish(temporary.path(), path.path(), written); // whole or not at all, and the first one stays
+  return written ? reloco::result<void>() : reloco::unexpected(reloco::error::io_error);
 }
 
 std::size_t traits::preloaded_image_count(reloco::value_ref<const context_type> ctx) noexcept {

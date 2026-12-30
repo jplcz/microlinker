@@ -139,6 +139,14 @@ template <> struct os_backend_traits<archetype_backend_tag> {
   [[nodiscard]] static reloco::result<void> try_publish_shared_relro(reloco::value_ref<const context_type> ctx,
                                                                      const relro_key &key,
                                                                      address_range range) noexcept;
+
+  // can_cache_bindings
+  [[nodiscard]] static reloco::result<void> try_read_bindings(reloco::value_ref<const context_type> ctx,
+                                                              const binding_key &key,
+                                                              reloco::span<std::byte> out) noexcept;
+  [[nodiscard]] static reloco::result<void> try_write_bindings(reloco::value_ref<const context_type> ctx,
+                                                               const binding_key &key,
+                                                               reloco::span<const std::byte> data) noexcept;
 };
 
 static_assert(os_backend<archetype_backend_tag>);
@@ -148,6 +156,7 @@ static_assert(can_register_images<archetype_backend_tag>);
 static_assert(can_query_preloaded_images<archetype_backend_tag>);
 static_assert(can_identify_files<archetype_backend_tag>);
 static_assert(can_share_relro<archetype_backend_tag>);
+static_assert(can_cache_bindings<archetype_backend_tag>);
 static_assert(can_mask_signals<archetype_backend_tag>);
 static_assert(can_query_security<archetype_backend_tag>);
 static_assert(can_provide_libraries<archetype_backend_tag>);
