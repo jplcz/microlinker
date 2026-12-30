@@ -41,8 +41,8 @@ namespace microlinker::rtld {
 /** @brief Longest path the loader builds or opens, terminator excluded. */
 inline constexpr std::size_t max_path_length = 1023;
 
-/** @brief Storage for one candidate path. */
-using path_buffer = reloco::inline_string<max_path_length + 1>;
+/** @brief Storage for one candidate path (the string keeps room for the terminator itself). */
+using path_buffer = reloco::inline_string<max_path_length>;
 
 /** @brief Directory part of `path`: `"/a/b/libc.so"` gives `"/a/b"`, `"/libc.so"` gives `"/"`, `"libc.so"` gives `"."`. */
 [[nodiscard]] reloco::string_view directory_of(reloco::string_view path RELOCO_LIFETIMEBOUND) noexcept;

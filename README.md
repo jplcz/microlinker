@@ -473,6 +473,9 @@ filter limited to this project.
 
 It skips images with `IRELATIVE`, which would call into the file, and refuses `COPY` lookups.
 
+`fuzz/fuzz_names.cpp` covers what is around the files: search paths, and signatures at their end (seeds in
+`fuzz/corpus/names`).
+
 ```sh
 cmake --preset fuzz && cmake --build build-fuzz --target jplcz_microlinker_fuzz_elf
 mkdir -p corpus && cp build-clang/tests/*.so corpus/   # seeds: any ELF files
@@ -480,9 +483,10 @@ build-fuzz/jplcz_microlinker_fuzz_elf -max_total_time=600 -max_len=65536 corpus
 ```
 
 The preset instruments the core library with libFuzzer's coverage, AddressSanitizer and
-UndefinedBehaviorSanitizer. Every other configuration builds the same target as a replay
-(`fuzz/fuzz_replay.cpp`), and ctest runs it as `Fuzz.ElfReplay` over the fixtures, the `ld.so` and 300
-deterministic mutations of each (60 in cross builds, under the emulator), so the inputs stay covered on every architecture.
+UndefinedBehaviorSanitizer. Every other configuration builds the same targets as a replay
+(`fuzz/fuzz_replay.cpp`). ctest runs them as `Fuzz.NamesReplay` over the seeds, and as `Fuzz.ElfReplay` over the
+fixtures, the `ld.so` and 300 deterministic mutations of each (60 in cross builds, under the emulator), so the inputs
+stay covered on every architecture.
 
 ### Continuous integration
 
@@ -491,7 +495,7 @@ deterministic mutations of each (60 in cross builds, under the emulator), so the
 - the four `cross-*` suites under qemu-user;
 - reloco-tidy (strict), in reloco's own image (`ghcr.io/jplcz/reloco/tidy`). reloco pushes it from `master`
   whenever the plugin changes, once it passes its spec suite;
-- five minutes of libFuzzer over the image's shared libraries. A crashing input is kept as a workflow artifact.
+- five minutes of libFuzzer over the image's shared libraries, and one over search paths and signatures. A crashing input is kept as a workflow artifact.
 
 reloco, microfmt and structo come from their GitHub `master`.
 

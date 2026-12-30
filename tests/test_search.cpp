@@ -68,4 +68,15 @@ TEST(Search, RejectsUnsupportedTokensAndOverlongPaths) {
   EXPECT_EQ(build(reloco::string_view(long_dir.data(), long_dir.size()), "/opt", "x"), "<error>");
 }
 
+TEST(Search, APathIsAsLongAsItMayBe) {
+  rtld::path_buffer path;
+  const std::string longest(rtld::max_path_length - 2U, 'd'); // and "/x"
+  const reloco::string_view directory(longest.data(), longest.size());
+  ASSERT_TRUE(rtld::try_build_candidate(directory, "/opt", "x", path).has_value());
+  EXPECT_EQ(path.view().size(), rtld::max_path_length);
+  const auto longer = rtld::try_build_candidate(directory, "/opt", "xy", path);
+  ASSERT_FALSE(longer.has_value());
+  EXPECT_EQ(longer.error(), reloco::error::capacity_exceeded);
+}
+
 } // namespace

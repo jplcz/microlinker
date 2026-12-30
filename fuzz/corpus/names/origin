@@ -1,0 +1,3 @@
+p$ORIGIN/../lib:${ORIGIN}:/usr/lib::$ORIGINAL:$LIB:relative/
+/opt/app/bin/tool
+libx.so.1

@@ -90,7 +90,7 @@ jobs:
       - name: Build
         run: |
           cmake --preset fuzz
-          cmake --build build-fuzz --target jplcz_microlinker_fuzz_elf
+          cmake --build build-fuzz --target jplcz_microlinker_fuzz_elf jplcz_microlinker_fuzz_names
       - name: Fuzz
         run: |
           mkdir -p corpus artifacts
@@ -98,6 +98,8 @@ jobs:
             | xargs -r cp -t corpus
           build-fuzz/jplcz_microlinker_fuzz_elf -max_total_time=300 -max_len=65536 -timeout=10 \
             -artifact_prefix=artifacts/ corpus
+          build-fuzz/jplcz_microlinker_fuzz_names -max_total_time=60 -max_len=8192 -timeout=10 \
+            -artifact_prefix=artifacts/ fuzz/corpus/names
       - name: Keep crashing inputs
         if: failure()
         uses: actions/upload-artifact@v7

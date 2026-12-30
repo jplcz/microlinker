@@ -44,6 +44,17 @@ bool trusted_entry(reloco::string_view entry) noexcept {
   return entry.starts_with('/') && entry.find('$') == reloco::string_view::npos;
 }
 
+namespace {
+
+reloco::result<void> append(path_buffer &out, reloco::string_view part) noexcept {
+  if (!out.try_append(part).has_value()) {
+    return reloco::unexpected(reloco::error::capacity_exceeded);
+  }
+  return {};
+}
+
+} // namespace
+
 reloco::result<void> try_build_candidate(reloco::string_view entry, reloco::string_view origin,
                                          reloco::string_view name, path_buffer &out) noexcept {
   out.clear();
@@ -54,10 +65,10 @@ reloco::result<void> try_build_candidate(reloco::string_view entry, reloco::stri
   while (!rest.empty()) {
     const std::size_t dollar = rest.find('$');
     if (dollar == reloco::string_view::npos) {
-      RELOCO_RETURN_IF_ERROR(out.try_append(rest));
+      RELOCO_RETURN_IF_ERROR(append(out, rest));
       break;
     }
-    RELOCO_RETURN_IF_ERROR(out.try_append(rest.substr(0, dollar)));
+    RELOCO_RETURN_IF_ERROR(append(out, rest.substr(0, dollar)));
     rest = rest.substr(dollar);
     if (rest.starts_with("${ORIGIN}")) {
       rest = rest.substr(9);
@@ -67,12 +78,12 @@ reloco::result<void> try_build_candidate(reloco::string_view entry, reloco::stri
     } else {
       return reloco::unexpected(reloco::error::unsupported_operation);
     }
-    RELOCO_RETURN_IF_ERROR(out.try_append(origin));
+    RELOCO_RETURN_IF_ERROR(append(out, origin));
   }
   if (!out.view().ends_with('/')) {
-    RELOCO_RETURN_IF_ERROR(out.try_append("/"));
+    RELOCO_RETURN_IF_ERROR(append(out, "/"));
   }
-  RELOCO_RETURN_IF_ERROR(out.try_append(name));
+  RELOCO_RETURN_IF_ERROR(append(out, name));
   return {};
 }
 

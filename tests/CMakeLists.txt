@@ -537,4 +537,13 @@ if(TARGET jplcz_microlinker_fixture_gnu)
     endif()
     add_test(NAME Fuzz.ElfReplay
              COMMAND jplcz_microlinker_fuzz_elf_replay --mutations ${_fuzz_mutations} ${_fuzz_seeds})
+
+    # The same for search paths and signatures, which are small: more mutations of each.
+    add_executable(jplcz_microlinker_fuzz_names_replay
+        "${PROJECT_SOURCE_DIR}/fuzz/fuzz_names.cpp" "${PROJECT_SOURCE_DIR}/fuzz/fuzz_replay.cpp")
+    set_target_properties(jplcz_microlinker_fuzz_names_replay PROPERTIES CXX_EXTENSIONS OFF)
+    target_link_libraries(jplcz_microlinker_fuzz_names_replay
+        PRIVATE jplcz_microlinker jplcz_microlinker_os_linux jplcz_microlinker_warnings)
+    file(GLOB _fuzz_seeds CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/fuzz/corpus/names/*")
+    add_test(NAME Fuzz.NamesReplay COMMAND jplcz_microlinker_fuzz_names_replay --mutations 5000 ${_fuzz_seeds})
 endif()
