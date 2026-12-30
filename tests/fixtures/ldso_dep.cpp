@@ -18,10 +18,10 @@ FIXTURE_SYMBOL volatile int order_length = 0;
 
 FIXTURE_SYMBOL void ldso_note(char what) {
   RELOCO_UNSAFE("the program has one thread; length stays below 7") {
-    const int length = order_length;
+    const auto length = static_cast<unsigned>(order_length);
     if (length < 7) {
       order_log[length] = what;
-      order_length = length + 1;
+      order_length = static_cast<int>(length + 1);
     }
   }
 }
