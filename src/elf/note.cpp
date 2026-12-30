@@ -5,6 +5,7 @@
 #include <microlinker/elf/note.hpp>
 
 #include <reloco/array.hpp>
+#include <reloco/int_ops.hpp>
 
 #include <bit>
 
@@ -35,7 +36,7 @@ table_range find_gnu_build_id(reloco::span<const std::byte> notes, unsigned long
     if (name_size > left || padded(name_size) > left || desc_size > left - padded(name_size)) {
       return {};
     }
-    const std::size_t desc_at = name_at + padded(name_size);
+    const std::size_t desc_at = reloco::saturating_sum(name_at, padded(name_size));
     if (type == nt_gnu_build_id && name_size == 4U && notes[name_at] == std::byte{'G'} &&
         notes[name_at + 1U] == std::byte{'N'} && notes[name_at + 2U] == std::byte{'U'} &&
         notes[name_at + 3U] == std::byte{0} && desc_size != 0U) {

@@ -213,7 +213,7 @@ template <arch::arch_id Arch, typename Resolver>
     RELOCO_RETURN_IF_ERROR(image.try_write_word(argument_at, tp_offset<Arch>(binding, desc_addend)));
     return image.try_write_word(entry_at, context.tlsdesc_static);
   }
-  const unsigned long offset = binding.value + desc_addend;
+  const unsigned long offset = reloco::wrapping_add<unsigned long>(binding.value, desc_addend); // may be negative
   if (context.tlsdesc_dynamic != 0U && binding.tls_module != 0U && binding.tls_module <= tlsdesc_max_module &&
       offset <= tlsdesc_offset_mask) {
     RELOCO_RETURN_IF_ERROR(image.try_write_word(argument_at, (binding.tls_module << tlsdesc_module_shift) | offset));

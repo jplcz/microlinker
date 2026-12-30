@@ -72,6 +72,7 @@
 #include <reloco/detail/assert.hpp>
 #include <reloco/error.hpp>
 #include <reloco/inline_string.hpp>
+#include <reloco/int_ops.hpp>
 #include <reloco/lifetime.hpp>
 #include <reloco/mem.hpp>
 #include <reloco/optional.hpp>
@@ -1998,10 +1999,11 @@ private:
     }
     const elf::table_range &relro = object.image.relro;
     const unsigned long word = sizeof(unsigned long);
-    const unsigned long first = dynamic.pltgot + plt_header_of<arch::host_arch>.words * word;
+    const unsigned long first =
+        reloco::saturating_sum(dynamic.pltgot, reloco::saturating_product(plt_header_of<arch::host_arch>.words, word));
     const unsigned long entry_size = word * (dynamic.jmprel_is_rela ? 3U : 2U);
-    const unsigned long end = first + dynamic.jmprel.size / entry_size * word;
-    return relro.size == 0U || end <= relro.vaddr || first >= relro.vaddr + relro.size;
+    const unsigned long end = reloco::saturating_sum(first, dynamic.jmprel.size / entry_size * word);
+    return relro.size == 0U || end <= relro.vaddr || (first >= relro.vaddr && first - relro.vaddr >= relro.size);
   }
 
   [[nodiscard]] reloco::result<void> try_relocate_object(object_id id, bool lazy) noexcept {

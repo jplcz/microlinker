@@ -57,7 +57,10 @@ registry_state &registry() {
   }
 }
 
-std::string file_name(const std::string &path) { return path.substr(path.rfind('/') + 1U); }
+std::string file_name(const std::string &path) {
+  const std::size_t slash = path.rfind('/');
+  return slash == std::string::npos ? path : path.substr(slash + 1U);
+}
 
 } // namespace
 

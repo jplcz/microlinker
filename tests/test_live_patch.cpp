@@ -9,6 +9,7 @@
 #include <microlinker/patchable.hpp>
 #include <microlinker/rtld/live_patch.hpp>
 
+#include <reloco/int_ops.hpp>
 #include <reloco/lifetime.hpp>
 #include <reloco/value_ref.hpp>
 
@@ -158,7 +159,7 @@ TEST(LivePatch, WhileThreadsCallIt) {
       }
       round.store(n, std::memory_order_release);
       const unsigned long seen = calls.load(std::memory_order_relaxed);
-      while (calls.load(std::memory_order_relaxed) < seen + callers) {
+      while (calls.load(std::memory_order_relaxed) < reloco::saturating_sum(seen, callers)) {
       }
     }
     stop.store(true, std::memory_order_relaxed);

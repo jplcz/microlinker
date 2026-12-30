@@ -183,7 +183,7 @@ private:
             os::address_range pages) const noexcept {
     const std::size_t mask = os::os_backend_traits<Tag>::page_size(ctx) - 1U;
     const unsigned long end = RELOCO_TRY(reloco::checked_add(pages.base, static_cast<unsigned long>(pages.size)));
-    const unsigned long own_end = range_.base + range_.size;
+    const unsigned long own_end = reloco::saturating_sum(range_.base, range_.size);
     if (pages.size == 0U || (pages.base & mask) != 0U || (pages.size & mask) != 0U || pages.base < range_.base ||
         end > own_end) {
       return reloco::unexpected(reloco::error::invalid_argument);
@@ -675,7 +675,7 @@ try_protect_relro_now(reloco::value_ref<const typename os::os_backend_traits<Tag
 
   // Capacity is reserved, so nothing below can fail.
   const elf::segment_access segment = image.segments[holder];
-  const unsigned long segment_end = segment.vaddr + segment.size;
+  const unsigned long segment_end = reloco::saturating_sum(segment.vaddr, segment.size);
   const unsigned long window_start = start > segment.vaddr ? start : segment.vaddr;
   const unsigned long window_end = end < segment_end ? end : segment_end;
   image.segments[holder] =

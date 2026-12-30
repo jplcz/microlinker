@@ -78,7 +78,7 @@ elf::image_view view_of(const rtld::mapped_image &image RELOCO_LIFETIMEBOUND) no
   }
 }
 
-class LoadFixture : public ::testing::TestWithParam<const char *> {
+class LoadFixture : public ::testing::TestWithParam<reloco::string_view> {
 protected:
   void SetUp() override {
     auto context = backend::try_create_context();

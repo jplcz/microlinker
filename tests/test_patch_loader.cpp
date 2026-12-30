@@ -11,6 +11,7 @@
 #include <microlinker/os/linux.hpp>
 #include <microlinker/rtld/patch_loader.hpp>
 
+#include <reloco/int_ops.hpp>
 #include <reloco/lifetime.hpp>
 #include <reloco/string_view.hpp>
 #include <reloco/unique_ptr.hpp>
@@ -200,7 +201,7 @@ TEST_F(PatchLoader, WhileThreadsCallTheLibrary) {
       EXPECT_TRUE(p.undo(*first).has_value());
       EXPECT_TRUE(apply(p, "first").has_value());
       const unsigned long seen = calls.load(std::memory_order_relaxed);
-      while (calls.load(std::memory_order_relaxed) < seen + 3) {
+      while (calls.load(std::memory_order_relaxed) < reloco::saturating_sum(seen, 3U)) {
       }
     }
     stop.store(true, std::memory_order_relaxed);

@@ -6,6 +6,7 @@
 #include <microlinker/os/linux.hpp>
 
 #include <reloco/array.hpp>
+#include <reloco/int_ops.hpp>
 #include <reloco/span.hpp>
 #include <reloco/value_ref.hpp>
 
@@ -70,8 +71,8 @@ TEST(OsLinux, AllocatesAlignedMemoryWithItsAccess) {
     ASSERT_GE(page, 4096U);
 
     constexpr std::size_t alignment = 0x10000;
-    auto range = backend::try_allocate(ctx, 3 * page + 1, alignment, memory_protection{.read = true, .write = true},
-                                       "microlinker test");
+    auto range = backend::try_allocate(ctx, reloco::saturating_sum(page, page, page, 1U), alignment,
+                                       memory_protection{.read = true, .write = true}, "microlinker test");
     ASSERT_TRUE(range.has_value());
     EXPECT_EQ(range->base % alignment, 0U);
     EXPECT_EQ(range->size, 4 * page);
@@ -91,7 +92,7 @@ TEST(OsLinux, PlacesMemoryInsideAReservation) {
     ASSERT_TRUE(context.has_value());
     reloco::value_ref ctx(std::as_const(*context));
     const std::size_t page = context->page_size;
-    auto reservation = backend::try_reserve(ctx, 3 * page, page);
+    auto reservation = backend::try_reserve(ctx, reloco::saturating_product(page, 3U), page);
     ASSERT_TRUE(reservation.has_value());
     EXPECT_NE(maps_line(reservation->base).find("---p"), std::string::npos); // nothing accessible
     const address_range middle{.base = reservation->base + page, .size = page};

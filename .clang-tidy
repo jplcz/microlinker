@@ -8,6 +8,6 @@
 #
 # HeaderFilterRegex is limited to this repository's own headers: reloco, microfmt and structo are checked in
 # their own trees.
-Checks: '-*,reloco-*'
+Checks: '-*,reloco-*,bugprone-signal-handler'
 WarningsAsErrors: '*'
 HeaderFilterRegex: '.*/microlinker/(include|src)/.*'
