@@ -6,7 +6,8 @@
 // interpreter is the built loader. It is started with the arguments "one two", checks what a program started by
 // the loader may rely on, and exits through the kernel with 0, or with the number of the first check that failed.
 //
-// Environment it reads: LDSO_EXPECT=99 when ldso_preload is preloaded (its ldso_dep_value interposes).
+// Environment it reads: LDSO_EXPECT=99 when ldso_preload is preloaded (its ldso_dep_value interposes), and 77
+// with the audit library ldso_audit (which binds ldso_dep_value to a function of its own).
 
 #include "fixture.hpp"
 
@@ -198,7 +199,8 @@ extern "C" FIXTURE_SYMBOL [[noreturn]] void ldso_program_main(unsigned long *sp,
     }
     // 3: the dependency, through the PLT (or the preloaded definition interposing on it).
     const char *const expect = environment(envp, "LDSO_EXPECT");
-    if (ldso_dep_value() != (expect != nullptr && same(expect, "99") ? 99 : 42)) {
+    const int expected = expect == nullptr ? 42 : same(expect, "99") ? 99 : same(expect, "77") ? 77 : 42;
+    if (ldso_dep_value() != expected) {
       exit_with(3);
     }
     // 4: the program's own TLS (static, local-exec): the main thread's block exists and is initialized.

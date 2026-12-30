@@ -52,6 +52,7 @@
 #include <microlinker/loader_config.hpp>
 #include <microlinker/log.hpp>
 #include <microlinker/os/backend.hpp>
+#include <microlinker/rtld/audit.hpp>
 #include <microlinker/rtld/binding_cache.hpp>
 #include <microlinker/rtld/debug.hpp>
 #include <microlinker/rtld/ifunc.hpp>
@@ -138,6 +139,9 @@ struct RELOCO_POINTER loader_options {
   /// Save what symbol references are bound to, and start faster the next time (`binding_cache.hpp`), if the backend
   /// has a place for it (`os::can_cache_bindings`). Never in secure mode.
   bool cache_bindings = true;
+  /// Watches and may change what is loaded and bound (`audit.hpp`). First calls through lazily bound PLT slots then
+  /// take the loader lock.
+  reloco::optional<const auditor &> audit{};
 };
 
 /** @brief One loaded object. Its address is stable while it is loaded: debuggers hold pointers to `debug`. */
@@ -206,6 +210,10 @@ public:
   bool nodelete = false;  ///< Never unloaded: `DF_1_NODELETE` or `open_mode::nodelete`.
   bool global = false;    ///< In the global scope.
   bool deepbind = false;  ///< Its references search its local scopes before the global scope.
+  bool audited = false;   ///< `auditor::opened` was called for it, and `closed` was not yet.
+  bool audit_from = false; ///< `audit_interest::from`.
+  bool audit_to = false;   ///< `audit_interest::to`.
+  unsigned long audit_cookie = 0;
   bool closing = false;   ///< Being unloaded: name matching no longer finds it.
   bool reachable = false; ///< Scratch mark of the unloading sweep.
   /// Objects outside `needed` that its references bound to: they stay loaded while it does (glibc's `l_reldeps`).
@@ -574,9 +582,11 @@ private:
     const tls::static_tls_layout<arch::host_arch> tls_layout_before(tls_layout_);
     const std::size_t tls_align_before = tls_max_align_;
     reloco::sso_vector<object_id, 8> added(alloc_);
+    report_activity(ns, audit_activity::adding);
     auto loaded = try_load_new(name, added, ns);
     if (loaded.has_value() && (added.empty() || added[0] != *loaded)) {
       // The name led to a file that is loaded already under another name: open that object again.
+      report_activity(ns, audit_activity::consistent);
       return try_reopen(*loaded, mode);
     }
     if (loaded.has_value()) {
@@ -593,6 +603,7 @@ private:
       tls_layout_ = tls::static_tls_layout<arch::host_arch>(tls_layout_before);
       tls_max_align_ = tls_align_before;
       discard(added);
+      report_activity(ns, audit_activity::consistent);
       return reloco::unexpected(loaded.error());
     }
     initialize_late_static_tls(reloco::span<const object_id>(added));
@@ -615,6 +626,7 @@ private:
       }
       plan.preinit = program_; // its preinit array runs first, ahead of every initializer
     }
+    report_activity(ns, audit_activity::consistent);
     return *loaded; // the initializers in plan.order run once the state is released
   }
 
@@ -1375,8 +1387,8 @@ private:
   /// `trusted_entry` ones (an object's own search paths in secure mode).
   [[nodiscard]] reloco::result<object_id> try_search_list(reloco::string_view list, reloco::string_view origin,
                                                           reloco::string_view name,
-                                                          reloco::sso_vector<object_id, 8> &added,
-                                                          bool trusted_only = false) noexcept {
+                                                          reloco::sso_vector<object_id, 8> &added, audit_search kind,
+                                                          object_id requester, bool trusted_only = false) noexcept {
     path_buffer candidate{};
     reloco::string_view entry{};
     bool more = !list.empty();
@@ -1387,7 +1399,11 @@ private:
       if (!try_build_candidate(entry, origin, name, candidate).has_value()) {
         continue; // unsupported token or too long: skip the entry, as glibc does
       }
-      auto loaded = try_map_path(candidate.view(), added);
+      const reloco::string_view path = audited_name(options_.audit, candidate.view(), kind, audit_view(requester));
+      if (path.empty()) {
+        continue; // the auditor's wish
+      }
+      auto loaded = try_map_path(path, added);
       if (loaded.has_value() || !skippable(loaded.error())) {
         return loaded;
       }
@@ -1399,6 +1415,14 @@ private:
   /// in a loaded image): mapping changes the state, so callers copy such a name first.
   [[nodiscard]] reloco::result<object_id> try_search(reloco::string_view name, object_id requester,
                                                      reloco::sso_vector<object_id, 8> &added) noexcept {
+    name = audited_name(options_.audit, name, audit_search::name, audit_view(requester));
+    return name.empty() ? reloco::result<object_id>(reloco::unexpected(reloco::error::not_found))
+                        : try_search_as(name, requester, added);
+  }
+
+  /// `try_search` for the name the auditor agreed to.
+  [[nodiscard]] reloco::result<object_id> try_search_as(reloco::string_view name, object_id requester,
+                                                        reloco::sso_vector<object_id, 8> &added) noexcept {
     auto provided = try_map_provided(name, added);
     if (provided.has_value() || provided.error() != reloco::error::not_found) {
       return provided;
@@ -1433,7 +1457,9 @@ private:
     };
     for (std::size_t index = 0; index < lists.size(); ++index) {
       const bool own_paths = index == 0U || index == 2U; // the object's DT_RPATH / DT_RUNPATH
-      auto loaded = try_search_list(lists[index], origin, name, added, secure_ && own_paths);
+      constexpr reloco::array<audit_search, 4> kinds = {audit_search::rpath, audit_search::library_path,
+                                                        audit_search::runpath, audit_search::system};
+      auto loaded = try_search_list(lists[index], origin, name, added, kinds[index], requester, secure_ && own_paths);
       if (loaded.has_value() || loaded.error() != reloco::error::not_found) {
         return loaded;
       }
@@ -1444,6 +1470,10 @@ private:
   /// The root: a path is opened as given; a bare name is searched in the loader's own lists only.
   [[nodiscard]] reloco::result<object_id> try_load_root(reloco::string_view name,
                                                         reloco::sso_vector<object_id, 8> &added) noexcept {
+    name = audited_name(options_.audit, name, audit_search::name, audit_view(opener_));
+    if (name.empty()) {
+      return reloco::unexpected(reloco::error::not_found); // the auditor's wish
+    }
     auto provided = try_map_provided(name, added);
     if (provided.has_value() || provided.error() != reloco::error::not_found) {
       return provided;
@@ -1454,11 +1484,13 @@ private:
     if (opener_ != no_object) {
       const object_id opener = opener_;
       opener_ = no_object; // only the root: its dependencies search from their own requesters
-      return try_search(name, opener, added);
+      return try_search_as(name, opener, added);
     }
-    for (const reloco::string_view list : {secure_ ? reloco::string_view() : options_.library_path,
-                                           options_.system_path}) {
-      auto loaded = try_search_list(list, ".", name, added);
+    for (const audit_search kind : {audit_search::library_path, audit_search::system}) {
+      const bool system = kind == audit_search::system;
+      const reloco::string_view list =
+          system ? options_.system_path : (secure_ ? reloco::string_view() : options_.library_path);
+      auto loaded = try_search_list(list, ".", name, added, kind, no_object);
       if (loaded.has_value() || loaded.error() != reloco::error::not_found) {
         return loaded;
       }
@@ -1720,6 +1752,7 @@ private:
       object.deepbind = mode.deepbind;
       RELOCO_RETURN_IF_ERROR(object.local_scopes.try_push_back(root)); // reserved above
     }
+    report_opened(added);
     // Dependencies first: they come later in breadth-first order.
     // The trampoline reaches the active loader: if another one is active, bind immediately instead.
     const bool lazy = mode.lazy && options_.allow_lazy && has_lazy_binding && try_activate().has_value();
@@ -1912,6 +1945,9 @@ private:
 
   /// Unmaps the objects of a failed open (never published or committed) and frees their slots.
   void discard(reloco::span<const object_id> added) noexcept {
+    for (std::size_t index = added.size(); index > 0U; --index) {
+      report_closed(added[index - 1U]);
+    }
     const lookup_write_guard<Tag> writing(writer_);
     for (std::size_t index = added.size(); index > 0U; --index) {
       drop_object(added[index - 1U]);
@@ -2026,6 +2062,104 @@ private:
     object_id object = no_object; ///< Where the definition is; none for a builtin and for nothing at all.
     std::uint32_t symbol = 0;     ///< Its index in that object's symbol table.
   };
+
+  /// `object` as an auditor sees it.
+  [[nodiscard]] audit_object audit_view(object_id id) const & noexcept RELOCO_LIFETIMEBOUND {
+    if (!live(id)) {
+      return {};
+    }
+    const loaded_object &object = at(id);
+    return {.id = id,
+            .ns = object.ns,
+            .path = object.path_view(),
+            .load_bias = object.image.load_bias,
+            .link_map = std::bit_cast<unsigned long>(&object.debug),
+            .cookie = object.audit_cookie};
+  }
+  audit_object audit_view(object_id id) const && = delete;
+
+  /// What to look for instead of `name`, as the auditor says; empty for nothing at all. Static: the answer is `name`
+  /// or the auditor's own, and does not refer to the state.
+  [[nodiscard]] static reloco::string_view audited_name(reloco::optional<const auditor &> audit RELOCO_LIFETIMEBOUND,
+                                                        reloco::string_view name RELOCO_LIFETIMEBOUND,
+                                                        audit_search kind, const audit_object &requester) noexcept {
+    return audit.has_value() ? audit->search(name, kind, requester) : name;
+  }
+
+  void report_activity(namespace_id ns, audit_activity what) const noexcept {
+    if (options_.audit.has_value()) {
+      options_.audit->activity(ns, what);
+    }
+  }
+
+  /// Tells the auditor about the new objects, in load order.
+  void report_opened(reloco::span<const object_id> added) noexcept {
+    if (!options_.audit.has_value()) {
+      return;
+    }
+    for (const object_id id : added) {
+      describe_to_debugger(id);
+      const audit_interest interest = options_.audit->opened(audit_view(id));
+      loaded_object &object = at_mut(id);
+      object.audited = true;
+      object.audit_from = interest.from;
+      object.audit_to = interest.to;
+      object.audit_cookie = interest.cookie;
+    }
+  }
+
+  void report_preinit(object_id program) const noexcept {
+    if (options_.audit.has_value()) {
+      options_.audit->preinit(audit_view(program));
+    }
+  }
+
+  void report_closed(object_id id) noexcept {
+    if (options_.audit.has_value() && at(id).audited) {
+      options_.audit->closed(audit_view(id));
+      at_mut(id).audited = false;
+    }
+  }
+
+  /// The address the auditor wants for `found`, which `requester` refers to as `name`.
+  [[nodiscard]] unsigned long audited_address(object_id requester, reloco::string_view name,
+                                              reloco::string_view version, const resolved &found, unsigned long address,
+                                              bool dlsym) const noexcept {
+    if (!options_.audit.has_value() || !live(found.object) || !at(found.object).audit_to ||
+        (live(requester) && !at(requester).audit_from)) {
+      return address;
+    }
+    const loaded_object &to = at(found.object);
+    auto sym = elf::try_read_symbol(to.view(), to.dynamic, found.symbol);
+    if (!sym.has_value() || sym->type() == elf::stt_tls) {
+      return address;
+    }
+    return options_.audit->bound({.name = name,
+                                  .version = version,
+                                  .from = audit_view(requester),
+                                  .to = audit_view(found.object),
+                                  .address = address,
+                                  .size = found.binding.size,
+                                  .index = found.symbol,
+                                  .info = sym->info,
+                                  .other = sym->other,
+                                  .dlsym = dlsym});
+  }
+
+  /// `found`, bound where the auditor wants it: the binding of reference `index` (`sym`) of `requester`.
+  [[nodiscard]] symbol_binding audited_binding(object_id requester, std::uint32_t index, const elf::symbol &sym,
+                                               const resolved &found, symbol_lookup lookup) const noexcept {
+    symbol_binding binding = found.binding;
+    if (options_.audit.has_value() && lookup != symbol_lookup::copy && found.object != no_object) {
+      const loaded_object &from = at(requester);
+      auto name = elf::try_symbol_name(from.view(), from.dynamic, sym);
+      auto version = try_requested_version(from, index);
+      binding.address =
+          audited_address(requester, name.has_value() ? *name : reloco::string_view(),
+                          version.has_value() ? version->name : reloco::string_view(), found, binding.address, false);
+    }
+    return binding;
+  }
 
   /// The bindings of the objects one open relocates: read from those saved, or taken down to be saved.
   struct RELOCO_OWNER open_bindings {
@@ -2221,7 +2355,7 @@ private:
               RELOCO_RETURN_IF_ERROR(notes.try_push_back(saved->note));
             }
             ++reused;
-            return saved->binding;
+            return audited_binding(id, index, sym, *saved, lookup);
           }
         }
         auto found = try_resolve(id, index, sym, lookup);
@@ -2235,7 +2369,7 @@ private:
         if (found->note != no_object && !contains(reloco::span<const object_id>(notes), found->note)) {
           RELOCO_RETURN_IF_ERROR(notes.try_push_back(found->note));
         }
-        return found->binding;
+        return audited_binding(id, index, sym, *found, lookup);
       };
       relocation_context context = context_for(object);
       if constexpr (has_lazy_binding) {
@@ -2324,6 +2458,7 @@ private:
     if (!found.has_value()) {
       return reloco::unexpected(found.error());
     }
+    looked_up_ = resolved{.binding = found->binding, .object = found->object, .symbol = found->symbol};
     if (found->binding.tls_module != 0U && found->binding.address == 0U) {
       if (!tls_for_caller_) {
         return reloco::unexpected(reloco::error::unsupported_operation);
@@ -2558,6 +2693,16 @@ private:
     return reloco::unexpected(reloco::error::not_found);
   }
 
+  /// Fills in the object's `link_map`.
+  void describe_to_debugger(object_id id) noexcept {
+    loaded_object &object = at_mut(id);
+    RELOCO_UNSAFE("link_map is the debugger ABI: raw pointers into the object, which stays put while it is loaded.") {
+      object.debug.l_addr = object.image.load_bias;
+      object.debug.l_name = object.path.data(); // never empty, so this is the string's own NUL-terminated buffer
+      object.debug.l_ld = std::bit_cast<void *>(object.image.runtime(object.dynamic.dynamic_vaddr));
+    }
+  }
+
   void publish(reloco::span<const object_id> added) noexcept {
     if (!options_.publish_to_debugger || added.empty()) {
       return;
@@ -2565,13 +2710,8 @@ private:
     const namespace_id ns = at(added[0]).ns; // one open fills one namespace
     debug_begin(debug_list(ns), RT_ADD);
     for (const object_id id : added) {
-      loaded_object &object = at_mut(id);
-      RELOCO_UNSAFE("link_map is the debugger ABI: raw pointers into the object, which stays put while it is loaded.") {
-        object.debug.l_addr = object.image.load_bias;
-        object.debug.l_name = object.path.data(); // never empty, so this is the string's own NUL-terminated buffer
-        object.debug.l_ld = std::bit_cast<void *>(object.image.runtime(object.dynamic.dynamic_vaddr));
-      }
-      object.published = true;
+      describe_to_debugger(id);
+      at_mut(id).published = true;
       RELOCO_UNSAFE("the object is boxed, so its link_map stays put while it is loaded; unpublish takes it out of the "
                     "list before the object goes, and the list is the namespace's, not the object's") {
         link_map *const map = &at_mut(id).debug;
@@ -3144,7 +3284,7 @@ private:
         pending = found.note;
         return reloco::unexpected(reloco::error::try_again);
       }
-      return found.binding;
+      return audited_binding(requester, symbol, sym, found, lookup);
     };
     return try_bind_lazy_slot<arch::host_arch>(object.view(), object.dynamic, object.image.load_bias, index, resolve,
                                                context_for(object));
@@ -3309,7 +3449,8 @@ private:
     }
     tls_for_caller_ = false;
     if (found.has_value()) {
-      return *found;
+      auto from = find_containing(caller);
+      return audited_address(from.has_value() ? *from : no_object, name, version, looked_up_, *found, true);
     }
     if (found.error() == reloco::error::invalid_argument || found.error() == reloco::error::unsupported_operation) {
       note("invalid handle"); // unsupported_operation is not reached: TLS symbols resolve here
@@ -3376,6 +3517,7 @@ private:
     r_debug_extended debug{};                    ///< Unused in the base namespace, whose list is `_r_debug`.
     reloco::sso_vector<object_id, 8> scope;      ///< The global scope, in lookup order.
     reloco::sso_vector<object_id, 8> load_order; ///< Committed objects in load order (`for_each_phdr`).
+    bool removing = false;                       ///< The auditor was told that objects are being removed.
     bool chained = false;                        ///< `debug` is in the debugger's namespace chain.
   };
 
@@ -3483,12 +3625,35 @@ private:
         any = true;
       }
     }
+    if (any && options_.audit.has_value()) {
+      for (namespace_id ns = 0; ns <= namespaces_.size(); ++ns) {
+        if (namespace_live(ns) && any_closing(ns)) {
+          space_mut(ns).removing = true;
+          report_activity(ns, audit_activity::removing);
+        }
+      }
+    }
     return any;
+  }
+
+  [[nodiscard]] bool any_closing(namespace_id ns) const noexcept {
+    for (std::size_t index = 0; index < objects_.size(); ++index) {
+      if (objects_[index] && objects_[index]->closing && objects_[index]->ns == ns) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Unloads what `mark_closing` marked, once its finalizers ran; whether a finalizer asked for another sweep.
   [[nodiscard]] bool finish_sweep() noexcept {
     unload_closing();
+    for (namespace_id ns = 0; ns <= namespaces_.size(); ++ns) {
+      if (namespace_live(ns) && space(ns).removing) { // one whose last object went is gone itself
+        space_mut(ns).removing = false;
+        report_activity(ns, audit_activity::consistent);
+      }
+    }
     return collect_again_;
   }
 
@@ -3547,6 +3712,11 @@ private:
   /// Unpublishes, unmaps and forgets every `closing` object, after removing it from the scopes of the rest.
   void unload_closing() noexcept {
     reclaim_retired(false);
+    for (std::size_t index = objects_.size(); index > 0U; --index) {
+      if (objects_[index - 1U] && objects_[index - 1U]->closing) {
+        report_closed(id_of(index - 1U)); // while it is still mapped, and before the gate is shut
+      }
+    }
     const lookup_write_guard<Tag> writing(writer_);
     // Each list is taken out while it is filtered (Rust's mem::take): the filter reads the other objects, and is made
     // for each list, so that it borrows the state only while it filters.
@@ -3617,6 +3787,7 @@ private:
   reloco::optional<typename traits::file_type> program_file_{};
   object_id opener_ = no_object; ///< The object calling the open in progress (`try_open`'s `opener`).
   std::size_t bindings_reused_ = 0;
+  resolved looked_up_{};          ///< What `address_of` gave the address of last.
   bool loading_program_ = false;  ///< `try_load_program` is opening the program.
   bool tls_for_caller_ = false; ///< A lookup for the libc interface: TLS symbols give the calling thread's address. ///< Base scope entries before this index came from `try_preload`.
   /// Opens the owning loader's gate: lazy binding reads lookup state without the lock; changes to it go through here.
@@ -3716,7 +3887,8 @@ public:
 
   loader(reloco::value_ref<const context_type> ctx RELOCO_LIFETIMEBOUND,
          reloco::allocator_ref alloc RELOCO_LIFETIMEBOUND, loader_options options RELOCO_LIFETIMEBOUND) noexcept
-      : alloc_(alloc), gate_(ctx), state_(ctx, std::in_place, ctx, gate_, alloc, options, registration_of(*this)) {}
+      : alloc_(alloc), gate_(ctx), state_(ctx, std::in_place, ctx, gate_, alloc, options, registration_of(*this)),
+        audited_(options.audit.has_value()) {}
   loader(const loader &) = delete;
   loader(loader &&) = delete;
   loader &operator=(const loader &) = delete;
@@ -4099,6 +4271,7 @@ private:
   /// Runs what an open left in `plan`: the program's preinit array, then each object's initializers. Lock held.
   void run_initializers(const init_plan &plan) const noexcept {
     if (plan.preinit != no_object) {
+      read_state([&plan](const state_type &state) noexcept { state.report_preinit(plan.preinit); });
       const init_arguments arguments = read_state([](const state_type &state) noexcept { return state.arguments(); });
       run_init_table(plan.preinit, code_table::preinit, arguments);
     }
@@ -4350,7 +4523,7 @@ private:
     // called this (an IFUNC resolver): that reads as a reader does, without the gate, and records no `reldeps`.
     const bool holder = ld.state_.held_by_current_thread();
     const bool in_phase = holder && ld.reentered();
-    if (!holder || in_phase) {
+    if ((!holder && !ld.audited_) || in_phase) { // an auditor runs under the lock, so that it cannot hold up the gate
       RELOCO_UNSAFE("a lazy binder without the lock reaches the state through its lookup gate alone, and one inside a "
                     "phase on the lock holder's thread, whose phase is suspended in this call: in lazy_reader mode it "
                     "reads only what the lock holder changes inside the gate's write windows, and changes nothing but "
@@ -4477,6 +4650,7 @@ private:
   /// Lazy binding and `for_each_phdr` read the state without the lock through this; the state's writers enter it.
   lookup_gate<Tag> gate_;
   state_mutex state_;
+  const bool audited_; ///< Whether `loader_options::audit` is set.
 };
 
 } // namespace microlinker::rtld

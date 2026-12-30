@@ -194,9 +194,9 @@ if(JPLCZ_MICROLINKER_OS STREQUAL "linux")
         -nostdlib "LINKER:-Bsymbolic" "LINKER:-z,now" "LINKER:--no-undefined" "LINKER:-e,_start"
         "LINKER:-soname,microlinker-ld.so" "LINKER:--exclude-libs,libjplcz_microlinker_runtime.a" "LINKER:--hash-style=both"
         "LINKER:--version-script=${CMAKE_CURRENT_BINARY_DIR}/microlinker-ld.map")
-    # The psABI names of the TLS entry point, which every dynamic loader exports: aliases of the loader's own.
     # Tells one build of the loader from another, which saved symbol bindings depend on.
     target_link_options(jplcz_microlinker_ldso PRIVATE "LINKER:--build-id")
+    # The psABI names of the TLS entry point, which every dynamic loader exports: aliases of the loader's own.
     target_link_options(jplcz_microlinker_ldso PRIVATE "LINKER:--defsym=__tls_get_addr=microlinker_tls_get_addr")
     set(JPLCZ_MICROLINKER_LDSO_ARCH_EXPORTS "")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i.86|x86)$")

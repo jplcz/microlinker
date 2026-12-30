@@ -16,6 +16,8 @@
 
 #include "self_relocate.hpp"
 
+#include "audit.hpp"
+
 #include <microlinker/os/linux.hpp>
 #include <microlinker/rtld/allocator.hpp>
 #include <microlinker/rtld/debug.hpp>
@@ -151,6 +153,7 @@ extern "C" void _start() noexcept; // NOLINT(reloco-*): the entry stub above
 
 namespace {
 
+using microlinker::ldso::audit_libraries;
 namespace rtld = microlinker::rtld;
 namespace os = microlinker::os;
 using tag = os::linux_backend_tag;
@@ -340,6 +343,35 @@ struct process_state {
   reloco::array<rtld::builtin_symbol, 4> builtins{};
 };
 
+/// Opens the libraries of `names` (`LD_AUDIT`, separated by colons), and reports those that cannot be used. They run
+/// before the program and its thread-local storage exist: a zeroed block stands in for it, which code compiled with a
+/// stack protector reads on some architectures.
+void load_audit_libraries(const traits::context_type &context, const loader_type &ld, const audit_libraries &audit,
+                          reloco::string_view names) noexcept {
+  if (names.empty()) {
+    return;
+  }
+  auto block = traits::try_allocate(reloco::value_ref(context), 2U * main_tcb_size, main_tcb_align,
+                                    os::memory_protection{.read = true, .write = true}, "microlinker early TLS");
+  if (block.has_value()) {
+    RELOCO_UNSAFE("a fresh zeroed block around the thread pointer, never freed, on the process's only thread; the "
+                  "main thread's TLS replaces it before the program runs") {
+      const unsigned long pointer = block->base + main_tcb_size;
+      *std::bit_cast<unsigned long *>(pointer) = pointer; // x86 code reads the thread pointer from here
+      static_cast<void>(traits::try_set_thread_pointer(reloco::value_ref(context), pointer));
+    }
+  }
+  reloco::string_view name;
+  bool more = true;
+  while (rtld::next_path_entry(names, name, more)) {
+    if (!name.empty() && !audit.load(ld, name)) {
+      traits::debug_write(reloco::value_ref(context), "microlinker: cannot use audit library ");
+      traits::debug_write(reloco::value_ref(context), name);
+      traits::debug_write(reloco::value_ref(context), "; ignored\n");
+    }
+  }
+}
+
 /// The address of function `fn`, as a builtin symbol's value.
 template <typename Fn> unsigned long address_of(Fn *fn) noexcept { return std::bit_cast<unsigned long>(fn); }
 
@@ -385,17 +417,18 @@ extern "C" RELOCO_UNSAFE_ATTR("the entry the loader's assembly start calls, defi
       }
     }
   }
-  auto memory = traits::try_allocate(reloco::value_ref(*created), sizeof(process_state) + sizeof(heap_type) +
-                                                                      sizeof(loader_type) + 64U,
-                                     alignof(std::max_align_t), os::memory_protection{.read = true, .write = true},
-                                     "microlinker state");
+  auto memory = traits::try_allocate(
+      reloco::value_ref(*created),
+      sizeof(process_state) + sizeof(heap_type) + sizeof(loader_type) + sizeof(audit_libraries) + 80U,
+      alignof(std::max_align_t), os::memory_protection{.read = true, .write = true}, "microlinker state");
   if (!memory.has_value()) {
     die(*created, "out of memory", "");
   }
   const unsigned long heap_at = reloco::next_multiple_of(memory->base + sizeof(process_state), 16UL);
   const unsigned long loader_at = reloco::next_multiple_of(heap_at + sizeof(heap_type), 16UL);
-  // The memory is a fresh read-write mapping, never freed, with room for the process state, the heap and the
-  // loader, each at an aligned offset of its own.
+  const unsigned long audit_at = reloco::next_multiple_of(loader_at + sizeof(loader_type), 16UL);
+  // The memory is a fresh read-write mapping, never freed, with room for the process state, the heap, the loader and
+  // its auditor, each at an aligned offset of its own.
   reloco::optional<process_state &> placed_state;
   RELOCO_UNSAFE("the process state's room at the start of the memory") {
     placed_state = place_at<process_state>(memory->base, process_state{.context = *created});
@@ -461,6 +494,15 @@ extern "C" RELOCO_UNSAFE_ATTR("the entry the loader's assembly start calls, defi
                 "contract)") {
     options.arguments = stack.init_arguments();
   }
+  const reloco::string_view audit_names = secure ? reloco::string_view() : stack.environment("LD_AUDIT");
+  reloco::optional<audit_libraries &> placed_audit;
+  RELOCO_UNSAFE("the auditor's room, after the loader") {
+    placed_audit = place_at<audit_libraries>(audit_at, heap.ref());
+  }
+  const audit_libraries &audit = placed_audit.take().value();
+  if (!audit_names.empty()) {
+    options.audit = reloco::optional<const rtld::auditor &>(audit);
+  }
   reloco::optional<loader_type &> placed_loader;
   RELOCO_UNSAFE("the loader's room, after the heap") {
     placed_loader = place_at<loader_type>(loader_at, reloco::value_ref(context), heap.ref(), options);
@@ -476,6 +518,8 @@ extern "C" RELOCO_UNSAFE_ATTR("the entry the loader's assembly start calls, defi
   if (!ld.try_adopt_loader(self, loader_path).has_value()) {
     die(context, "cannot adopt the loader's own image: ", ld.state()->last_error());
   }
+
+  load_audit_libraries(context, ld, audit, audit_names);
 
   const loader_type::program_start start{.lazy = true, // allow_lazy decides
                                          .main_tcb_size = main_tcb_size,

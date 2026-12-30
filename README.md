@@ -571,6 +571,8 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   kernel opened (`AT_EXECFD`, `try_load_program_file`), so execute-only programs work.
 - `LD_LIBRARY_PATH`, `LD_PRELOAD` (loaded with the program, ahead of its dependencies) and `LD_BIND_NOW`;
   `MICROLINKER_BINDINGS_DIR` (saved symbol bindings, section 6); the kernel's `AT_SECURE` turns on secure mode.
+- `LD_AUDIT`: up to four audit libraries, separated by colons, each in a namespace of its own, with glibc's `la_*`
+  functions (`microlinker/audit_abi.h`); see [Auditing](#auditing). Ignored in secure mode.
 - The main thread's TLS (with a libc TCB area) is in place before the preinit array runs, then every
   initializer runs, and the program starts with the stack the kernel built.
 - Exports only the ABI names, versioned `MICROLINKER_1.0`, and the `dl*` functions under `MICROLINKER_1.1`
@@ -581,6 +583,19 @@ cmake/                     dependencies, warnings, runtime, tidy and install hel
   `LD_BIND_NOW` (arguments, init order, PLT calls, static and dynamic TLS, `getauxval`, `program_name`,
   `dlopen(NULL)`, the loader found by file identity, the exported `dl*` functions with a bare name found through
   the caller's `DT_RUNPATH`, `rtld_fini`, the version requirements).
+
+### Auditing
+
+- `loader_options::audit` (`rtld/audit.hpp`): an `auditor` hears of every name searched and every path tried, and may
+  name another file or none; of objects opened and closed; and of what each symbol reference and each `dlsym` is bound
+  to, and may bind it to something else. It says for each object whether its bindings are of interest.
+- It is called with the loader lock held. Calling the loader from there fails with `error::busy`.
+- Without an auditor it costs one test for each search and binding. With one, first calls through lazily bound slots
+  take the loader lock.
+- `LD_AUDIT` libraries: `la_version`, `la_objsearch`, `la_activity`, `la_objopen`, `la_objclose`, `la_preinit`,
+  `la_symbind32` / `la_symbind64`. Unlike glibc: no `la_*_pltenter` / `la_*_pltexit`; `la_objopen` comes when all
+  objects of an open are mapped, not one by one, and not for the loader itself; and thread-local variables of the
+  library must not be used before `la_preinit`, as the program's thread-local storage does not exist yet.
 
 ### Loading and unloading
 

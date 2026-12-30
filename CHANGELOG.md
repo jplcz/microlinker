@@ -7,6 +7,8 @@
   undo.
 - Saved symbol bindings (`rtld/binding_cache.hpp`, `os::can_cache_bindings`): programs start faster the next time.
   `microlinker-ld.so` keeps them in `MICROLINKER_BINDINGS_DIR`.
+- `rtld/audit.hpp`: a tool watches what is loaded and bound, and may change it. `microlinker-ld.so` runs the libraries of
+  `LD_AUDIT` (`audit_abi.h`, as glibc's `rtld-audit(7)`).
 
 ## v0.1.2
 

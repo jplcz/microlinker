@@ -210,7 +210,8 @@ if(TARGET jplcz_microlinker_os_linux)
         MICROLINKER_FIXTURE_DEEP_USER="$<TARGET_FILE:jplcz_microlinker_fixture_deep_user>"
         MICROLINKER_FIXTURE_NODELETE="$<TARGET_FILE:jplcz_microlinker_fixture_nodelete>"
         MICROLINKER_FIXTURE_NOOPEN="$<TARGET_FILE:jplcz_microlinker_fixture_noopen>")
-    target_sources(jplcz_microlinker_tests PRIVATE test_lifetime.cpp test_namespaces.cpp test_binding_cache.cpp)
+    target_sources(jplcz_microlinker_tests PRIVATE test_lifetime.cpp test_namespaces.cpp test_binding_cache.cpp
+        test_audit.cpp)
     set_source_files_properties(test_lifetime.cpp PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:Clang>:-Wno-unsafe-buffer-usage>") # walks program headers through their raw address
 
@@ -370,7 +371,7 @@ if(TARGET jplcz_microlinker_ldso)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^arm")
         set(_ldso_arm_flags -marm) # the exit system call needs r7, Thumb's frame pointer
     endif()
-    foreach(lib ldso_dep ldso_preload)
+    foreach(lib ldso_dep ldso_preload ldso_audit)
         add_library(jplcz_microlinker_fixture_${lib} SHARED fixtures/${lib}.cpp)
         set_target_properties(jplcz_microlinker_fixture_${lib} PROPERTIES
             OUTPUT_NAME "microlinker_${lib}" LIBRARY_OUTPUT_DIRECTORY "${_ldso_dir}" SKIP_BUILD_RPATH ON)
@@ -392,7 +393,12 @@ if(TARGET jplcz_microlinker_ldso)
     target_link_libraries(jplcz_microlinker_fixture_ldso_program PRIVATE
         jplcz_microlinker_fixture_ldso_dep jplcz_microlinker_ldso)
     add_dependencies(jplcz_microlinker_tests jplcz_microlinker_fixture_ldso_program
-        jplcz_microlinker_fixture_ldso_preload)
+        jplcz_microlinker_fixture_ldso_preload jplcz_microlinker_fixture_ldso_audit)
+    target_include_directories(jplcz_microlinker_fixture_ldso_audit PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        # As distributions compile by default: its code reads the thread pointer before the program has its TLS.
+        target_compile_options(jplcz_microlinker_fixture_ldso_audit PRIVATE -fstack-protector-all)
+    endif()
 
     set(_ldso_program "$<TARGET_FILE:jplcz_microlinker_fixture_ldso_program>")
     set(_ldso_preload "$<TARGET_FILE:jplcz_microlinker_fixture_ldso_preload>")
@@ -404,6 +410,10 @@ if(TARGET jplcz_microlinker_ldso)
         COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:jplcz_microlinker_ldso> ${_ldso_program} one two)
     add_test(NAME Ldso.WithAPreload COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
     add_test(NAME Ldso.BindNow COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
+    add_test(NAME Ldso.WithAnAuditLibrary COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
+    add_test(NAME Ldso.WithTwoAuditLibrariesBindNow COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
+    add_test(NAME Ldso.WithBadAuditLibraries COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${_ldso_program} one two)
+    set(_ldso_audit "$<TARGET_FILE:jplcz_microlinker_fixture_ldso_audit>")
     add_test(NAME Ldso.SavesBindings COMMAND ${CMAKE_COMMAND} "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
         "-DPROGRAM=${_ldso_program}" "-DDIRECTORY=/tmp/microlinker-bindings-test-$<CONFIG>-${CMAKE_SYSTEM_PROCESSOR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/ldso_bindings.cmake")
@@ -412,9 +422,20 @@ if(TARGET jplcz_microlinker_ldso)
         set_tests_properties(Ldso.WithAPreload PROPERTIES ENVIRONMENT
             "QEMU_SET_ENV=LD_PRELOAD=${_ldso_preload},LDSO_EXPECT=99")
         set_tests_properties(Ldso.BindNow PROPERTIES ENVIRONMENT "QEMU_SET_ENV=LD_BIND_NOW=1")
+        set_tests_properties(Ldso.WithAnAuditLibrary PROPERTIES ENVIRONMENT
+            "QEMU_SET_ENV=LD_AUDIT=${_ldso_audit},LDSO_EXPECT=77")
+        set_tests_properties(Ldso.WithTwoAuditLibrariesBindNow PROPERTIES ENVIRONMENT
+            "QEMU_SET_ENV=LD_AUDIT=${_ldso_audit}:${_ldso_audit},LDSO_EXPECT=77,LD_BIND_NOW=1")
+        set_tests_properties(Ldso.WithBadAuditLibraries PROPERTIES ENVIRONMENT
+            "QEMU_SET_ENV=LD_AUDIT=/nowhere.so:${_ldso_preload}")
     else()
         set_tests_properties(Ldso.WithAPreload PROPERTIES ENVIRONMENT "LD_PRELOAD=${_ldso_preload};LDSO_EXPECT=99")
         set_tests_properties(Ldso.BindNow PROPERTIES ENVIRONMENT "LD_BIND_NOW=1")
+        set_tests_properties(Ldso.WithAnAuditLibrary PROPERTIES ENVIRONMENT "LD_AUDIT=${_ldso_audit};LDSO_EXPECT=77")
+        set_tests_properties(Ldso.WithTwoAuditLibrariesBindNow PROPERTIES ENVIRONMENT
+            "LD_AUDIT=${_ldso_audit}:${_ldso_audit};LDSO_EXPECT=77;LD_BIND_NOW=1")
+        set_tests_properties(Ldso.WithBadAuditLibraries PROPERTIES ENVIRONMENT
+            "LD_AUDIT=/nowhere.so:${_ldso_preload}")
     endif()
 endif()
 
