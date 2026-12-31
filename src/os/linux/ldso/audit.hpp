@@ -64,7 +64,7 @@ public:
          const rtld::audit_object &requester) const noexcept RELOCO_LIFETIMEBOUND override;
   void activity(rtld::namespace_id ns, rtld::audit_activity what) const noexcept override;
   [[nodiscard]] rtld::audit_interest opened(const rtld::audit_object &object) const noexcept override;
-  void closed(const rtld::audit_object &object) const noexcept override;
+  RELOCO_FREES(0) void closed(const rtld::audit_object &object) const noexcept override;
   void preinit(const rtld::audit_object &program) const noexcept override;
   [[nodiscard]] unsigned long bound(const rtld::audit_binding &binding) const noexcept override;
 
