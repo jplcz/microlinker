@@ -75,7 +75,7 @@ TEST(OsLinux, AllocatesAlignedMemoryWithItsAccess) {
                                        memory_protection{.read = true, .write = true}, "microlinker test");
     ASSERT_TRUE(range.has_value());
     EXPECT_EQ(range->base % alignment, 0U);
-    EXPECT_EQ(range->size, 4 * page);
+    ASSERT_EQ(range->size, 4 * page);
     auto *const bytes = std::bit_cast<std::byte *>(range->base);
     EXPECT_EQ(bytes[range->size - 1], std::byte{0}); // zeroed
     bytes[0] = std::byte{0x5a};
