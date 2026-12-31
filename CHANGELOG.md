@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Needs reloco 0.15.0, microfmt 0.11.0 and structo 0.12.0 or newer.
+
 - `rtld/live_patch.hpp` and `patchable.hpp`: replace functions while the program or kernel runs, without stopping any CPU.
 - `rtld/patch_loader.hpp` and `patch_bundle.hpp`: live patches from a shared library, with a check of the build ID, and
   undo.
