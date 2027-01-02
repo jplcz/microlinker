@@ -4292,7 +4292,7 @@ private:
   }
 
   /// Runs `fn(state_type &)` with the lock held and the state borrowed exclusively; returns what `fn` returns.
-  template <typename Fn> auto with_state(const Fn &fn) const noexcept {
+  template <typename Fn> auto with_state(Fn &&fn) const noexcept {
     const state_lock held(state_);
     auto borrowed = held->try_borrow_mut();
     RELOCO_ASSERT(borrowed.has_value(),
@@ -4301,7 +4301,7 @@ private:
   }
 
   /// Runs `fn(const state_type &)` with the lock held and the state borrowed shared; returns what `fn` returns.
-  template <typename Fn> auto read_state(const Fn &fn) const noexcept {
+  template <typename Fn> auto read_state(Fn &&fn) const noexcept {
     const state_lock held(state_);
     auto shared = held->try_borrow();
     RELOCO_ASSERT(shared.has_value(),
